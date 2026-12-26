@@ -114,7 +114,7 @@ try:
             simulation_run_id="theusdt-paper-auto-observation",
             symbol=symbol, initial_balance=Decimal("1000"),
             ikigai_scanner_config=IkigaiScannerConfig(timeframes=("5m",)),
-            execution_mode="OHLC_M1",
+            execution_mode="HISTORICAL_L2",
         )
         terms = BoxSimulationRiskTerms(
             tick_size=tick, working_quantity=quantity,
@@ -126,11 +126,37 @@ try:
             adverse_stop_slippage_per_unit=Decimal("0"),
             additional_cost_allowance_usdt=Decimal("0"),
         )
+        # Reuse the native historical venue. Apply each original L200 frame
+        # BEFORE closing the matching M1; the Scanner must never see future L2.
+        # Missing original subscription/ingress transport metrics still cannot
+        # certify protection health or authorize an execution.
+        from research.simulator_v2.historical_orderbook import (
+            iter_pinned_orderbook_events, HistoricalBybitOrderBook,
+        )
+        pin = "c62dee895804ef27325141c2f29a671c805328ad60ac91119d81d5bceeb2d11f"
+        l2_source = iter_pinned_orderbook_events(
+            root / "2026-11-29_THEUSDT_ob200.data.zip",
+            symbol=symbol, depth=200, sha256=pin,
+            end_exclusive_ms=ms(29, 9),
+        )
+        reconstructor = HistoricalBybitOrderBook(symbol=symbol, depth=200)
+        next_event = next(l2_source, None)
+        first_l2_ms = next_event.available_ms if next_event is not None else None
+        last_book = None
+        event_count = 0
+        l2_arrivals = []
         decisions = []
-        decision_stamps = []
         robot = None
         try:
             for candle in candles:
+                # The historical venue refuses L2 at or beyond this close.
+                # A frame on the boundary belongs to the NEXT M1 interval.
+                while next_event is not None and next_event.available_ms < candle.end_ms:
+                    state = reconstructor.apply(next_event.payload)
+                    session.exchange.on_historical_book(state)
+                    last_book = state
+                    event_count += 1
+                    next_event = next(l2_source, None)
                 session.step(candle)
                 if robot is None:
                     robot = ConnectedSimulationRobot(
@@ -139,52 +165,32 @@ try:
                     robot.arm_historical_paper_auto()
                 arrivals = robot.observe_closed_box_paper_auto()
                 decisions.extend(arrivals)
-                decision_stamps.extend((candle.end_ms, row[0]) for row in arrivals)
-            # Archive-backed source evidence only. This is NOT a substitute for
-            # the real protection coverage manager or its ingress-load metrics.
-            from research.simulator_v2.historical_orderbook import (
-                iter_pinned_orderbook_events, HistoricalBybitOrderBook,
-            )
-            pin = "c62dee895804ef27325141c2f29a671c805328ad60ac91119d81d5bceeb2d11f"
-            l2_source = iter_pinned_orderbook_events(
-                root / "2026-11-29_THEUSDT_ob200.data.zip",
-                symbol=symbol, depth=200, sha256=pin,
-                end_exclusive_ms=ms(29, 9),
-            )
-            reconstructor = HistoricalBybitOrderBook(symbol=symbol, depth=200)
-            last_book = None
-            event_count = 0
-            next_event = next(l2_source, None)
-            first_l2_ms = next_event.available_ms if next_event is not None else None
-            l2_arrivals = []
-            for at_ms, formation_id in sorted(decision_stamps):
-                while next_event is not None and next_event.available_ms <= at_ms:
-                    last_book = reconstructor.apply(next_event.payload)
-                    event_count += 1
-                    next_event = next(l2_source, None)
-                age_ms = (
-                    at_ms - last_book.available_at_ms
-                    if last_book is not None and last_book.available_at_ms <= at_ms
-                    else None
-                )
-                status = (
-                    "BEFORE_ARCHIVE_L2" if (
-                        first_l2_ms is not None and at_ms < first_l2_ms
-                    ) else "NO_PROVEN_L2" if age_ms is None
-                    else "L2_STALE" if age_ms > 2000
-                    else "L2_FRESH"
-                )
-                l2_arrivals.append({
-                    "formation_id": formation_id,
-                    "at_ms": at_ms,
-                    "l2_age_ms": age_ms,
-                    "l2_within_2000ms": status == "L2_FRESH",
-                    "source_status": status,
-                })
-            # Consume and validate the rest of the selected L200 window too;
-            # otherwise a late gap could be hidden from the archive audit.
+                for formation_id, _, _ in arrivals:
+                    age_ms = (
+                        candle.end_ms - last_book.available_at_ms
+                        if last_book is not None
+                        and last_book.available_at_ms < candle.end_ms
+                        else None
+                    )
+                    status = (
+                        "BEFORE_ARCHIVE_L2" if (
+                            first_l2_ms is not None
+                            and candle.end_ms < first_l2_ms
+                        ) else "NO_PROVEN_L2" if age_ms is None
+                        else "L2_STALE" if age_ms > 2000
+                        else "L2_FRESH"
+                    )
+                    l2_arrivals.append({
+                        "formation_id": formation_id,
+                        "at_ms": candle.end_ms,
+                        "l2_age_ms": age_ms,
+                        "l2_within_2000ms": status == "L2_FRESH",
+                        "source_status": status,
+                    })
+            # Complete the source integrity scan without handing future
+            # events to the venue after the replay's last closed candle.
             while next_event is not None:
-                last_book = reconstructor.apply(next_event.payload)
+                reconstructor.apply(next_event.payload)
                 event_count += 1
                 next_event = next(l2_source, None)
             counts = Counter(outcome for _, outcome, _ in decisions)
@@ -217,6 +223,7 @@ try:
                 ).items())),
                 "l2_arrival_evidence": l2_arrivals,
                 "l2_is_not_protection_health": True,
+                "l2_delivered_to_native_exchange": True,
                 "source_refusals": [
                     {"formation_id": fid, "reason": why}
                     for fid, outcome, why in decisions
