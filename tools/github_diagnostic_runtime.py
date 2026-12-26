@@ -400,7 +400,8 @@ def _palantir_box_snapshot(store, *, since_ms=None, until_ms=None):
         else:
             rows = store._connection.execute(
                 "SELECT * FROM robot_candidates WHERE trading_account_id=? "
-                "AND approved_at_ms >= ? AND approved_at_ms < ? "
+                "AND ((approved_at_ms >= ? AND approved_at_ms < ?) "
+                "OR status IN ('APPROVED', 'OPEN')) "
                 "ORDER BY approved_at_ms, candidate_id LIMIT 2001",
                 (account.value, since_ms, until_ms),
             ).fetchall()
