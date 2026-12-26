@@ -1042,7 +1042,8 @@ def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
                                  issuer_key=issuer, audience=AUDIENCE, now=NOW)
     snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 2,
                 "counts": {"APPROVED": 1},
-                "admission": {"sample_count": 3, "truncated": True,
+                "admission": {"scope": "ALL_PATTERNS_PAPER_AUTO",
+                              "sample_count": 3, "truncated": True,
                               "wait_reasons": {"SYMBOL_OWNED": 2}}}
     reply = protocol.process_request(
         wire, **kw, palantir_box_summary=lambda: snapshot)
