@@ -42,6 +42,40 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result, {"state": "OBSERVED", "pattern": "IKIGAI_BOX",
                                   "scanned": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
 
+    def test_account_isolation_and_boundary_limit(self):
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute(
+            "INSERT INTO robot_candidates VALUES ('live', 0, 'foreign', "
+            "'{\"pattern\":\"IKIGAI_BOX\"}', 'APPROVED')")
+        self.db.executemany(
+            "INSERT INTO robot_candidates VALUES ('paper', ?, ?, ?, ?)",
+            [(10 + i, "extra" + str(i), '{"pattern":"WEDGE"}', "APPROVED")
+             for i in range(1997)])
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        def decode(row):
+            import json
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            result = _palantir_box_snapshot(self.store)
+        self.assertEqual(result["scanned"], 2000)
+        self.assertEqual(result["counts"], {"APPROVED": 1, "OPEN": 1})
+
+    def test_missing_pattern_rejects_partial_aggregate(self):
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute("UPDATE robot_candidates SET signal_snapshot_json='{}' "
+                        "WHERE candidate_id='b'")
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        def decode(row):
+            import json
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            with self.assertRaisesRegex(ValueError, "classification unavailable"):
+                _palantir_box_snapshot(self.store)
+
     def test_unavailable_runtime_fails_closed(self):
         self.store.get_robot_runtime_state = lambda account: None
         with self.assertRaises(ValueError):
