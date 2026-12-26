@@ -52,7 +52,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Provide original Scanner pivot analysis dependencies
-        run: python -m pip install pandas==2.2.3
+        run: python -m pip install pandas==2.2.3 requests==2.34.2
       - name: Compile AXIS historical Rising Wedge replay entrypoint
         env:
           PYTHONDONTWRITEBYTECODE: '1'
