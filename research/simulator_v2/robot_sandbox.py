@@ -800,6 +800,94 @@ class ConnectedSimulationRobot:
             self._source_candidate_ids.append(source.candidate_id)
         return preview
 
+    def arm_historical_paper_auto(self) -> None:
+        """Enable only this run-private PAPER_AUTO state; never touch PAPER."""
+        self._require_open()
+        now = self.virtual_clock_ms()
+        if (self._store.get_paper_account(self.account_id) is None
+                or self._store.get_robot_runtime_state(self.account_id) is None
+                or self.account_id.value != "simulation:" + self.session.account.simulation_run_id
+                or getattr(self._store, "_allow_simulation_box_accounts", False) is not True):
+            raise SimulationExecutionNotConnected("isolated PAPER_AUTO account unavailable")
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        if state is None:
+            state = self._store.initialize_robot_autopilot_state(
+                self.account_id, updated_at_ms=0,
+            )
+        if state.mode == "PAPER_AUTO":
+            return
+        if state.mode != "OFF":
+            raise SimulationExecutionNotConnected("historical PAPER_AUTO mode transition refused")
+        self._store.update_robot_autopilot_state(
+            self.account_id, mode="PAPER_AUTO", reason="historical-simulation",
+            expected_version=state.version, updated_at_ms=now,
+        )
+
+    def _historical_box_candidate_fresh(self, symbol: str, snapshot: dict) -> bool | None:
+        """Use the PAPER freshness predicate on the already committed Scanner bars."""
+        import pattern_freshness
+
+        scanner = self.session.ikigai_scanner
+        if (scanner is None or symbol != self.session.account.symbol
+                or snapshot.get("pattern") != "IKIGAI_BOX"):
+            return None
+        try:
+            timeframe = str(snapshot["identity"]["timeframe"]) + "m"
+            bars = scanner._bars[timeframe]
+            source_open = snapshot["decision_time_ms"]
+            interval = 300_000 if timeframe == "5m" else 60_000
+            now = self.virtual_clock_ms()
+            if (not bars or not any(c.start_ms == source_open for c in bars)
+                    or bars[-1].end_ms > now):
+                return None
+            after = tuple({
+                "closed": True, "timeframe": timeframe.removesuffix("m"),
+                "time_ms": c.start_ms, "high": str(c.high),
+                "low": str(c.low), "close": str(c.close),
+            } for c in bars if c.start_ms >= source_open + interval)
+            return pattern_freshness.pattern_candidate_fresh(
+                snapshot, after, now_ms=now,
+            )
+        except (KeyError, ValueError, TypeError, ArithmeticError,
+                pattern_freshness.PatternFreshnessError):
+            return None
+
+    def decide_staged_box_paper_auto(self, *, protection_healthy=None):
+        """One canonical PAPER_AUTO arrival; a missing protection proof is WAIT."""
+        from terminal.application.robot_autopilot_shadow import (
+            SOURCE_BOX_PLAN, admit_arrived_auto_candidate,
+            prepare_arrival_portfolio,
+        )
+
+        self._require_open()
+        source_id = self.current_candidate_id
+        if source_id is None:
+            raise SimulationExecutionNotConnected("no historically frozen Box source")
+        source = self._store.get_robot_candidate(source_id)
+        if (source is None or source.trading_account_id != self.account_id
+                or source.status != "BOX_PLAN_ONLY"
+                or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"):
+            raise SimulationExecutionNotConnected("historical Box source unproven")
+        if protection_healthy is not None and not callable(protection_healthy):
+            raise TypeError("protection health must be an authoritative callback")
+        health = protection_healthy if protection_healthy is not None else (lambda: None)
+        prepared = prepare_arrival_portfolio(
+            self._store_path, self.account_id, source=SOURCE_BOX_PLAN,
+            candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
+        )
+        if prepared is None:
+            return None
+        try:
+            return admit_arrived_auto_candidate(
+                self._store, self.account_id, source=SOURCE_BOX_PLAN,
+                candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
+                candidate_fresh=self._historical_box_candidate_fresh,
+                protection_healthy=health, prepared_arrival=prepared,
+                simulation_replay=True,
+            )
+        finally:
+            prepared.close()
+
     def admit(
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
