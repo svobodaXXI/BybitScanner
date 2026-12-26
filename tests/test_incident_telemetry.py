@@ -59,18 +59,20 @@ class IncidentTelemetryTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertEqual(len(result["facts"]["incident_id"]), 32)
 
-    def test_diagnostic_host_classification_does_not_guess_vps(self):
-        with tempfile.TemporaryDirectory() as root:
-            config = Path(root) / "config.json"
+    def test_diagnostic_host_classification_requires_explicit_identity(self):
+        with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(telemetry.diagnostic_runtime_source(
-                platform="nt", vps_config=config), "LOCAL")
+                platform="nt"), "LOCAL")
             self.assertEqual(telemetry.diagnostic_runtime_source(
-                platform="posix", vps_config=config), "UNKNOWN")
-            config.write_text("{}")
+                platform="posix"), "UNKNOWN")
             self.assertEqual(telemetry.diagnostic_runtime_source(
-                platform="posix", vps_config=config), "VPS")
+                platform="posix", deployment_identity="vps"), "VPS")
             self.assertEqual(telemetry.diagnostic_runtime_source(
-                platform="other", vps_config=config), "UNKNOWN")
+                platform="nt", deployment_identity="vps"), "UNKNOWN")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix", deployment_identity="local"), "UNKNOWN")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="other", deployment_identity="vps"), "UNKNOWN")
 
     def test_unknown_host_emits_warning_once_without_startup_failure(self):
         with patch.object(telemetry, "_active", None):
