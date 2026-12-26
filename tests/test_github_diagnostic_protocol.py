@@ -1034,3 +1034,27 @@ def test_palantir_rejects_unavailable_reader_and_private_fields(context):
         local = dict(kw, reserve=lambda rid, digest: True)
         with pytest.raises(ValueError):
             protocol.process_request(wire, **local, palantir_box_summary=lambda: raw)
+
+
+def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
+    payload, _, kw, _, issuer, responder, _, _ = context
+    wire = protocol.sign_request(dict(payload, operation="palantir_box_summary"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 2,
+                "counts": {"APPROVED": 1},
+                "admission": {"sample_count": 3, "truncated": True,
+                              "wait_reasons": {"SYMBOL_OWNED": 2}}}
+    reply = protocol.process_request(
+        wire, **kw, palantir_box_summary=lambda: snapshot)
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW) == snapshot
+    for extra in ({"raw_decisions": []},
+                  {"wait_reasons": {"PRIVATE_REASON": 1}},
+                  {"wait_reasons": {"SYMBOL_OWNED": True}},
+                  {"wait_reasons": {"SYMBOL_OWNED": 4}}):
+        invalid = dict(snapshot, admission=dict(snapshot["admission"], **extra))
+        with pytest.raises(ValueError):
+            protocol.process_request(
+                wire, **dict(kw, reserve=lambda rid, digest: True),
+                palantir_box_summary=lambda: invalid)
