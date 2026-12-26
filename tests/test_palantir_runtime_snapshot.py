@@ -42,6 +42,33 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result, {"state": "OBSERVED", "pattern": "IKIGAI_BOX",
                                   "scanned": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
 
+    def test_real_candidate_decoder_validates_hash(self):
+        import hashlib
+        from terminal.persistence.sqlite_store import _robot_candidate_from_row
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute("DROP TABLE robot_candidates")
+        self.db.execute(
+            "CREATE TABLE robot_candidates (candidate_id TEXT, trading_account_id TEXT, "
+            "symbol TEXT, status TEXT, signal_snapshot_json TEXT, snapshot_sha256 TEXT, "
+            "robot_state_json TEXT, state_revision INTEGER, approved_at_ms INTEGER, "
+            "updated_at_ms INTEGER)")
+        snapshot = '{"pattern":"IKIGAI_BOX"}'
+        digest = hashlib.sha256(snapshot.encode()).hexdigest()
+        self.db.execute(
+            "INSERT INTO robot_candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("box-1", "paper", "BTCUSDT", "APPROVED", snapshot, digest,
+             None, 0, 100, 100))
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        result = _palantir_box_snapshot(self.store)
+        self.assertEqual(result["counts"], {"APPROVED": 1})
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute("UPDATE robot_candidates SET snapshot_sha256=?", ("0" * 64,))
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        with self.assertRaises(Exception):
+            _palantir_box_snapshot(self.store)
+
     def test_account_isolation_and_boundary_limit(self):
         self.db.execute("PRAGMA query_only=OFF")
         self.db.execute(
