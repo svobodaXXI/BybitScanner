@@ -11,11 +11,15 @@ from research.simulator_v2.causal_ingress import CausalIngress
 
 
 class HistoricalExecutionFlowReplay:
-    def __init__(self, events, *, end_ms, history=()):
+    def __init__(self, events, *, end_ms, history=(), retain_decisions=True):
         self.events = iter(events)
         self.end_ms = end_ms
         self.history = tuple(history or ())
+        if type(retain_decisions) is not bool:
+            raise TypeError("retain_decisions must be boolean")
+        self.retain_decisions = retain_decisions
         self.decisions = []
+        self.decision_count = 0
         self.candidate_id = None
         self.processed = 0
         self._robot = None
@@ -106,7 +110,9 @@ class HistoricalExecutionFlowReplay:
         self._ingress.advance_decision_cut(cut)
         decision = self._driver.decide()
         if decision is not None:
-            self.decisions.append(decision)
+            self.decision_count += 1
+            if self.retain_decisions:
+                self.decisions.append(decision)
 
     def advance_before(self, boundary_ms):
         if self._driver is None:
@@ -141,7 +147,7 @@ class HistoricalExecutionFlowReplay:
         self.begin(robot, observation)
         try:
             self.advance_before(self.end_ms + 1)
-            if not self.decisions:
+            if not self.decision_count:
                 raise RuntimeError("no post-preparation historical execution pass")
         finally:
             self.close()
