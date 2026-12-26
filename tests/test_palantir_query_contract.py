@@ -61,6 +61,31 @@ class PalantirQueryContractTests(unittest.TestCase):
                     validate_query({**self.query, **change})
 
 
+class PalantirIssuerIntegrationTests(unittest.TestCase):
+    def test_trusted_issuer_signs_fixed_box_operation_and_rejects_commands(self):
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import eddsa
+        from tools.github_diagnostic_issuer import make_request
+        issuer = ECC.generate(curve="Ed25519")
+        responder = ECC.generate(curve="Ed25519")
+        seed = eddsa.export_private_key(issuer, format="raw").hex()
+        public = {"audience": "a" * 32,
+                  "issuer_public": issuer.public_key().export_key(format="raw").hex(),
+                  "responder_public": responder.public_key().export_key(format="raw").hex()}
+        base = {"request_id": "b" * 32, "issued_at": 1800000000,
+                "expires_at": 1800000060}
+        wire = make_request(public, {**base, "operation": "palantir_box_summary"},
+                            seed, 1800000001)
+        self.assertIn(b"palantir_box_summary", wire)
+        for operation in ("start", "owner_status", "delete", "sql"):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                make_request(public, {**base, "operation": operation},
+                             seed, 1800000001)
+        with self.assertRaises(ValueError):
+            make_request(public, {**base, "operation": "palantir_box_summary",
+                                  "query": "SELECT * FROM robot_candidates"},
+                         seed, 1800000001)
+
 if __name__ == "__main__":
     unittest.main()
 
