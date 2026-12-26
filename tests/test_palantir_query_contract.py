@@ -76,7 +76,7 @@ class PalantirWaitReasonsTests(unittest.TestCase):
             {"mode": "PAPER_AUTO", "outcome": "ALLOW",
              "reason_code": "OTHER", "count": 1}]}
         self.assertEqual(paper_wait_reason_summary(source),
-                         {"scope": "ALL_PATTERNS_PAPER_AUTO",
+                         {"scope": "IKIGAI_BOX_PAPER_AUTO",
                           "sample_count": 4, "truncated": True,
                           "wait_reasons": {"SYMBOL_OWNED": 2}})
 
