@@ -407,6 +407,19 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertIsNotNone(venue.pending)
                 self.assertEqual(venue.pending.order_id, intent["order_id"])
                 self.assertFalse(venue._robot_limits)
+                boundary = venue.virtual_time_ms + 60_000
+                session.step(minute(venue.virtual_time_ms // 60_000))
+                expiry_ms = max(int(intent["expires_at_ms"]) + 1, boundary + 1)
+                venue.on_historical_book(BookState(
+                    raw.symbol.value, expiry_ms, expiry_ms, 2, 2,
+                    ((D("101.5"), D("1000")),),
+                    ((D("102"), D("1000")), (D("103"), D("1000"))),
+                ))
+                self.assertEqual(venue.events[-1].kind, "CANCELLED")
+                self.assertEqual(venue.events[-1].order_id, intent["order_id"])
+                robot.after_committed_minute()
+                self.assertIsNone(venue.pending)
+                self.assertFalse(venue._robot_limits)
                 self.assertEqual(session.account.fills, ())
                 return
             self.assertTrue(robot._dispatch_simulation_wedge(
