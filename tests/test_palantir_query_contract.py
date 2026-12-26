@@ -20,6 +20,13 @@ class PalantirQueryContractTests(unittest.TestCase):
         self.assertEqual(validate_query(self.query), original)
         self.assertEqual(self.query, original)
 
+    def test_runtime_address_must_match_local_owner(self):
+        self.assertEqual(validate_query(self.query, expected_runtime_id="a" * 32), self.query)
+        for owner in ("b" * 32, "unknown", ""):
+            with self.subTest(owner=owner):
+                with self.assertRaises(ValueError):
+                    validate_query(self.query, expected_runtime_id=owner)
+
     def test_rejects_unsupported_or_extra_fields(self):
         for key, value in (("kind", "sql"), ("pattern", "ANY"),
                            ("runtime_id", "unknown"), ("page_size", 26),
