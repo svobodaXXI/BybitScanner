@@ -236,7 +236,10 @@ def _safe_palantir_box_summary(raw):
     """Public aggregate only: no candidate identifiers or raw fields."""
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
-    if (type(raw) is not dict or set(raw) != {"state", "pattern", "scanned", "counts"}
+    expected = {"state", "pattern", "scanned", "counts"}
+    if "admission" in raw if type(raw) is dict else False:
+        expected.add("admission")
+    if (type(raw) is not dict or set(raw) != expected
             or raw["state"] != "OBSERVED" or raw["pattern"] != "IKIGAI_BOX"
             or type(raw["scanned"]) is not int or not 0 <= raw["scanned"] <= 2000
             or type(raw["counts"]) is not dict or len(raw["counts"]) > 16):
@@ -249,6 +252,19 @@ def _safe_palantir_box_summary(raw):
         total += count
     if total > raw["scanned"]:
         raise ValueError("inconsistent Palantir summary")
+    if "admission" in raw:
+        admission = raw["admission"]
+        if (type(admission) is not dict
+                or set(admission) != {"sample_count", "truncated", "wait_reasons"}
+                or type(admission["sample_count"]) is not int
+                or not 0 <= admission["sample_count"] <= 1000
+                or type(admission["truncated"]) is not bool
+                or type(admission["wait_reasons"]) is not dict
+                or not set(admission["wait_reasons"]) <= {
+                    "PORTFOLIO_AGGREGATE_CAP", "REENTRY_THESIS_UNPROVEN", "SYMBOL_OWNED"}
+                or any(type(n) is not int or n < 1 for n in admission["wait_reasons"].values())
+                or sum(admission["wait_reasons"].values()) > admission["sample_count"]):
+            raise ValueError("unsafe Palantir admission aggregate")
     return raw
 
 
