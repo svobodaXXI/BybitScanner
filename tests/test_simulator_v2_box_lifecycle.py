@@ -297,6 +297,36 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.exchange.events, ())
             self.assertEqual(session.exchange.robot_limits, ())
 
+    def test_direct_historical_admission_rejects_synthetic_health_without_decision(self):
+        session = self._detected_session("historical_direct_health_refusal")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            robot.prepare_candidate(observation, source_only=True)
+            before = robot._store.load_robot_candidates(robot.account_id)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected,
+                "arbitrary callback refused",
+            ):
+                robot.decide_staged_box_paper_auto(
+                    protection_healthy=lambda: True,
+                )
+            self.assertEqual(
+                robot._store.load_robot_candidates(robot.account_id), before,
+            )
+            self.assertEqual(
+                robot._store.count_robot_auto_decisions(robot.account_id), 0,
+            )
+            self.assertFalse(session.exchange.events)
+            self.assertFalse(session.account.fills)
+            decision = robot.decide_staged_box_paper_auto()
+            self.assertEqual(
+                (decision.result.outcome, decision.result.reason_code),
+                ("WAIT", "PROTECTION_HEALTH_UNKNOWN"),
+            )
+
     def test_native_box_source_only_never_shortcuts_paper_auto(self):
         session = self._detected_session("box_source_only_auto")
         observation = session.ikigai_scanner.observations[-1]
