@@ -296,12 +296,13 @@ class VirtualExchange:
             event_at_ms=book.available_at_ms, side=side, quantity=quantity,
             price=plan[0], fee_rate=self.taker_fee_rate, suffix="_fill",
         )
-        # Full exhaustion invalidates this snapshot for further admissions.
+        # Both sides must reflect earlier native fills, not just this close.
+        # Otherwise a later reader could observe already consumed liquidity.
         remaining_book = BookState(
             book.symbol, book.available_at_ms, book.engine_at_ms,
             book.update_id, book.sequence,
-            residual if side == "SELL" else book.bids,
-            residual if side == "BUY" else book.asks,
+            residual if side == "SELL" else remaining_depth["SELL"],
+            residual if side == "BUY" else remaining_depth["BUY"],
         ) if residual else None
         self.account.append(receipt)
         self._account_quote_closes[order_id] = (exec_id, receipt)
