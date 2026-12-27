@@ -1686,7 +1686,7 @@ class ConnectedSimulationRobot:
                 self._store, obligation, trade, now_ms=fill.virtual_time_ms,
             )
             return
-        from terminal.runtime.paper_runtime import finalize_account_protection_obligation
+        from terminal.application.robot_protection_owner import finalize_account_protection_obligation
 
         def reject_partial(*args, **kwargs):
             raise RuntimeError("SIMULATION partial lineage not connected")

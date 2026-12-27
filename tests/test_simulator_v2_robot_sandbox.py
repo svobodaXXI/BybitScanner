@@ -522,6 +522,51 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     TradingAccountId("paper")), ())
                 self.assertEqual(session.account.fills, (fill,))
                 self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+
+                # The shared dispatch boundary must not confuse an accepted
+                # venue request with a durable execution, even after retreat.
+                from terminal.application.robot_protection_owner import (
+                    dispatch_account_protection_obligation,
+                )
+                from terminal.paper.executor import PaperMarketExecutor
+                from types import SimpleNamespace
+                clock = [fill_ms + 30]
+                validator = PaperMarketExecutor(
+                    None, None, max_book_age_ms=1000, clock_ms=lambda: clock[0],
+                )
+                requests = []
+                port = SimpleNamespace(
+                    validate_book=validator.validate_book,
+                    execute=lambda **request: requests.append(request),
+                )
+
+                def unexpected(*args, **kwargs):
+                    self.fail("unproven protection must not finalize or attest a partial")
+
+                book = robot.market_book(raw.symbol.value)
+                def drive(account):
+                    return dispatch_account_protection_obligation(
+                        robot._store, account, first, now_ms=clock[0],
+                        recovery_book=book, streamed_book=lambda _: None,
+                        market_executor=port, partial_reader=unexpected,
+                        finalize=unexpected,
+                    )
+
+                with self.assertRaisesRegex(ValueError, "another account"):
+                    drive(TradingAccountId("paper"))
+                clock[0] += 1001
+                self.assertEqual(drive(robot.account_id), first)
+                self.assertEqual(requests, [])
+                clock[0] = book.received_at_ms
+                pending = drive(robot.account_id)
+                self.assertEqual(pending.status, "DISPATCHING")
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["order_id"], first.order_id)
+                self.assertEqual(requests[0]["exec_id"], first.exec_id)
+                self.assertEqual(requests[0]["trading_account_id"], robot.account_id)
+                self.assertEqual(requests[0]["quantity"].value, fill.quantity)
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
                 return
 
             if exit_kind == "STOP":
