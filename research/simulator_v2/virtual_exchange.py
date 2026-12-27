@@ -298,6 +298,9 @@ class VirtualExchange:
         self._active_protection = None
         self._robot_stop = None
         self._l2_book = remaining_book
+        # A protection sweep consumes this book's execution authority. Never
+        # expose its pre-close native residual as available to another owner.
+        self._native_l2_residual = None
         self._events.append(OrderEvent(
             order_id, "PROTECTION_FILLED", book.available_at_ms, order_type="MARKET",
         ))
