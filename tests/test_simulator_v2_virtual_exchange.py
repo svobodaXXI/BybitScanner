@@ -405,14 +405,13 @@ class VirtualExchangeTests(unittest.TestCase):
             exchange.reconcile_cancelled_robot_market(
                 "foreign-market", cancelled_at_ms=stamp + 1,
             )
+        # A book with insufficient original depth leaves MARKET pending.
         next_book = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
-                              first.bids, first.asks)
-        exchange.on_historical_book(next_book)
-        self.assertEqual(len(exchange.account.fills), 1)
-        with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
-            exchange.reconcile_cancelled_robot_market(
-                "pending-native-market", cancelled_at_ms=stamp + 1,
-            )
+                              first.bids, ((D("101"), D("0.5")),))
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            exchange.on_historical_book(next_book)
+        self.assertEqual(len(exchange.account.fills), 0)
+        self.assertEqual(len(exchange.robot_markets), 1)
 
     def test_quote_owner_rejects_competing_native_stop_without_mutation(self):
         exchange = VirtualExchange(
