@@ -3711,6 +3711,20 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_paper_entry_defers_ro_but_keeps_campaign(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True)
 
+    def test_archive_preflight_native_reservation_mode_is_explicit_and_scoped(self):
+        from tests.historical_wedge_paper_preflight import run_archive_with_native_reservation
+
+        key = "BYBITSCANNER_STOP_REENTRY_AUTO"
+        with patch.dict(os.environ, {key: "0"}):
+            self.assertEqual(run_archive_with_native_reservation(lambda: os.environ[key]), "1")
+            self.assertEqual(os.environ[key], "0")
+            def refuse():
+                self.assertEqual(os.environ[key], "1")
+                raise RuntimeError("isolated archive refused")
+            with self.assertRaisesRegex(RuntimeError, "isolated archive refused"):
+                run_archive_with_native_reservation(refuse)
+            self.assertEqual(os.environ[key], "0")
+
     def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
 

@@ -8,6 +8,7 @@ proof of independent REST, live coverage, queue latency or source continuity.
 from contextlib import nullcontext
 from dataclasses import dataclass
 import json
+import os
 import sys
 from unittest.mock import patch
 
@@ -116,6 +117,18 @@ class NextQuoteWitness:
         }
 
 
+def run_archive_with_native_reservation(archive_main):
+    """Select the native first-attempt campaign in this isolated test only.
+
+    The canonical Admission adapter is opt-in. Without this setting it can
+    legitimately return ALLOW without creating the reservation that native
+    Wedge entry requires. Do not inherit a workstation shell default.
+    """
+    with patch.dict(os.environ, {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+        print("PREFLIGHT_NATIVE_REENTRY_AUTO 1 (ISOLATED_SIMULATION)", flush=True)
+        return archive_main()
+
+
 def main():
     from research.simulator_v2.axis_rising_wedge_followthrough import main as archive_main
     from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
@@ -127,6 +140,23 @@ def main():
     witnesses = []
     commit = ConnectedSimulationRobot._commit_simulation_wedge
     deliver = ConnectedSimulationRobot.after_historical_book_with_protection
+    arrive = ConnectedSimulationRobot.observe_closed_wedge_paper_auto
+
+    def verify_arrival(robot):
+        if not robot.account_id.value.startswith("simulation:"):
+            raise RuntimeError("archive arrival requires SIMULATION account")
+        results = arrive(robot)
+        if any(outcome == "ALLOW" for _, outcome, _ in results):
+            candidate_id = robot.current_candidate_id
+            attempt = robot._store.get_robot_reentry_attempt_index(
+                robot.account_id, candidate_id)
+            risk = robot._store.get_robot_reentry_attempt_risk(
+                robot.account_id, candidate_id)
+            if attempt != 1 or risk is None or not risk.is_finite() or risk <= 0:
+                raise RuntimeError("historical ALLOW without first-attempt reservation")
+            print("PREFLIGHT_FIRST_ATTEMPT_RESERVED", candidate_id, attempt, risk,
+                  flush=True)
+        return results
 
     def capture(robot, original, ready_epoch, **kwargs):
         committed = commit(robot, original, ready_epoch, **kwargs)
@@ -154,8 +184,9 @@ def main():
         return deliver(robot, state, **kwargs)
 
     with patch.object(ConnectedSimulationRobot, "_commit_simulation_wedge", capture), patch.object(
-            ConnectedSimulationRobot, "after_historical_book_with_protection", observe):
-        archive_main()
+            ConnectedSimulationRobot, "after_historical_book_with_protection", observe), patch.object(
+            ConnectedSimulationRobot, "observe_closed_wedge_paper_auto", verify_arrival):
+        run_archive_with_native_reservation(archive_main)
     reports = [w.report() for w in witnesses]
     print("PAPER_NEXT_QUOTE_PREFLIGHT", json.dumps(reports, sort_keys=True), flush=True)
     if not reports or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in reports):
