@@ -496,6 +496,10 @@ class VirtualExchange:
     def synchronize_robot_stop(
         self, request: RobotStopRequest | None, *, synchronized_at_ms: int,
     ) -> None:
+        # The account quote owner is the sole protective exit authority.
+        # A second native STOP would create competing close obligations.
+        if self._account_quote_protection and request is not None:
+            raise ValueError("quote owner forbids a second native STOP owner")
         if self.execution_mode == "HISTORICAL_L2":
             if self._pending is not None or self._active_protection is not None:
                 raise ValueError("legacy and native Robot exchange modes cannot mix")
