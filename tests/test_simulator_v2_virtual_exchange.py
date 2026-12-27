@@ -380,6 +380,26 @@ class VirtualExchangeTests(unittest.TestCase):
                 first.bids, first.asks,
             ))
 
+    def test_quote_owner_rejects_competing_native_stop_without_mutation(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("3")),))
+        exchange.on_historical_book(first)
+        before_events = exchange.events
+        with self.assertRaisesRegex(ValueError, "second native STOP owner"):
+            exchange.synchronize_robot_stop(
+                RobotStopRequest("competing-stop", "LONG", D("98")),
+                synchronized_at_ms=stamp,
+            )
+        self.assertIsNone(exchange.robot_stop)
+        self.assertEqual(exchange.events, before_events)
+        self.assertEqual(exchange.account.fills, ())
+
     def test_same_book_quote_close_uses_native_residual_and_is_idempotent(self):
         exchange = VirtualExchange(
             account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
