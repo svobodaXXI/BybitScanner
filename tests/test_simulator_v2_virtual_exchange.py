@@ -380,6 +380,48 @@ class VirtualExchangeTests(unittest.TestCase):
                 first.bids, first.asks,
             ))
 
+    def test_explicit_native_market_cancel_unblocks_same_book_protection(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("1")),))
+        exchange.on_historical_book(first)
+        for identity in ("native-filled", "native-unfilled"):
+            exchange.submit_robot_market(
+                MarketRequest(identity, "BUY", D("1")), submitted_at_ms=stamp,
+            )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 1)
+        self.assertEqual(tuple(item.order_id for item in exchange.robot_markets),
+                         ("native-unfilled",))
+        with self.assertRaisesRegex(ValueError, "reconciled orders"):
+            exchange.execute_account_protection_close(
+                order_id="protected-close", exec_id="protected-exec",
+                side="SELL", quantity=D("1"), book=current,
+            )
+        exchange.reconcile_cancelled_robot_market(
+            "native-unfilled", cancelled_at_ms=stamp + 1,
+        )
+        self.assertEqual(exchange.robot_markets, ())
+        self.assertEqual(exchange.events[-1].kind, "CANCELLED")
+        self.assertEqual(exchange.events[-1].order_id, "native-unfilled")
+        with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
+            exchange.reconcile_cancelled_robot_market(
+                "native-unfilled", cancelled_at_ms=stamp + 1,
+            )
+        close = exchange.execute_account_protection_close(
+            order_id="protected-close", exec_id="protected-exec",
+            side="SELL", quantity=D("1"), book=current,
+        )
+        self.assertEqual(close.quantity, D("1"))
+        self.assertEqual(len(exchange.account.fills), 2)
+
     def test_native_market_cancel_requires_exact_delivered_book_cut(self):
         exchange = VirtualExchange(
             account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
