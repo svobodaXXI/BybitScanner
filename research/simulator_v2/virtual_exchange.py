@@ -240,8 +240,9 @@ class VirtualExchange:
         """Synchronous full reduce-only MARKET, authorized by the account owner.
 
         Replay by immutable identity returns its original receipt, not another
-        sweep. This initial port refuses concurrent venue orders and same-event
-        reuse of entry depth; the owner must reconcile those first.
+        sweep. Native fills on the same book consume a shared residual-depth
+        journal. Unreconciled orders remain blocked; this method never
+        cancels them or assumes their ownership.
         """
         if not self._account_quote_protection:
             raise ValueError("external quote protection mode is not enabled")
