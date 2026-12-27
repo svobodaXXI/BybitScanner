@@ -7,6 +7,7 @@ from research.simulator_v2.historical_execution_flow import HistoricalExecutionF
 
 class _Exchange:
     execution_mode = "HISTORICAL_L2"
+    account_quote_protection_enabled = False
 
     def __init__(self, calls):
         self.calls = calls
