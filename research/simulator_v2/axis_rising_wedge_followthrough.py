@@ -56,12 +56,17 @@ def main():
     parser.add_argument("--book-sha256", required=True)
     parser.add_argument("--trade-sha256-next", required=True)
     parser.add_argument("--book-sha256-next", required=True)
+    parser.add_argument("--archive-dir", type=Path, default=Path("historical-data") / SYMBOL)
+    parser.add_argument("--quote-owner", action="store_true",
+                        help="native account STOP/TAKE owner, execution-only regression")
     args = parser.parse_args()
     for value in (args.trade_sha256, args.book_sha256,
                   args.trade_sha256_next, args.book_sha256_next):
         if re.fullmatch(r"[0-9a-f]{64}", value) is None:
             parser.error("original archive SHA-256 must be 64 lowercase hex characters")
-    root = Path("historical-data") / SYMBOL
+    root = args.archive_dir
+    print("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
+    print("PROTECTION_OWNER", "NATIVE_QUOTE" if args.quote_owner else "LEGACY_VENUE", flush=True)
     registry = InstrumentRegistry(requests.Session())
     registry.refresh()
     instrument = registry.get(SYMBOL)
@@ -149,6 +154,8 @@ def main():
             ),
         )
         events = merge_market_events(books, trades, tie_first="L2")
+        if args.quote_owner:
+            session.exchange.enable_account_quote_protection()
         with ConnectedSimulationRobot(
             session, tick_size=instrument.tick_size,
             terms=terms, instrument=instrument,
@@ -190,6 +197,9 @@ def main():
                 print("VENUE_EVENTS", session.exchange.events[-20:], flush=True)
                 print("FINAL", row.status, row.robot_state, flush=True)
                 print("POSITION", session.account.snapshot(as_of_ms=session.virtual_time_ms), flush=True)
+                if args.quote_owner:
+                    print("QUOTE_OWNER_INGRESS", robot.protection_ingress_recent(60), flush=True)
+                    print("COVERAGE_ROLES", robot.robot_protection_coverage_roles(), flush=True)
                 print("STOP_SETTLEMENT", session.exchange.last_historical_stop_settlement, flush=True)
                 print("TAKE_SETTLEMENT", session.exchange.last_historical_take_settlement, flush=True)
             finally:

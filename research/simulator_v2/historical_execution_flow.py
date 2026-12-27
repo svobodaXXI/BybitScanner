@@ -123,7 +123,8 @@ class HistoricalExecutionFlowReplay:
         if (venue.account_quote_protection_enabled and books
                 and (trades or len(books) != 1)):
             raise ValueError(
-                "quote-owner historical execution requires one unambiguous L2 book"
+                "quote-owner historical execution requires one unambiguous L2 book "
+                f"at {stamp} (books={len(books)}, trades={len(trades)})"
             )
         fill_index = len(self._robot.session.account.fills)
         event_index = len(venue.events)
