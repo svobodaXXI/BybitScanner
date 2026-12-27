@@ -252,7 +252,11 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
                 )
                 return
             self.assertEqual(book.available_at_ms, 60002)
-            self.assertEqual(len(fills), 1)
+            self.assertEqual(
+                len(fills), 1,
+                f"venue_events={venue.events!r}; pending={venue.robot_markets!r}; "
+                f"account_fills={account.fills!r}; book={book!r}",
+            )
             self.assertEqual(events[0].order_id, "flow-entry")
             self.assertEqual(fills[0].fill_id, "flow-entry_fill")
             close = venue.execute_account_protection_close(
