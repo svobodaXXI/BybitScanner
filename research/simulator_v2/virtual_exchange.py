@@ -218,6 +218,8 @@ class VirtualExchange:
         self._robot_stop: RobotStopRequest | None = None
         self._account_quote_protection = False
         self._account_quote_closes: dict[str, tuple[str, VirtualFill]] = {}
+        # Execution depth remaining after native orders on the original book.
+        self._native_l2_residual: tuple[BookState, dict[str, tuple]] | None = None
 
     @property
     def account_quote_protection_enabled(self) -> bool:
@@ -1244,7 +1246,7 @@ class VirtualExchange:
                 position += sign * quantity
         finally:
             self._l2_book = previous
-        return tuple(planned)
+        return tuple(planned), depth
 
     def _commit_native_l2_book(self, book: BookState) -> VirtualFill | None:
         """Commit planned native fills and publish the new book state.
@@ -1253,7 +1255,7 @@ class VirtualExchange:
         TAKE_FILLED with settlement evidence for a full-position exit. The
         caller owns causal ordering and settlement of the aggregate STOP.
         """
-        planned = self._plan_native_l2_book(book)
+        planned, residual_depth = self._plan_native_l2_book(book)
         receipt = None
         prepared = []
         for request, _submitted, reduce_only, fill_price in planned:
@@ -1292,6 +1294,10 @@ class VirtualExchange:
         self._l2_book = book
         self._l2_event_at_ms = book.available_at_ms
         self._l2_event_kind = "BOOK"
+        # Record execution evidence separately from the original trigger quote.
+        # Do not expose it to protection execution until ordered receipt delivery
+        # and cancellation ownership are established.
+        self._native_l2_residual = (book, residual_depth)
         return receipt
 
     def _hold_native_stop_print(self, trade) -> None:
