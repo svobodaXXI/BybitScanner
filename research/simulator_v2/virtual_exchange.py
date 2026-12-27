@@ -1147,6 +1147,34 @@ class VirtualExchange:
             "SELL": tuple(evidence[1]["SELL"]),
         }
 
+    def preview_native_residual_protection(
+        self, *, book: BookState, side: str, quantity: Decimal,
+    ) -> Decimal | None:
+        """Price a full protection sweep on *remaining* native depth only.
+
+        Read-only evidence, not execution authority. No partial STOP/TAKE,
+        mutation, or fallback to the original quote on exhausted depth.
+        """
+        MarketRequest("native-residual-preview", side, quantity)
+        depth = self.native_l2_residual_for_book(book)
+        position = self.account.snapshot(
+            as_of_ms=book.available_at_ms, mark_price=book.best_bid[0],
+        ).position_quantity
+        if not position or quantity != abs(position) or (
+            side != ("SELL" if position > 0 else "BUY")
+        ):
+            raise ValueError("residual protection must exactly reduce exposure")
+        levels = depth[side]
+        remaining = quantity
+        cost = Decimal(0)
+        for price, available in levels:
+            used = min(remaining, available)
+            cost += price * used
+            remaining -= used
+            if remaining == 0:
+                return cost / quantity
+        return None
+
     @staticmethod
     def _l2_remaining_levels(
         levels: tuple[tuple[Decimal, Decimal], ...],
