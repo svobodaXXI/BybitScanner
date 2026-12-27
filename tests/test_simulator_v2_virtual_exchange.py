@@ -394,6 +394,32 @@ class VirtualExchangeTests(unittest.TestCase):
         )
         self.assertIn("native-exhaust-c", exchange._robot_markets)
 
+    def test_native_book_sell_depth_exhaustion_preserves_pending_order(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("2")),), ((D("101"), D("3")),))
+        exchange.on_historical_book(first)
+        for suffix in ("a", "b", "c"):
+            exchange.submit_robot_market(
+                MarketRequest("native-sell-exhaust-" + suffix, "SELL", D("1")),
+                submitted_at_ms=stamp,
+            )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 2)
+        self.assertEqual(
+            exchange.native_l2_residual_for_book(current)["SELL"], (),
+        )
+        self.assertEqual(
+            exchange.native_l2_residual_for_book(current)["BUY"], first.asks,
+        )
+        self.assertIn("native-sell-exhaust-c", exchange._robot_markets)
+
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
             with self.subTest(side=side):
