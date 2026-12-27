@@ -247,6 +247,66 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.account.fills, ())
             self.assertFalse(session.exchange.events)
 
+    def test_quote_owner_receives_l2_before_native_paper_auto_arrival(self):
+        from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+
+        session = VirtualReplaySession(
+            simulation_run_id="causal_pre_admission", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   return_value=None):
+            for index in range(31):
+                session.step(candle(index))
+        close = 32 * 60_000
+        session.exchange.enable_account_quote_protection()
+
+        def book(stamp, uid):
+            return MarketEvent(stamp * 10, "L2", {
+                "topic": "orderbook.200.BTCUSDT",
+                "type": "snapshot" if uid == 1 else "delta",
+                "ts": stamp, "cts": stamp - 1,
+                "data": {"s": "BTCUSDT", "u": uid, "seq": uid,
+                         "b": [["99", "5"]], "a": [["100", "7"]]},
+            })
+
+        replay = HistoricalExecutionFlowReplay(
+            (book(close - 2, 1), book(close - 1, 2), book(close + 1, 3)),
+            end_ms=close + 2,
+        )
+        with ConnectedSimulationRobot(session, tick_size=D("0.01"), terms=terms()) as robot:
+            robot.arm_historical_paper_auto()
+            replay.begin_before_admission(robot)
+            try:
+                replay.advance_before(close)
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(replay.candidate_id)
+                self.assertEqual(replay.decision_count, 0)
+                self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 2)
+                self.assertEqual(robot.market_book("BTCUSDT").received_at_ms, close - 1)
+                self.assertFalse(session.exchange.events)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {})
+
+                with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                           return_value=formation()):
+                    session.step(candle(31))
+                decisions = robot.observe_closed_box_paper_auto()
+                self.assertEqual(len(decisions), 1)
+                self.assertEqual(decisions[0][1:], ("WAIT", "PROTECTION_HEALTH_UNKNOWN"))
+                self.assertIsNotNone(robot.current_candidate_id)
+                self.assertEqual(robot._store.get_robot_candidate(
+                    robot.current_candidate_id).status, "BOX_PLAN_ONLY")
+                replay.advance_before(close + 2)
+                self.assertEqual(replay.candidate_id, robot.current_candidate_id)
+                self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 3)
+                self.assertFalse(session.exchange.events)
+                self.assertFalse(session.account.fills)
+            finally:
+                replay.close()
+
     def test_historical_l2_precedes_closed_scanner_m1_and_native_book_is_original(self):
         session = VirtualReplaySession(
             simulation_run_id="causal_native_book", symbol="BTCUSDT",
