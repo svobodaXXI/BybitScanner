@@ -436,6 +436,28 @@ class VirtualExchange:
             request.order_id, "SUBMITTED", submitted_at_ms, order_type="MARKET",
         ))
 
+    def reconcile_cancelled_robot_market(
+        self, order_id: str, *, cancelled_at_ms: int,
+    ) -> None:
+        """Apply an explicit, causally confirmed native MARKET cancellation.
+
+        The caller owns the cancellation evidence; this venue does not infer
+        cancellation from a protection trigger or an absent order projection.
+        """
+        pending = self._robot_markets.get(order_id)
+        if (self.execution_mode != "HISTORICAL_L2"
+                or pending is None
+                or type(cancelled_at_ms) is not int
+                or self._l2_event_at_ms is None
+                or self._l2_event_kind != "BOOK"
+                or cancelled_at_ms != self._l2_event_at_ms
+                or cancelled_at_ms <= pending[1]):
+            raise ValueError("native MARKET cancellation requires exact current L2 evidence")
+        del self._robot_markets[order_id]
+        self._events.append(OrderEvent(
+            order_id, "CANCELLED", cancelled_at_ms, order_type="MARKET",
+        ))
+
     def synchronize_robot_limits(
         self, requests: tuple[RobotLimitRequest, ...], *, synchronized_at_ms: int,
     ) -> None:
