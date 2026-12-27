@@ -4891,11 +4891,18 @@ class SQLiteStore:
         ).fetchone()[0]
         return json.loads(text)
 
-    def load_paper_portfolio_rows(self, account: TradingAccountId) -> dict[str, tuple[dict, ...]]:
+    def load_paper_portfolio_rows(
+        self, account: TradingAccountId, *, simulation_replay: bool = False,
+    ) -> dict[str, tuple[dict, ...]]:
         """Read account-scoped facts; caller holds the decision snapshot transaction."""
         self._assert_owner()
-        if account.value != "paper":
-            raise ValueError("portfolio collector is PAPER-only")
+        if (type(simulation_replay) is not bool
+                or (simulation_replay and (
+                    not account.value.startswith("simulation:")
+                    or not account.value.removeprefix("simulation:")
+                    or not self._box_account_allowed(account)))
+                or (not simulation_replay and account.value != "paper")):
+            raise ValueError("portfolio collector requires PAPER or explicit isolated SIMULATION")
         tables = ("paper_limit_orders", "box_order_ownership", "executions",
                   "position_projections", "trading_commands")
         return {table: tuple(self._aggregated_rows(

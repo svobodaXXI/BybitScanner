@@ -356,6 +356,24 @@ class NativeRobotSandboxTests(unittest.TestCase):
                             mark_legacy_approved=False,
                         )
                 if auto == "ALLOW":
+                    # The normal PAPER-only read refuses this private account.
+                    from terminal.application.paper_daily_equity import (
+                        paper_daily_equity_facts_in_transaction,
+                    )
+                    with robot._store.read_snapshot():
+                        self.assertFalse(paper_daily_equity_facts_in_transaction(
+                            robot._store, robot.account_id,
+                            as_of_ms=observation.available_at_ms,
+                            marks={}, max_mark_age_ms=0,
+                        ).data_available)
+                        equity = paper_daily_equity_facts_in_transaction(
+                            robot._store, robot.account_id,
+                            as_of_ms=observation.available_at_ms,
+                            marks={}, max_mark_age_ms=0, simulation_replay=True,
+                        )
+                        self.assertTrue(equity.data_available, equity)
+                        self.assertEqual(equity.baseline_equity_usdt, D("1000"))
+                        self.assertEqual(equity.current_adjusted_equity_usdt, D("1000"))
                     # Policy plumbing unit test, NOT historical coverage proof.
                     import os
                     with patch.dict(os.environ, {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):

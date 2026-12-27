@@ -1115,6 +1115,7 @@ class ConnectedSimulationRobot:
         prepared = prepare_arrival_portfolio(
             self._store_path, self.account_id, source=SOURCE_BOX_PLAN,
             candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
+            simulation_replay=True,
         )
         if prepared is None:
             return None
@@ -1180,7 +1181,7 @@ class ConnectedSimulationRobot:
             prepared = prepare_arrival_portfolio(
                 self._store_path, self.account_id, source=SOURCE_SCANNER,
                 candidate_ref=source_id, candidate_store_dir=directory,
-                clock_ms=self.virtual_clock_ms,
+                clock_ms=self.virtual_clock_ms, simulation_replay=True,
             )
             if prepared is None:
                 raise SimulationExecutionNotConnected("historical Scanner arrival not evaluated")

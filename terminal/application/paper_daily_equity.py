@@ -180,6 +180,7 @@ def compute_paper_daily_equity(
     as_of_ms: int,
     marks: Mapping[str, MarkPrice],
     max_mark_age_ms: int,
+    simulation_replay: bool = False,
 ) -> PaperDailyEquityFacts:
     """Pure PAPER-equity v1 facts from one consistent snapshot of account rows."""
     business_date, day_start_ms = msk_day_start_ms(as_of_ms)
@@ -189,7 +190,11 @@ def compute_paper_daily_equity(
                                      None, None, None, None, False, reason)
 
     try:
-        if (account is None or trading_account_id != "paper"
+        if (account is None or type(simulation_replay) is not bool
+                or (simulation_replay and (
+                    not trading_account_id.startswith("simulation:")
+                    or not trading_account_id.removeprefix("simulation:")))
+                or (not simulation_replay and trading_account_id != "paper")
                 or account.get("trading_account_id") != trading_account_id):
             raise _Unavailable(ACCOUNT_UNAVAILABLE)
         deposit = _decimal(account.get("initial_deposit_usdt"))
@@ -254,6 +259,7 @@ def paper_daily_equity_facts_in_transaction(
     store, account: TradingAccountId, *, as_of_ms: int,
     marks: Mapping[str, MarkPrice], max_mark_age_ms: int,
     _portfolio_snapshot=None,
+    simulation_replay: bool = False,
 ) -> PaperDailyEquityFacts:
     """Same facts from the caller's already open transaction (e.g. the admission one).
 
@@ -262,14 +268,22 @@ def paper_daily_equity_facts_in_transaction(
     """
     _require_inputs(as_of_ms, max_mark_age_ms)
     try:
+        if simulation_replay and (
+                not account.value.startswith("simulation:")
+                or not account.value.removeprefix("simulation:")
+                or not store._box_account_allowed(account)):
+            raise ValueError("isolated SIMULATION equity account required")
+        allowed = account.value == "paper" or simulation_replay is True
         if _portfolio_snapshot is None:
             record = store.get_paper_account(account)
-            rows = store.load_paper_portfolio_rows(account) if account.value == "paper" else None
+            rows = (store.load_paper_portfolio_rows(
+                account, **({"simulation_replay": True} if simulation_replay else {}))
+                if allowed else None)
         else:
             if _portfolio_snapshot.account != account:
                 raise ValueError("portfolio snapshot account mismatch")
             record = _portfolio_snapshot.paper_account
-            rows = _portfolio_snapshot.rows if account.value == "paper" else None
+            rows = _portfolio_snapshot.rows if allowed else None
     except Exception:
         return _read_failed(account, as_of_ms)
     account_row = None if record is None else {
@@ -282,7 +296,8 @@ def paper_daily_equity_facts_in_transaction(
     return compute_paper_daily_equity(
         account_row, rows["executions"] if rows else (), rows["position_projections"] if rows else (),
         trading_account_id=account.value, as_of_ms=as_of_ms, marks=marks,
-        max_mark_age_ms=max_mark_age_ms)
+        max_mark_age_ms=max_mark_age_ms,
+        simulation_replay=simulation_replay)
 
 
 def _require_inputs(as_of_ms: int, max_mark_age_ms: int) -> None:
