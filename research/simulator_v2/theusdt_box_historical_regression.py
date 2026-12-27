@@ -149,9 +149,25 @@ try:
         ingress_clock = [0]
         venue_ingress = HistoricalProtectionIngress(lambda: ingress_clock[0])
         venue_l2_deliveries = 0
+        policy_l2_deliveries = 0
+        modeled_generation = 0
         l2_arrivals = []
         decisions = []
         robot = None
+
+        def deliver_book(state, generation):
+            # In this no-trade audit the native quote owner must see the
+            # same causal book after the venue, with no possible close port.
+            if robot is None:
+                raise RuntimeError("HISTORICAL_QUOTE_OWNER_NOT_INITIALIZED")
+            if session.exchange.on_historical_book(state) is not None:
+                raise RuntimeError("AUTO_AUDIT_UNAUTHORIZED_VENUE_FILL")
+            robot.advance_historical_event_clock(state.available_at_ms)
+            if robot.observe_historical_protection_book(
+                state, source_generation=generation,
+            ) is not None:
+                raise RuntimeError("AUTO_AUDIT_UNEXPECTED_PROTECTION_OBLIGATION")
+
         try:
             for candle in candles:
                 # The historical venue refuses L2 at or beyond this close.
@@ -159,14 +175,18 @@ try:
                 while next_event is not None and next_event.available_ms < candle.end_ms:
                     state = reconstructor.apply(next_event.payload)
                     ingress_clock[0] = state.available_at_ms
-                    # Explicit bounded owner delivery: the virtual venue is NOT
-                    # the native PAPER protection owner. This remains an audit.
+                    # Replay baseline revision, not original WS reconnect evidence.
+                    if next_event.payload["type"] == "snapshot":
+                        modeled_generation += 1
                     venue_ingress.enqueue(
                         f"venue-l2-{event_count}",
-                        lambda state=state: session.exchange.on_historical_book(state),
+                        lambda state=state, generation=modeled_generation: deliver_book(
+                            state, generation,
+                        ),
                     )
                     venue_ingress.drain()
                     venue_l2_deliveries += 1
+                    policy_l2_deliveries += 1
                     last_book = state
                     event_count += 1
                     next_event = next(l2_source, None)
@@ -207,7 +227,8 @@ try:
                 event_count += 1
                 next_event = next(l2_source, None)
             if (venue_ingress.continuity_failed
-                    or venue_l2_deliveries > event_count):
+                    or venue_l2_deliveries > event_count
+                    or policy_l2_deliveries != venue_l2_deliveries):
                 raise RuntimeError("HISTORICAL_VENUE_OWNER_CONTINUITY_FAILED")
             counts = Counter(outcome for _, outcome, _ in decisions)
             reasons = Counter(
@@ -241,7 +262,10 @@ try:
                 "l2_is_not_protection_health": True,
                 "l2_delivered_to_native_exchange": True,
                 "l2_bounded_simulation_venue_deliveries": venue_l2_deliveries,
-                "native_protection_owner_connected": False,
+                "native_protection_quote_policy_connected": True,
+                "native_protection_quote_policy_l2_deliveries": policy_l2_deliveries,
+                "native_protection_owner_connected": False,  # close execution unconnected
+                "native_protection_close_port": "UNAVAILABLE",
                 "source_refusals": [
                     {"formation_id": fid, "reason": why}
                     for fid, outcome, why in decisions

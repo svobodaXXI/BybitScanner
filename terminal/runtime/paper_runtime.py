@@ -47,6 +47,10 @@ from terminal.application.robot_autopilot_shadow import (
 )
 from terminal.application.wedge_source_terminal_producer import WedgeTerminalProducerWorker
 from mirror_retest_robot import build_runtime_policy as build_mirror_robot_policy
+from terminal.application.robot_protection_owner import (
+    evaluate_account_protection_crossing,
+    robot_protection_crossing_leg as _robot_protection_crossing_leg,
+)
 from terminal.application.robot_protection_coverage import (
     robot_protection_coverage_roles as account_protection_coverage_roles,
 )
@@ -228,26 +232,6 @@ def _live_working_volume_projection(
         position["engaged_wv"] = str(engaged_wv) if engaged_wv is not None else None
         positions.append(position)
     return one_wv, positions
-
-
-def _robot_protection_crossing_leg(
-    side: PositionSide, stop_loss: Decimal | None, take_profit: Decimal | None,
-    exit_market: Decimal,
-) -> str | None:
-    """First-qualifying winning leg for one valid executable-side quote.
-
-    LONG: bid<=STOP / bid>=TAKE. SHORT: ask>=STOP / ask<=TAKE. STOP wins if a
-    single observation qualifies both legs (invalid/crossed geometry is
-    reported by latching STOP, never repaired here)."""
-    stop_triggered = stop_loss is not None and (
-        exit_market <= stop_loss if side is PositionSide.LONG else exit_market >= stop_loss
-    )
-    if stop_triggered:
-        return "STOP"
-    take_triggered = take_profit is not None and (
-        exit_market >= take_profit if side is PositionSide.LONG else exit_market <= take_profit
-    )
-    return "TAKE" if take_triggered else None
 
 
 class PaperOnlyAdapter:
@@ -4304,109 +4288,14 @@ class PaperRuntime:
     def evaluate_robot_protection_crossing(
         self, symbol: str, book: NormalizedOrderBook, *, event_id: str, received_at_ms: int,
     ) -> PaperProtectionObligationRecord | None:
-        """Durably latch the first qualifying STOP/TAKE crossing for the
-        Robot trade owning ``symbol``, then drive it towards a real PAPER
-        close (D2.3), independent of Workspace selection, UI active account,
-        or Robot entry-admission state.
-
-        A trade whose obligation is already latched skips straight to
-        dispatch/resume using the CURRENT valid book -- a retreat after latch
-        or a restart between latch and finalization must not require a fresh
-        crossing to make progress (CR section 9/11). Returns None -- not an
-        error -- for anything that is not yet (or no longer) actionable: no
-        open Robot trade and no orphaned unresolved obligation for the
-        symbol, ambiguous attribution (more than one open trade for the
-        symbol), no confirmed protection, an already-flat position, or a
-        quote that does not cross either leg.
-        """
-        normalized = Symbol(symbol.strip().upper())
-        trade = self.store.get_open_robot_trade_for_symbol(self._paper_account_id, normalized)
-        if trade is not None:
-            obligation = self.store.get_paper_protection_obligation_for_trade(trade.trade_id)
-            if obligation is not None and obligation.status != "RESOLVED":
-                return self._dispatch_paper_protection_obligation(
-                    obligation, now_ms=received_at_ms, recovery_book=book,
-                )
-            return self._evaluate_fresh_protection_crossing(
-                trade, book, event_id=event_id, received_at_ms=received_at_ms,
-            )
-        # No currently open Robot trade for this symbol -- but coverage
-        # (robot_protection_coverage_symbols) keeps this symbol subscribed
-        # whenever a durable obligation from an already-exited lifecycle is
-        # still unresolved (e.g. crash between our own execution and
-        # finalization). Resume it here instead of silently dropping it.
-        for obligation in self.store.load_unresolved_paper_protection_obligations(
-            self._paper_account_id,
-        ):
-            if obligation.symbol == normalized:
-                return self._dispatch_paper_protection_obligation(
-                    obligation, now_ms=received_at_ms, recovery_book=book,
-                )
-        return None
-
-    def _evaluate_fresh_protection_crossing(
-        self, trade: RobotTradeRecord, book: NormalizedOrderBook, *, event_id: str,
-        received_at_ms: int,
-    ) -> PaperProtectionObligationRecord | None:
-        """Latch (D2.1) and immediately attempt dispatch (D2.3) for a Robot
-        trade that does not yet own a durable protection obligation."""
-        context = self._robot_context.context_for(trade.symbol.value)
-        position_key = context.pretrade.position_key
-        protection = self.store.get_protection_projection(position_key)
-        if protection is None or (
-            protection.stop_loss is None and protection.take_profit is None
-        ):
-            return None
-        position = self.store.get_position_projection(position_key)
-        if position is None or (
-            position.side is PositionSide.FLAT or position.quantity.value == 0
-        ):
-            return None
-        if not book.bids or not book.asks:
-            return None
-        if (
-            book.source_generation is None
-            or book.source_sequence is None
-            or book.source_update_id is None
-            or book.source_event_at_ms is None
-        ):
-            return None
-        observed_bid = book.bids[0].price.value
-        observed_ask = book.asks[0].price.value
-        exit_market = (
-            observed_bid
-            if position.side is PositionSide.LONG
-            else observed_ask
-        )
-        leg = _robot_protection_crossing_leg(
-            position.side, protection.stop_loss, protection.take_profit, exit_market,
-        )
-        if leg is None:
-            return None
-        trigger_price = protection.stop_loss if leg == "STOP" else protection.take_profit
-        record, _created = self.store.latch_paper_protection_obligation(
-            trade_id=trade.trade_id,
-            protection_version=protection.version,
-            winning_leg=leg,
-            trigger_price=trigger_price,
-            observed_exit_price=exit_market,
-            observed_quantity=position.quantity.value,
-            market_event_id=event_id,
-            source_received_at_ms=received_at_ms,
-            source_generation=book.source_generation,
-            source_sequence=book.source_sequence,
-            source_update_id=book.source_update_id,
-            source_event_at_ms=book.source_event_at_ms,
-            source_matching_engine_cts_ms=book.source_matching_engine_cts_ms,
-            observed_bid_price=observed_bid,
-            observed_ask_price=observed_ask,
-            latched_at_ms=received_at_ms,
-        )
-        # The authoritative crossing event is itself valid execution evidence.
-        # Do not wait for a separate streamed snapshot: it may be missing or
-        # stale while the STOP has already triggered (API3 PAPER incident).
-        return self._dispatch_paper_protection_obligation(
-            record, now_ms=received_at_ms, recovery_book=book,
+        """Native one-account protection policy with the real PAPER dispatch port."""
+        return evaluate_account_protection_crossing(
+            self.store, self._paper_account_id, symbol, book,
+            event_id=event_id, received_at_ms=received_at_ms,
+            position_key_for_symbol=lambda value: self._robot_context.context_for(
+                value,
+            ).pretrade.position_key,
+            dispatch=self._dispatch_paper_protection_obligation,
         )
 
     def _dispatch_paper_protection_obligation(

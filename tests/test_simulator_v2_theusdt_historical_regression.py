@@ -151,6 +151,12 @@ class TheusdtHistoricalAutoAdmissionAuditTests(unittest.TestCase):
         self.assertNotIn("ALLOW", report["auto_outcomes"])
         self.assertTrue(report["l2_is_not_protection_health"])
         self.assertTrue(report["l2_delivered_to_native_exchange"])
+        self.assertTrue(report["native_protection_quote_policy_connected"])
+        self.assertFalse(report["native_protection_owner_connected"])
+        self.assertEqual(report["native_protection_close_port"], "UNAVAILABLE")
+        self.assertEqual(report["native_protection_quote_policy_l2_deliveries"],
+                         report["l2_bounded_simulation_venue_deliveries"])
+        self.assertGreater(report["native_protection_quote_policy_l2_deliveries"], 0)
         self.assertGreater(report["l2_archive_frames_validated"], 0)
         self.assertIsInstance(report["first_l2_ms"], int)
         self.assertEqual(

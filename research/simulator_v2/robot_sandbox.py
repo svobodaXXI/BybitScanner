@@ -22,6 +22,7 @@ from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.box_historical_market import HistoricalBoxMarketWindow
 from research.simulator_v2.ikigai_observer import IkigaiObservation
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationPreview, BoxSimulationRiskTerms
+from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.virtual_account import VirtualFill
 from research.simulator_v2.virtual_exchange import (
     LimitRequest, MarketRequest, ProtectedLimitRequest,
@@ -38,6 +39,7 @@ from terminal.application.box_protection_finalizer import (
 )
 from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
 from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
+from terminal.application.robot_protection_owner import evaluate_account_protection_crossing
 from terminal.domain.models import (
     Category, Execution, ExecutionDedupKey, ExecutionId, Notional, OrderId,
     OrderSide, PositionKey, PositionSide, Price, Quantity, Symbol,
@@ -348,6 +350,7 @@ class ConnectedSimulationRobot:
         self._completed_market_ids: set[str] = set()
         self._historical_event_clock_ms: int | None = None
         self._historical_cancel_event_index = 0
+        self._historical_quote_owner_observed = False
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
@@ -391,6 +394,62 @@ class ConnectedSimulationRobot:
         """Native durable coverage targets, not a protection-health certificate."""
         self._require_open()
         return robot_protection_coverage_roles(self._store, self.account_id)
+
+    def observe_historical_protection_book(self, state: BookState, *, source_generation: int):
+        """Run native quote latch/resume on the private owner, with no close port.
+
+        The generation is modeled replay provenance, not live coverage evidence.
+        This observation path never authorizes Admission or a venue execution.
+        It may retain a TRIGGERED obligation but cannot claim a resolved close.
+        """
+        self._require_open()
+        if (
+            self.session.exchange.execution_mode != "HISTORICAL_L2"
+            or self.account_id.value != "simulation:" + self.session.account.simulation_run_id
+            or getattr(self._store, "_allow_simulation_box_accounts", False) is not True
+            or not isinstance(state, BookState)
+            or state.symbol != self.session.account.symbol
+            or type(source_generation) is not int or source_generation < 1
+            or state.available_at_ms != self.virtual_clock_ms()
+            or not 0 <= state.engine_at_ms <= state.available_at_ms
+            or not state.bids or not state.asks
+        ):
+            raise SimulationExecutionNotConnected("historical quote owner evidence invalid")
+        if self._causal_ingress is not None:
+            if (state != self._causal_ingress.current_book_state
+                    or source_generation != self._causal_ingress.current_book_generation):
+                raise SimulationExecutionNotConnected("historical quote source mismatch")
+        elif state != self.session.exchange._l2_book:
+            raise SimulationExecutionNotConnected("historical quote was not delivered to venue")
+        # From now on this owner is diagnostic only; the legacy trade-trigger
+        # settlement path cannot settle a quote-owner obligation.
+        self._historical_quote_owner_observed = True
+        book = NormalizedOrderBook(
+            symbol=Symbol(state.symbol),
+            bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+            asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+            health=BookHealth.READY,
+            received_at_ms=state.available_at_ms,
+            available_depth=min(len(state.bids), len(state.asks)),
+            source_generation=source_generation,
+            source_sequence=state.sequence,
+            source_update_id=state.update_id,
+            source_event_at_ms=state.available_at_ms,
+            source_matching_engine_cts_ms=state.engine_at_ms,
+        )
+
+        def preserve_without_execution(obligation, *, now_ms, recovery_book):
+            return obligation
+
+        return evaluate_account_protection_crossing(
+            self._store, self.account_id, state.symbol, book,
+            event_id=f"{state.symbol}:{state.sequence}:{state.update_id}",
+            received_at_ms=state.available_at_ms,
+            position_key_for_symbol=lambda value: PositionKey(
+                self.account_id, Category.LINEAR, Symbol(value), 0,
+            ),
+            dispatch=preserve_without_execution,
+        )
 
     @property
     def can_admit(self) -> bool:
@@ -1821,6 +1880,8 @@ class ConnectedSimulationRobot:
             )
         if not fills:
             return
+        if getattr(self, "_historical_quote_owner_observed", False):
+            raise SimulationExecutionNotConnected("quote-owner close port unavailable; legacy receipts refused")
         owners = self.order_ownership()
         for fill, event in zip(fills, events):
             owner = owners.get(event.order_id)
@@ -1872,6 +1933,8 @@ class ConnectedSimulationRobot:
         events = self.session.exchange.last_minute_order_events
         if len(fills) != len(events):
             raise RuntimeError("SIMULATION exchange receipt mismatch")
+        if fills and getattr(self, "_historical_quote_owner_observed", False):
+            raise SimulationExecutionNotConnected("quote-owner close port unavailable; legacy receipts refused")
         if fills:
             owners = self.order_ownership(include_virtual_stop=True)
             for fill, event in zip(fills, events):

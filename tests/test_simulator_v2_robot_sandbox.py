@@ -86,6 +86,9 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_wedge_simulation_candidate_persistence(self):
         self._verify_wedge_lifecycle("STOP")
 
+    def test_wedge_native_quote_owner_latches_and_resumes_without_execution(self):
+        self._verify_wedge_lifecycle("QUOTE_OWNER_STOP")
+
     def test_wedge_simulation_take_lifecycle(self):
         self._verify_wedge_lifecycle("TAKE")
 
@@ -482,6 +485,44 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(trade.entry_path, "LIMIT")
             print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
             from research.simulator_v2.virtual_exchange import TakerPrint
+
+            if exit_kind == "QUOTE_OWNER_STOP":
+                stop = D(intent["stop_price"])
+                # Test the shared native owner on causal quotes only. Do not
+                # feed these quotes to the legacy trade-trigger venue path.
+                def observe(stamp, uid, bid, ask):
+                    ingress.publish(MarketEvent(stamp * 10, "L2", {
+                        "topic": "orderbook.200." + raw.symbol.value,
+                        "type": "snapshot", "ts": stamp, "cts": stamp,
+                        "data": {
+                            "s": raw.symbol.value, "u": uid, "seq": uid,
+                            "b": [[str(bid), "1000"]],
+                            "a": [[str(ask), "1000"]],
+                        },
+                    }))
+                    return robot.observe_historical_protection_book(
+                        ingress.current_book_state,
+                        source_generation=ingress.current_book_generation,
+                    )
+
+                self.assertIsNone(observe(fill_ms + 10, 2, stop + D("0.1"), stop + D("0.2")))
+                first = observe(fill_ms + 20, 3, stop - D("0.1"), stop)
+                self.assertEqual(first.status, "TRIGGERED")
+                self.assertEqual(first.winning_leg, "STOP")
+                self.assertEqual(first.trigger_price, stop)
+                self.assertEqual(first.observed_exit_price, stop - D("0.1"))
+                self.assertEqual(first.observed_quantity, fill.quantity)
+                self.assertEqual(first.trading_account_id, robot.account_id)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "OBLIGATION"})
+                retreat = observe(fill_ms + 30, 4, stop + D("0.1"), stop + D("0.2"))
+                self.assertEqual(retreat, first)
+                self.assertEqual(robot._store.load_unresolved_paper_protection_obligations(
+                    robot.account_id), (first,))
+                self.assertEqual(robot._store.load_unresolved_paper_protection_obligations(
+                    TradingAccountId("paper")), ())
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+                return
 
             if exit_kind == "STOP":
                 stop_ms = fill_ms + 100
