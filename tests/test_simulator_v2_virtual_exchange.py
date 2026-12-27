@@ -405,6 +405,21 @@ class VirtualExchangeTests(unittest.TestCase):
                 order_id="protected-close", exec_id="protected-exec",
                 side="SELL", quantity=D("1"), book=current,
             )
+        # An order ID is not sufficient proof: immutable intent and exact
+        # delivered book identity must both match before retiring the order.
+        before_cancel = exchange.events
+        for wrong_request, wrong_book in (
+            (MarketRequest("native-unfilled", "BUY", D("2")), current),
+            (MarketRequest("native-unfilled", "SELL", D("1")), current),
+            (MarketRequest("native-unfilled", "BUY", D("1")), first),
+        ):
+            with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
+                exchange.reconcile_cancelled_robot_market(
+                    wrong_request, cancelled_at_ms=stamp + 1, book=wrong_book,
+                )
+            self.assertEqual(exchange.events, before_cancel)
+            self.assertEqual(tuple(item.order_id for item in exchange.robot_markets),
+                             ("native-unfilled",))
         exchange.reconcile_cancelled_robot_market(
             MarketRequest("native-unfilled", "BUY", D("1")),
             cancelled_at_ms=stamp + 1, book=current,
