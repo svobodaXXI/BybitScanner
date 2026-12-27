@@ -2165,12 +2165,23 @@ class ConnectedSimulationRobot:
         projection = self._store.get_position_projection(key)
         protection = self._store.get_protection_projection(key)
         stop = None
-        if (projection is not None and projection.side is not PositionSide.FLAT
-                and protection is not None and protection.stop_loss is not None):
-            stop = RobotStopRequest(
-                self._virtual_stop_order_id(self._source_candidate_id),
-                projection.side.name, protection.stop_loss,
-            )
+        if (projection is not None and projection.side is not PositionSide.FLAT):
+            if venue.account_quote_protection_enabled:
+                # The durable account quote owner is the only protective
+                # executor in this opt-in mode. Never install a second native
+                # STOP, and never treat an unconfirmed projection as protection.
+                if (protection is None
+                        or protection.status != "confirmed_active"
+                        or protection.pending_command_id is not None
+                        or protection.stop_loss is None):
+                    raise SimulationExecutionNotConnected(
+                        "quote owner requires confirmed durable protection"
+                    )
+            elif protection is not None and protection.stop_loss is not None:
+                stop = RobotStopRequest(
+                    self._virtual_stop_order_id(self._source_candidate_id),
+                    projection.side.name, protection.stop_loss,
+                )
         self.session.exchange.synchronize_robot_stop(
             stop, synchronized_at_ms=self.virtual_clock_ms(),
         )
