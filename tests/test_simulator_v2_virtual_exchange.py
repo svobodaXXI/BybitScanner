@@ -404,6 +404,8 @@ class VirtualExchangeTests(unittest.TestCase):
             side="SELL", quantity=D("1"), book=current,
         )
         self.assertEqual(close.price, D("99"))
+        self.assertEqual(exchange._l2_book.bids, ((D("99"), D("2")),))
+        self.assertEqual(exchange._l2_book.asks, ((D("101"), D("2")),))
         self.assertEqual(len(exchange.account.fills), 2)
         self.assertIs(exchange.execute_account_protection_close(
             order_id="quote-close-1", exec_id="quote-exec-1",
