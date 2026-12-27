@@ -31,6 +31,50 @@ def _instrument(symbol):
     )
 
 
+class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
+    def test_native_receipts_reconciled_before_quote_and_without_robot_drive(self):
+        from research.simulator_v2.virtual_exchange import BookState
+
+        book = BookState(
+            "BTCUSDT", 100, 100, 1, 1,
+            ((D("99"), D("2")),), ((D("101"), D("2")),),
+        )
+        robot = object.__new__(ConnectedSimulationRobot)
+        robot._require_open = MagicMock()
+        robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
+        robot.virtual_clock_ms = MagicMock(return_value=100)
+        sequence = []
+        robot.after_historical_events = MagicMock(
+            side_effect=lambda fills, events, drive: sequence.append(
+                ("receipts", fills, events, drive)
+            )
+        )
+        robot.observe_historical_protection_book = MagicMock(
+            side_effect=lambda state, source_generation: sequence.append(
+                ("quote", state, source_generation)
+            ) or "observed"
+        )
+        fill = SimpleNamespace(virtual_time_ms=100)
+        event = SimpleNamespace(virtual_time_ms=100)
+        self.assertEqual(robot.after_historical_book_with_protection(
+            book, source_generation=1, fills=(fill,), events=(event,),
+        ), "observed")
+        self.assertEqual(sequence, [
+            ("receipts", (fill,), (event,), False),
+            ("quote", book, 1),
+        ])
+
+        stale = SimpleNamespace(virtual_time_ms=99)
+        sequence.clear()
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "not current",
+        ):
+            robot.after_historical_book_with_protection(
+                book, source_generation=1, fills=(stale,), events=(event,),
+            )
+        self.assertEqual(sequence, [])
+
+
 class NativeRobotSandboxTests(unittest.TestCase):
     def test_independent_accounts_real_monitor_no_external_execution(self):
         first = VirtualReplaySession(
