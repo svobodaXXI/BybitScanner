@@ -1248,6 +1248,16 @@ class VirtualExchange:
                         continue
                 elif position * sign < 0:
                     raise ValueError("native L2 entry cannot reverse exposure")
+                # A MARKET whose full size was visible in the original book
+                # but consumed by earlier orders cannot reuse that depth.
+                # Preserve the existing fail-closed error when even the
+                # original book never proved executable depth.
+                if (limit is None
+                        and sum((q for _, q in depth[request.side]), Decimal(0)) < quantity
+                        and sum((q for _, q in (
+                            book.asks if request.side == "BUY" else book.bids
+                        )), Decimal(0)) >= quantity):
+                    continue
                 plan = self._l2_sweep_plan(
                     side=request.side, quantity=quantity,
                     limit_price=limit, allow_unfilled_limit=limit is not None,
