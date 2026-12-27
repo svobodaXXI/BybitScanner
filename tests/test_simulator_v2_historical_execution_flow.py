@@ -244,8 +244,14 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
 
         def owner(book, *, source_generation, fills, events):
             calls.append(("OWNER", book.available_at_ms, len(fills)))
-            if book.available_at_ms != 60002:
+            if book.available_at_ms == 60001:
+                self.assertEqual(fills, ())
+                venue.submit_robot_market(
+                    MarketRequest("flow-entry", "BUY", d("1")),
+                    submitted_at_ms=book.available_at_ms,
+                )
                 return
+            self.assertEqual(book.available_at_ms, 60002)
             self.assertEqual(len(fills), 1)
             self.assertEqual(events[0].order_id, "flow-entry")
             self.assertEqual(fills[0].fill_id, "flow-entry_fill")
@@ -269,11 +275,6 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
             (book(60001, 1), book(60002, 2)), end_ms=60003,
         )
         replay.begin(robot, observation)
-        replay.advance_before(60002)
-        venue.submit_robot_market(
-            MarketRequest("flow-entry", "BUY", d("1")),
-            submitted_at_ms=60001,
-        )
         replay.advance_before(60004)
         replay.close()
 
