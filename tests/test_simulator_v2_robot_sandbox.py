@@ -75,6 +75,66 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         self.assertEqual(sequence, [])
 
 
+    def test_partial_receipt_is_owned_and_applied_before_quote(self):
+        """Real ordered handler and receipt reconciliation; no synthetic drive."""
+        from research.simulator_v2.virtual_exchange import BookState
+
+        book = BookState(
+            "BTCUSDT", 100, 100, 1, 1,
+            ((D("99"), D("2")),), ((D("101"), D("2")),),
+        )
+        robot = object.__new__(ConnectedSimulationRobot)
+        robot._require_open = MagicMock()
+        robot._source_candidate_id = "candidate"
+        robot._historical_quote_owner_observed = False
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(
+                _l2_book=book, execution_mode="HISTORICAL_L2",
+                account_quote_protection_enabled=True,
+            ),
+            account=SimpleNamespace(
+                simulation_run_id="partial-owner", symbol="BTCUSDT",
+            ),
+        )
+        robot.virtual_clock_ms = MagicMock(return_value=100)
+        robot.order_ownership = MagicMock(
+            return_value={"entry": ("candidate", "ENTRY")},
+        )
+        sequence = []
+        robot._apply_fill = MagicMock(
+            side_effect=lambda fill, order_id:
+            sequence.append(("apply", order_id, fill.fill_id)),
+        )
+        robot._monitor = SimpleNamespace(
+            process_authoritative_fill=lambda symbol:
+            sequence.append(("monitor", symbol)),
+        )
+        robot._drive_robot = MagicMock(
+            side_effect=AssertionError("unexpected drive"),
+        )
+        robot.observe_historical_protection_book = MagicMock(
+            side_effect=lambda state, source_generation:
+            sequence.append(("quote", state, source_generation)),
+        )
+        fill = SimpleNamespace(
+            virtual_time_ms=100, fill_id="entry_fill",
+            simulation_run_id="partial-owner", symbol="BTCUSDT",
+        )
+        event = SimpleNamespace(
+            virtual_time_ms=100, kind="PARTIALLY_FILLED", order_id="entry",
+        )
+        robot.after_historical_book_with_protection(
+            book, source_generation=1, fills=(fill,), events=(event,),
+        )
+        self.assertEqual(sequence, [
+            ("apply", "entry", "entry_fill"),
+            ("monitor", "BTCUSDT"),
+            ("quote", book, 1),
+        ])
+        robot._drive_robot.assert_not_called()
+
+
+
 class NativeRobotSandboxTests(unittest.TestCase):
     def test_independent_accounts_real_monitor_no_external_execution(self):
         first = VirtualReplaySession(
