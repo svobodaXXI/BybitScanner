@@ -229,7 +229,13 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_historical_wedge_adapter(self):
         self._verify_historical_wedge_adapter("Falling Wedge")
 
-    def _verify_historical_wedge_adapter(self, pattern):
+    def test_scanner_wedge_auto_wait_does_not_create_approved_candidate(self):
+        self._verify_historical_wedge_adapter("Rising Wedge", auto=True)
+
+    def test_scanner_wedge_auto_allow_uses_canonical_campaign(self):
+        self._verify_historical_wedge_adapter("Rising Wedge", auto="ALLOW")
+
+    def _verify_historical_wedge_adapter(self, pattern, *, auto=False):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
         from research.simulator_v2.causal_ingress import CausalIngress
@@ -323,6 +329,63 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 scanner_geometry=geometry,
                 robot_geometry=snapshot["robot_geometry"],
             )
+            if auto:
+                from robot_candidate_store import load_candidate
+                from terminal.application.robot_admission import (
+                    admit_robot_candidate, RobotAdmissionRejected,
+                    candidate_snapshot_sha256, historical_scanner_source_dir,
+                )
+                session.wedge_scanner = SimpleNamespace(observations=(observation,))
+                robot.arm_historical_paper_auto()
+                envelope = robot.prepare_wedge_candidate(observation, source_only=True)
+                source_id = envelope["candidate_id"]
+                self.assertEqual(source_id, "simulation-scanner-" +
+                                 candidate_snapshot_sha256(envelope["signal_snapshot"]))
+                self.assertEqual(envelope["status"], "AVAILABLE")
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(robot._store.get_robot_candidate(source_id))
+                with robot._store.robot_admission_transaction():
+                    with self.assertRaises(RobotAdmissionRejected):
+                        admit_robot_candidate(
+                            source_id, transaction_store=robot._store,
+                            trading_account_id=robot.account_id,
+                            clock_ms=robot.virtual_clock_ms,
+                            store_dir=robot._store_path.parent / "foreign",
+                            expected_snapshot_sha256=candidate_snapshot_sha256(
+                                envelope["signal_snapshot"]),
+                            mark_legacy_approved=False,
+                        )
+                if auto == "ALLOW":
+                    # Policy plumbing unit test, NOT historical coverage proof.
+                    import os
+                    with patch.dict(os.environ, {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+                        with patch.object(robot, "historical_simulation_protection_health",
+                                          return_value=True):
+                            results = robot.observe_closed_wedge_paper_auto()
+                    self.assertEqual(results[0][1], "ALLOW", results)
+                    self.assertEqual(robot.current_candidate_id, source_id)
+                    saved = robot._store.get_robot_candidate(source_id)
+                    self.assertEqual(saved.status, "APPROVED")
+                    self.assertEqual(saved.trading_account_id, robot.account_id)
+                    self.assertEqual(robot._store.get_robot_reentry_attempt_index(
+                        robot.account_id, source_id), 1)
+                    self.assertEqual(load_candidate(
+                        source_id, store_dir=historical_scanner_source_dir(robot._store),
+                    )["status"], "AVAILABLE")
+                    self.assertFalse(session.exchange.events)
+                    return
+                results = robot.observe_closed_wedge_paper_auto()
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0][1], "WAIT")
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(robot._store.get_robot_candidate(source_id))
+                self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+                self.assertEqual(load_candidate(
+                    source_id, store_dir=historical_scanner_source_dir(robot._store),
+                )["status"], "AVAILABLE")
+                self.assertEqual(session.account.fills, ())
+                self.assertFalse(session.exchange.events)
+                return
             with patch.object(robot, "virtual_clock_ms",
                               return_value=observation.available_at_ms - 1):
                 with self.assertRaises(ValueError):

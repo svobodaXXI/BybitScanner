@@ -770,6 +770,28 @@ def _reject_source_terminal_snapshot(
         raise RobotAdmissionRejected("Scanner candidate snapshot is proven terminal")
 
 
+def historical_scanner_source_dir(store: SQLiteStore) -> Path:
+    """Scanner handoff files belong to the same disposable database directory."""
+    return store.path.resolve().parent / "historical-scanner-candidates"
+
+
+def isolated_historical_scanner_source(store, store_dir, candidate_id, digest=None):
+    if store is None or store_dir is None:
+        return False
+    expected = historical_scanner_source_dir(store)
+    if Path(store_dir).resolve() != expected or expected.is_symlink():
+        return False
+    prefix = "simulation-scanner-"
+    ref = str(candidate_id)
+    suffix = ref.removeprefix(prefix)
+    return (
+        ref.startswith(prefix) and len(suffix) == 64
+        and all(char in "0123456789abcdef" for char in suffix)
+        and not (expected / (ref + ".json")).is_symlink()
+        and (digest is None or suffix == digest)
+    )
+
+
 def admit_robot_candidate(
     candidate_id: str,
     *,
@@ -791,14 +813,12 @@ def admit_robot_candidate(
     A ``bp-`` handle names an immutable Ikigai Box plan (SQLite only, no JSON envelope).
     """
 
-    # The public entrypoint remains PAPER-only by default. A replay may use
-    # precisely the same Box admission transaction, but only on a private
-    # SIMULATION store, with an explicit virtual clock and no legacy writes.
+    # Replay may use the same canonical admission only on a private
+    # SIMULATION store with a virtual clock and no live Scanner writes.
     if trading_account_id != PAPER_ACCOUNT_ID and (
         not isinstance(trading_account_id, TradingAccountId)
         or not trading_account_id.value.startswith("simulation:")
         or not trading_account_id.value.removeprefix("simulation:")
-        or not str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
         or transaction_store is None
         or getattr(transaction_store, "_allow_simulation_box_accounts", False) is not True
         or not transaction_store._box_account_allowed(trading_account_id)
@@ -806,8 +826,17 @@ def admit_robot_candidate(
         or clock_ms is None
         or mark_legacy_approved
         or linked_mirror_parent_candidate_id is not None
+        or (not str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
+            and (expected_snapshot_sha256 is None
+                 or not isolated_historical_scanner_source(
+                     transaction_store, store_dir, candidate_id,
+                     expected_snapshot_sha256)))
     ):
-        raise RobotAdmissionRejected("SIMULATION Box admission requires isolated transaction")
+        raise RobotAdmissionRejected(
+            "SIMULATION Box admission requires isolated transaction"
+            if str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
+            else "SIMULATION Scanner admission requires isolated transaction"
+        )
 
     if str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX):
         return _admit_box_plan_candidate(
@@ -822,7 +851,7 @@ def admit_robot_candidate(
     candidate = load_candidate(candidate_id, store_dir=store_dir)
     return _admit_scanner_candidate(
         candidate_id, candidate=candidate,
-        trading_account_id=PAPER_ACCOUNT_ID,
+        trading_account_id=trading_account_id,
         approval=approval, database_path=database_path,
         store_dir=store_dir, clock_ms=clock_ms,
         transaction_store=transaction_store,

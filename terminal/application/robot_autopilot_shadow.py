@@ -43,6 +43,7 @@ from terminal.application.robot_admission import (
     candidate_snapshot_sha256,
     linked_mirror_parent_candidate,
     scanner_candidate_admission_error,
+    isolated_historical_scanner_source,
 )
 from terminal.application.robot_reentry_adapter import (
     ReentryProposalRejected, automatic_reentry_proposal,
@@ -923,7 +924,10 @@ def admit_arrived_auto_candidate(
             or not isinstance(account, TradingAccountId)
             or not account.value.startswith("simulation:")
             or not account.value.removeprefix("simulation:")
-            or source != SOURCE_BOX_PLAN
+            or (source != SOURCE_BOX_PLAN
+                and (source != SOURCE_SCANNER
+                     or not isolated_historical_scanner_source(
+                         store, candidate_store_dir, candidate_ref)))
             or getattr(store, "_allow_simulation_box_accounts", False) is not True
             or not store._box_account_allowed(account)
             or not callable(clock_ms)
@@ -950,6 +954,9 @@ def admit_arrived_auto_candidate(
             store, account, source=source, candidate_ref=candidate_ref,
             candidate_store_dir=candidate_store_dir,
         )
+        if simulation and source == SOURCE_SCANNER and not isolated_historical_scanner_source(
+                store, candidate_store_dir, candidate.ref, candidate.snapshot_sha256):
+            raise ValueError("historical Scanner snapshot identity mismatch")
         now = clock_ms() if clock_ms is not None else int(time.time() * 1000)
         decisions = store.load_robot_auto_decisions_for_admission(
             account, candidate_ref=candidate.ref, source_identity=candidate.source_identity,
@@ -1038,7 +1045,7 @@ def admit_arrived_auto_candidate(
         admission = PaperAutoAdmission(
             facts, result, decision, decision_created, robot_candidate, candidate_created,
         )
-        if source == SOURCE_SCANNER and robot_candidate is not None:
+        if source == SOURCE_SCANNER and robot_candidate is not None and not simulation:
             scanner_legacy_ref = candidate.ref
 
     if scanner_legacy_ref is not None:

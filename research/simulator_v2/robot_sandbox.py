@@ -811,7 +811,8 @@ class ConnectedSimulationRobot:
             "accepted_pending", "awaiting next closed historical M1",
         )
 
-    def prepare_wedge_candidate(self, observation):
+    def prepare_wedge_candidate(self, observation, *, source_only=False):
+        """Freeze the Scanner snapshot, or retain the explicit execution-only path."""
         from copy import deepcopy
         from robot_state_machine import initialize_state
         from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
@@ -833,6 +834,17 @@ class ConnectedSimulationRobot:
             ):
                 raise ValueError("previous SIMULATION candidate is not terminal")
         now = self.virtual_clock_ms()
+        if type(source_only) is not bool:
+            raise TypeError("explicit source-only mode required")
+        if source_only:
+            scanner = self.session.wedge_scanner
+            mode = self._store.get_robot_autopilot_state(self.account_id)
+            if (scanner is None or observation not in scanner.observations
+                    or observation.available_at_ms != now
+                    or self.session.last_committed_minute is None
+                    or self.session.last_committed_minute.end_ms != now
+                    or mode is None or mode.mode != "PAPER_AUTO"):
+                raise ValueError("Wedge source must be a committed PAPER_AUTO arrival")
         if (
             self.account_id.value != "simulation:" + observation.simulation_run_id
             or observation.symbol != self.session.account.symbol
@@ -865,6 +877,27 @@ class ConnectedSimulationRobot:
             raise ValueError("unproven historical Wedge")
 
         digest = candidate_snapshot_sha256(snapshot)
+        if source_only:
+            from robot_candidate_store import create_signal_snapshot, load_candidate
+            from terminal.application.robot_admission import (
+                historical_scanner_source_dir, isolated_historical_scanner_source,
+            )
+            from datetime import datetime, timezone
+
+            directory = historical_scanner_source_dir(self._store)
+            candidate_id = "simulation-scanner-" + digest
+            if not isolated_historical_scanner_source(
+                    self._store, directory, candidate_id, digest):
+                raise ValueError("historical Scanner source directory is not private")
+            if (directory / (candidate_id + ".json")).exists():
+                envelope = load_candidate(candidate_id, store_dir=directory)
+                if candidate_snapshot_sha256(envelope["signal_snapshot"]) != digest:
+                    raise ValueError("historical Scanner source changed")
+                return envelope
+            return create_signal_snapshot(
+                snapshot, timeframe="5", store_dir=directory, candidate_id=candidate_id,
+                created_at=datetime.fromtimestamp(now / 1000, tz=timezone.utc).isoformat(),
+            )
         candidate_id = "simulation-wedge-" + digest
         state, _ = initialize_state({
             "candidate_id": candidate_id,
@@ -1095,6 +1128,82 @@ class ConnectedSimulationRobot:
             )
         finally:
             prepared.close()
+
+    def observe_closed_wedge_paper_auto(self):
+        """Route new committed Wedge Scanner observations through canonical PAPER_AUTO."""
+        from robot_state_machine import (
+            initialize_state, replay_closed_candles, PHASE_EXPIRED_AT_APEX,
+        )
+        from terminal.application.robot_admission import (
+            candidate_snapshot_sha256, historical_scanner_source_dir,
+        )
+        from terminal.application.robot_autopilot_shadow import (
+            SOURCE_SCANNER, admit_arrived_auto_candidate, prepare_arrival_portfolio,
+        )
+
+        self._require_open()
+        clock = self.virtual_clock_ms()
+        scanner = self.session.wedge_scanner
+        mode = self._store.get_robot_autopilot_state(self.account_id)
+        if (scanner is None or self.session.last_committed_minute is None
+                or self.session.last_committed_minute.end_ms != clock
+                or mode is None or mode.mode != "PAPER_AUTO"):
+            raise SimulationExecutionNotConnected("committed Wedge PAPER_AUTO arrival required")
+        directory = historical_scanner_source_dir(self._store)
+        results = []
+        for observation in scanner.observations:
+            if observation.available_at_ms != clock:
+                continue
+            if not self.can_admit:
+                results.append((observation.formation_id, "WAIT", "SYMBOL_OWNED"))
+                continue
+            try:
+                envelope = self.prepare_wedge_candidate(observation, source_only=True)
+            except (ValueError, TypeError) as error:
+                results.append((observation.formation_id, "SOURCE_REFUSED", type(error).__name__))
+                continue
+            source_id = envelope["candidate_id"]
+            digest = candidate_snapshot_sha256(envelope["signal_snapshot"])
+
+            def fresh(symbol, snapshot):
+                # Exact source close: no later closed M1 exists. Reuse the
+                # same initialize/replay/apex predicate as the PAPER owner.
+                if (symbol != observation.symbol or self.virtual_clock_ms() != clock
+                        or candidate_snapshot_sha256(snapshot) != digest):
+                    return None
+                state, _ = initialize_state({
+                    "status": "APPROVED", "timeframe": "1", "signal_snapshot": snapshot,
+                })
+                replayed, _ = replay_closed_candles(snapshot, state, ())
+                return replayed.get("phase") != PHASE_EXPIRED_AT_APEX
+
+            prepared = prepare_arrival_portfolio(
+                self._store_path, self.account_id, source=SOURCE_SCANNER,
+                candidate_ref=source_id, candidate_store_dir=directory,
+                clock_ms=self.virtual_clock_ms,
+            )
+            if prepared is None:
+                raise SimulationExecutionNotConnected("historical Scanner arrival not evaluated")
+            try:
+                decision = admit_arrived_auto_candidate(
+                    self._store, self.account_id, source=SOURCE_SCANNER,
+                    candidate_ref=source_id, candidate_store_dir=directory,
+                    clock_ms=self.virtual_clock_ms, candidate_fresh=fresh,
+                    protection_healthy=self.historical_simulation_protection_health,
+                    prepared_arrival=prepared, simulation_replay=True,
+                )
+            finally:
+                prepared.close()
+            if decision is None:
+                raise SimulationExecutionNotConnected("historical Scanner arrival not evaluated")
+            results.append((observation.formation_id, decision.result.outcome,
+                            decision.result.reason_code))
+            if decision.candidate_created:
+                self._source_candidate_id = decision.candidate.candidate_id
+                self._source_candidate_ids.append(self._source_candidate_id)
+                self._drive_robot()
+                self._synchronize_exchange()
+        return tuple(results)
 
     def observe_closed_box_paper_auto(self, *, protection_healthy=None):
         """Route every NEW committed BOX source through actual PAPER_AUTO.
