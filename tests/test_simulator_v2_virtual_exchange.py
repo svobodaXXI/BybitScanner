@@ -362,6 +362,14 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(residual["BUY"], ((D("101"), D("1")),))
         self.assertEqual(residual["SELL"], first.bids)
         self.assertEqual(current.asks, ((D("101"), D("3")),))
+        self.assertEqual(exchange.native_l2_residual_for_book(current), residual)
+        with self.assertRaisesRegex(ValueError, "not current book"):
+            exchange.native_l2_residual_for_book(first)
+        with self.assertRaisesRegex(ValueError, "not current book"):
+            exchange.native_l2_residual_for_book(BookState(
+                "BTCUSDT", stamp + 2, stamp + 2, 3, 3,
+                first.bids, first.asks,
+            ))
 
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
