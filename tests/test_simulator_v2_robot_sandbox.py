@@ -44,7 +44,9 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
-        robot._historical_protection_ingress = HistoricalProtectionIngress(robot.virtual_clock_ms)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(
+            robot.virtual_clock_ms, ordered_quotes=True,
+        )
         sequence = []
         robot.after_historical_events = MagicMock(
             side_effect=lambda fills, events, drive: sequence.append(
@@ -107,7 +109,9 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ),
         )
         robot.virtual_clock_ms = MagicMock(return_value=100)
-        robot._historical_protection_ingress = HistoricalProtectionIngress(robot.virtual_clock_ms)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(
+            robot.virtual_clock_ms, ordered_quotes=True,
+        )
         robot.order_ownership = MagicMock(
             return_value={"entry": ("candidate", "ENTRY")},
         )

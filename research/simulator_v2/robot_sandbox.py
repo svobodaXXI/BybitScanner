@@ -356,7 +356,9 @@ class ConnectedSimulationRobot:
         self._historical_event_clock_ms: int | None = None
         self._historical_cancel_event_index = 0
         self._historical_quote_owner_observed = False
-        self._historical_protection_ingress = HistoricalProtectionIngress(self.virtual_clock_ms)
+        self._historical_protection_ingress = HistoricalProtectionIngress(
+            self.virtual_clock_ms, ordered_quotes=True,
+        )
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
@@ -1959,7 +1961,7 @@ class ConnectedSimulationRobot:
 
         ingress = self._historical_protection_ingress
         ingress.enqueue(
-            f"{state.symbol}:{source_generation}:{state.sequence}:{state.update_id}",
+            (state.symbol, source_generation, state.sequence, state.update_id),
             process_owner_boundary,
         )
         ingress.drain()
