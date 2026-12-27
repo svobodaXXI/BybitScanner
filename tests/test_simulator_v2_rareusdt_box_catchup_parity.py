@@ -250,13 +250,14 @@ class L2BoxCatchupVenueBoundaryTests(unittest.TestCase):
             "BTCUSDT", 60_012, 60_012, 2, 2,
             book.bids, book.asks,
         )
+        planned, residual = exchange._plan_native_l2_book(later)
         self.assertEqual(tuple(
-            (item[0].order_id, item[0].side, item[3])
-            for item in exchange._plan_native_l2_book(later)
+            (item[0].order_id, item[0].side, item[3]) for item in planned
         ), (
             ("market-1", "BUY", D("101")),
             ("market-2", "BUY", D("102")),
         ))
+        self.assertEqual(residual, {"BUY": (), "SELL": book.bids})
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(len(exchange.robot_markets), 2)
 
