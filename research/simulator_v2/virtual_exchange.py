@@ -994,7 +994,7 @@ class VirtualExchange:
     def on_historical_same_ms_inert_bucket(
         self, *, books: tuple[BookState, ...], trades: tuple[TakerPrint, ...],
     ) -> None:
-        """Commit a mixed-timestamp bucket ONLY if neither ordering can fill.
+        """Commit mixed timestamps only when execution is order-independent.
 
         Trade and book archives do not establish an exchange-level order for
         equal millisecond timestamps. A non-triggering trade needs no virtual
@@ -1016,7 +1016,23 @@ class VirtualExchange:
             raise ValueError("invalid original mixed-millisecond L2/taker events")
         self._require_l2_event(stamp, kind="BOOK")
         if self._account_quote_protection:
-            raise ValueError("quote protection requires per-book owner delivery")
+            # The external quote owner is the only STOP/TAKE authority.
+            # Native public-print execution is disabled in this mode. With
+            # no legacy resting entry or deferred print-triggered STOP, a
+            # single book can therefore execute exactly as if delivered
+            # alone, even when it fills a native order. The caller must
+            # reconcile its receipts and deliver the original owner quote.
+            if (len(books) != 1 or self._l2_pending_stop is not None
+                    or self._l2_pending_native_stop is not None):
+                raise ValueError("quote protection requires per-book owner delivery")
+            if self._pending is None:
+                self.on_historical_book(books[0])
+                return
+            # Legacy resting LIMITs can still trade through; retain the
+            # existing conservative mixed-bucket preflight for those orders.
+            if (self._active_protection is not None or self._robot_limits
+                    or self._robot_markets or self._robot_stop is not None):
+                raise ValueError("mixed quote-owner entry authority is unproven")
         if self._l2_pending_stop is not None:
             raise ValueError(f"same-ms L2/taker deferred STOP chronology unproven at {stamp}")
         native = (self._robot_limits or self._robot_markets

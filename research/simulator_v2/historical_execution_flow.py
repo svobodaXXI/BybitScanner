@@ -100,15 +100,10 @@ class HistoricalExecutionFlowReplay:
 
     def _deliver(self, bucket):
         books, trades = [], []
+        stamp = bucket[0].tick // 10
+        venue = self._robot.session.exchange
         for event in bucket:
-            self._driver.ingest(event)
-            self.processed += 1
-            if event.channel == "L2":
-                state = self._ingress.current_book_state
-                if state is None:
-                    raise RuntimeError("historical L2 reconstruction produced no state")
-                books.append(state)
-            else:
+            if event.channel == "TRADE":
                 trade = normalize_bybit_taker_print(
                     event.payload, layout="PUBLIC_TRADE_ARCHIVE",
                 )
@@ -116,12 +111,29 @@ class HistoricalExecutionFlowReplay:
                     raise ValueError("historical trade tick normalization disagrees")
                 trades.append(trade)
 
-        stamp = bucket[0].tick // 10
-        venue = self._robot.session.exchange
-        # Reject ambiguous quote-owner buckets before any venue mutation.
-        # A post-commit rejection would leave unowned native receipts behind.
-        if (venue.account_quote_protection_enabled and books
-                and (trades or len(books) != 1)):
+        # The complete bucket is known for venue preflight, but a fractional
+        # print is not available at the earlier integer book-owner boundary.
+        # Publish such prints only after receipts and the owner quote, and
+        # still run the strategy decision after the entire bucket.
+        book_count = sum(event.channel == "L2" for event in bucket)
+        late = ()
+        early = bucket
+        if venue.account_quote_protection_enabled and book_count == 1 and trades:
+            early = tuple(event for event in bucket if event.tick == stamp * 10)
+            late = tuple(event for event in bucket if event.tick > stamp * 10)
+            if early + late != bucket or any(event.channel != "TRADE" for event in late):
+                raise ValueError("invalid mixed quote-owner event chronology")
+        for event in early:
+            self._driver.ingest(event)
+            self.processed += 1
+            if event.channel == "L2":
+                state = self._ingress.current_book_state
+                if state is None:
+                    raise RuntimeError("historical L2 reconstruction produced no state")
+                books.append(state)
+
+        # Multiple original books still have no supported owner sequence.
+        if venue.account_quote_protection_enabled and len(books) > 1:
             raise ValueError(
                 "quote-owner historical execution requires one unambiguous L2 book "
                 f"at {stamp} (books={len(books)}, trades={len(trades)})"
@@ -142,9 +154,8 @@ class HistoricalExecutionFlowReplay:
             event for event in venue.events[event_index:]
             if event.kind in {"FILLED", "PARTIALLY_FILLED", "STOP_FILLED", "TAKE_FILLED"}
         )
-        # Quote-owner replay is an explicit opt-in. The complete single-book
-        # bucket is the only supported causal boundary: mixed or multiple-book
-        # buckets cannot prove which residual depth belongs to the owner.
+        # The venue has accepted the single original book and proved that
+        # any mixed public prints cannot change its execution outcome.
         if venue.account_quote_protection_enabled and books:
             self._robot.after_historical_book_with_protection(
                 books[0],
@@ -153,6 +164,10 @@ class HistoricalExecutionFlowReplay:
             )
         elif fills or receipt_events:
             self._robot.after_historical_events(tuple(fills), receipt_events)
+
+        for event in late:
+            self._driver.ingest(event)
+            self.processed += 1
 
         cut = stamp + 1
         self._ingress.advance_decision_cut(cut)

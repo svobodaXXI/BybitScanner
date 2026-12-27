@@ -142,7 +142,7 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(calls[2][1], calls[1][1])
         self.assertEqual(calls[2][3:], ((), ()))
 
-    def test_quote_owner_rejects_mixed_bucket_before_dispatch(self):
+    def test_quote_owner_preserves_fractional_print_after_original_quote(self):
         calls = []
         exchange = _Exchange(calls)
         exchange.account_quote_protection_enabled = True
@@ -164,19 +164,23 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
             "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
                      "b": [["99", "2"]], "a": [["100", "2"]]},
         })
-        trade = MarketEvent(10000, "TRADE", {
-            "timestamp": "1.000", "symbol": "BTCUSDT",
+        trade = MarketEvent(10001, "TRADE", {
+            "timestamp": "1.0001", "symbol": "BTCUSDT",
             "trdMatchID": "trade-1", "price": "100",
             "size": "1", "side": "Buy",
         })
         replay = HistoricalExecutionFlowReplay((book, trade), end_ms=2000)
         replay.begin(robot, observation)
-        with self.assertRaisesRegex(ValueError, "unambiguous L2 book"):
-            replay.advance_before(2001)
+        robot.after_historical_book_with_protection = (
+            lambda *args, **kwargs: calls.append(("OWNER", replay._ingress.clock_ms()))
+        )
+        replay.advance_before(2001)
         replay.close()
-        self.assertNotIn(("OWNER",), calls)
-        self.assertFalse(any(call[0] in ("VENUE", "BOOK", "TRADE", "DECIDE")
-                             for call in calls))
+        self.assertEqual([call[0] for call in calls],
+                         ["INGEST", "VENUE", "OWNER", "INGEST", "DECIDE", "CLOSE"])
+        self.assertEqual(calls[2], ("OWNER", 1000))
+        self.assertEqual(calls[4], ("DECIDE", 1001))
+        self.assertEqual(replay.processed, 2)
         self.assertEqual(exchange.events, ())
         self.assertEqual(account.fills, ())
 
@@ -285,6 +289,7 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         observation = SimpleNamespace(symbol="BTCUSDT")
 
         def owner(book, *, source_generation, fills, events):
+            self.assertEqual(replay._ingress.clock_ms(), book.available_at_ms)
             calls.append(("OWNER", book.available_at_ms, len(fills)))
             if book.available_at_ms == 60001:
                 self.assertEqual(fills, ())
@@ -317,8 +322,19 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
                          "b": [["99", "3"]], "a": [["101", "3"]]},
             })
 
+        # Exact-time and fractional-time public prints do not execute in
+        # quote-owner mode, even when their price crosses protection.
+        def trade(tick, trade_id):
+            return MarketEvent(tick, "TRADE", {
+                "timestamp": str(d(tick) / 10000), "symbol": "BTCUSDT",
+                "trdMatchID": trade_id, "price": "90",
+                "size": "1", "side": "Sell",
+            })
+
         replay = HistoricalExecutionFlowReplay(
-            (book(60001, 1), book(60002, 2)), end_ms=60003,
+            (book(60001, 1), trade(600010, "same-time"),
+             book(60002, 2), trade(600021, "fractional")),
+            end_ms=60003,
         )
         replay.begin(robot, observation)
         replay.advance_before(60004)

@@ -248,6 +248,44 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
+    def test_mixed_quote_owner_rejects_resting_trade_through_without_mutation(self):
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.virtual_exchange import (
+            LimitRequest, ProtectedLimitRequest,
+        )
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState(
+            "BTCUSDT", stamp, stamp, 1, 1,
+            ((D("99"), D("3")),), ((D("101"), D("3")),),
+        )
+        exchange.on_historical_book(first)
+        request = ProtectedLimitRequest(
+            LimitRequest("mixed-resting", "BUY", D("1"), D("98")),
+            D("95"), D("105"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        next_book = BookState(
+            "BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+            first.bids, first.asks,
+        )
+        print_through = TakerPrint(
+            "BTCUSDT", "through", stamp + 2, "Sell", D("97"), D("1"),
+        )
+        before = exchange.events
+        with self.assertRaisesRegex(ValueError, "passive entry chronology unproven"):
+            exchange.on_historical_same_ms_inert_bucket(
+                books=(next_book,), trades=(print_through,),
+            )
+        self.assertEqual(exchange.events, before)
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.pending, request.entry)
+        self.assertEqual(exchange._l2_book, first)
+
     def test_historical_wedge_partial_submission_and_cancel(self):
         from research.simulator_v2.virtual_exchange import (
             LimitRequest, ProtectedLimitRequest,
