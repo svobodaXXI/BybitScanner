@@ -235,7 +235,7 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         calls = []
         robot = SimpleNamespace(
             current_candidate_id="candidate",
-            virtual_clock_ms=lambda: 60002,
+            virtual_clock_ms=lambda: 60001,
             session=SimpleNamespace(exchange=venue, account=account),
         )
         robot.create_passive_flow_driver = (
