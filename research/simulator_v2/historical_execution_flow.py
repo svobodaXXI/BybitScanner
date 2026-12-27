@@ -103,7 +103,20 @@ class HistoricalExecutionFlowReplay:
             event for event in venue.events[event_index:]
             if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
         )
-        if fills or receipt_events:
+        # Quote-owner replay is an explicit opt-in. The complete single-book
+        # bucket is the only supported causal boundary: mixed or multiple-book
+        # buckets cannot prove which residual depth belongs to the owner.
+        if venue.account_quote_protection_enabled and books:
+            if trades or len(books) != 1:
+                raise ValueError(
+                    "quote-owner historical execution requires one unambiguous L2 book"
+                )
+            self._robot.after_historical_book_with_protection(
+                books[0],
+                source_generation=self._ingress.current_book_generation,
+                fills=tuple(fills), events=receipt_events,
+            )
+        elif fills or receipt_events:
             self._robot.after_historical_events(tuple(fills), receipt_events)
 
         cut = stamp + 1
