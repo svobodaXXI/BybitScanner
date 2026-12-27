@@ -214,6 +214,78 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(exchange.events, ())
         self.assertEqual(account.fills, ())
 
+    def test_real_native_entry_and_quote_protection_share_one_replayed_book(self):
+        """Real L2 venue, not a mocked BOOK callback: ENTRY then protected EXIT."""
+        from decimal import Decimal
+        from research.historical_market_replay import Candle
+        from research.simulator_v2.virtual_account import VirtualAccount
+        from research.simulator_v2.virtual_exchange import MarketRequest, VirtualExchange
+
+        d = Decimal
+        account = VirtualAccount(
+            simulation_run_id="flow-native-quote", symbol="BTCUSDT",
+            initial_balance=d("1000"),
+        )
+        venue = VirtualExchange(account=account, execution_mode="HISTORICAL_L2")
+        venue.on_closed_minute(Candle(
+            start_ms=0, interval_ms=60000, open=d("100"), high=d("101"),
+            low=d("99"), close=d("100"), volume=d("10"),
+        ))
+        venue.enable_account_quote_protection()
+        calls = []
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 60002,
+            session=SimpleNamespace(exchange=venue, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        observation = SimpleNamespace(symbol="BTCUSDT")
+
+        def owner(book, *, source_generation, fills, events):
+            calls.append(("OWNER", book.available_at_ms, len(fills)))
+            if book.available_at_ms != 60002:
+                return
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(events[0].order_id, "flow-entry")
+            self.assertEqual(fills[0].fill_id, "flow-entry_fill")
+            close = venue.execute_account_protection_close(
+                order_id="flow-protected-exit", exec_id="flow-exit-execution",
+                side="SELL", quantity=d("1"), book=book,
+            )
+            self.assertEqual(close.quantity, d("1"))
+        robot.after_historical_book_with_protection = owner
+
+        def book(stamp, update):
+            return MarketEvent(stamp * 10, "L2", {
+                "topic": "orderbook.200.BTCUSDT",
+                "type": "snapshot" if update == 1 else "delta",
+                "ts": stamp, "cts": stamp - 1,
+                "data": {"s": "BTCUSDT", "u": update, "seq": update,
+                         "b": [["99", "3"]], "a": [["101", "3"]]},
+            })
+
+        replay = HistoricalExecutionFlowReplay(
+            (book(60001, 1), book(60002, 2)), end_ms=60003,
+        )
+        replay.begin(robot, observation)
+        replay.advance_before(60002)
+        venue.submit_robot_market(
+            MarketRequest("flow-entry", "BUY", d("1")),
+            submitted_at_ms=60001,
+        )
+        replay.advance_before(60004)
+        replay.close()
+
+        self.assertEqual([fill.quantity for fill in account.fills],
+                         [d("1"), d("1")])
+        self.assertEqual(account.fills[0].price, d("101"))
+        self.assertEqual(account.fills[1].price, d("99"))
+        self.assertEqual(account.snapshot(as_of_ms=60002).position_quantity, d("0"))
+        self.assertEqual([event.kind for event in venue.events],
+                         ["SUBMITTED", "FILLED", "PROTECTION_FILLED"])
+        self.assertIn(("OWNER", 60002, 1), calls)
+
     def test_rejects_non_boolean_decision_retention(self):
         with self.assertRaisesRegex(TypeError, "retain_decisions"):
             HistoricalExecutionFlowReplay((), end_ms=2000, retain_decisions=0)
