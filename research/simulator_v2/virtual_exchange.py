@@ -1164,16 +1164,13 @@ class VirtualExchange:
             side != ("SELL" if position > 0 else "BUY")
         ):
             raise ValueError("residual protection must exactly reduce exposure")
-        levels = depth[side]
-        remaining = quantity
-        cost = Decimal(0)
-        for price, available in levels:
-            used = min(remaining, available)
-            cost += price * used
-            remaining -= used
-            if remaining == 0:
-                return cost / quantity
-        return None
+        # Reuse the same full-size-only sweep model as native execution.
+        # This is a preview only: no depth is consumed or order submitted.
+        plan = self._l2_sweep_plan(
+            side=side, quantity=quantity, limit_price=None,
+            allow_unfilled_stop=True, remaining_levels=depth[side],
+        )
+        return None if plan is None else plan[0]
 
     @staticmethod
     def _l2_remaining_levels(
