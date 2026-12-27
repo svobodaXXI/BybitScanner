@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from research.historical_market_replay import Candle
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.protection_ingress import HistoricalProtectionIngress
 from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
 )
@@ -43,6 +44,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(robot.virtual_clock_ms)
         sequence = []
         robot.after_historical_events = MagicMock(
             side_effect=lambda fills, events, drive: sequence.append(
@@ -73,6 +75,14 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
                 book, source_generation=1, fills=(stale,), events=(event,),
             )
         self.assertEqual(sequence, [])
+        self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 1)
+        with self.assertRaisesRegex(RuntimeError, "duplicate"):
+            robot.after_historical_book_with_protection(
+                book, source_generation=1, fills=(fill,), events=(event,),
+            )
+        self.assertEqual(sequence, [])
+        with self.assertRaisesRegex(RuntimeError, "continuity failed"):
+            robot.protection_ingress_recent(1)
 
 
     def test_partial_receipt_is_owned_and_applied_before_quote(self):
@@ -97,6 +107,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ),
         )
         robot.virtual_clock_ms = MagicMock(return_value=100)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(robot.virtual_clock_ms)
         robot.order_ownership = MagicMock(
             return_value={"entry": ("candidate", "ENTRY")},
         )
@@ -666,6 +677,9 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(len(session.account.fills), 2)
                 self.assertIsNone(observe(fill_ms + 30, 4, retreat, fill.quantity))
                 self.assertEqual(len(session.account.fills), 2)
+                metrics = robot.protection_ingress_recent(1)
+                self.assertEqual(metrics["recent_samples"], 3)
+                self.assertEqual(metrics["current_pending"], 0)
                 return
 
             if exit_kind == "QUOTE_OWNER_STOP":

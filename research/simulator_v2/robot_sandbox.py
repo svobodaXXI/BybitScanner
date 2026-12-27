@@ -23,6 +23,7 @@ from research.simulator_v2.box_historical_market import HistoricalBoxMarketWindo
 from research.simulator_v2.ikigai_observer import IkigaiObservation
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationPreview, BoxSimulationRiskTerms
 from research.simulator_v2.historical_orderbook import BookState
+from research.simulator_v2.protection_ingress import HistoricalProtectionIngress
 from research.simulator_v2.virtual_account import VirtualFill
 from research.simulator_v2.virtual_exchange import (
     LimitRequest, MarketRequest, ProtectedLimitRequest,
@@ -355,6 +356,7 @@ class ConnectedSimulationRobot:
         self._historical_event_clock_ms: int | None = None
         self._historical_cancel_event_index = 0
         self._historical_quote_owner_observed = False
+        self._historical_protection_ingress = HistoricalProtectionIngress(self.virtual_clock_ms)
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
@@ -398,6 +400,11 @@ class ConnectedSimulationRobot:
         """Native durable coverage targets, not a protection-health certificate."""
         self._require_open()
         return robot_protection_coverage_roles(self._store, self.account_id)
+
+    def protection_ingress_recent(self, window_s):
+        """Processed native quote-owner events, not an Admission health proof."""
+        self._require_open()
+        return self._historical_protection_ingress.protection_ingress_recent(window_s)
 
     def observe_historical_protection_book(self, state: BookState, *, source_generation: int):
         """Native quote latch/resume; execution requires explicit venue opt-in.
@@ -1942,10 +1949,21 @@ class ConnectedSimulationRobot:
             raise SimulationExecutionNotConnected(
                 "ordered historical book receipts are not current"
             )
-        self.after_historical_events(fills, events, drive=False)
-        return self.observe_historical_protection_book(
-            state, source_generation=source_generation,
+        result = []
+
+        def process_owner_boundary():
+            self.after_historical_events(fills, events, drive=False)
+            result.append(self.observe_historical_protection_book(
+                state, source_generation=source_generation,
+            ))
+
+        ingress = self._historical_protection_ingress
+        ingress.enqueue(
+            f"{state.symbol}:{source_generation}:{state.sequence}:{state.update_id}",
+            process_owner_boundary,
         )
+        ingress.drain()
+        return result[0]
 
     def after_historical_events(self, fills: tuple, events: tuple, *, drive: bool = True) -> None:
         """Return causal historical ENTRY/TAKE receipts to the native ledger."""
