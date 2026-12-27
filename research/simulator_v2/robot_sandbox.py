@@ -1920,6 +1920,33 @@ class ConnectedSimulationRobot:
             )
         self._finalize_historical_exit(obligation, trade, execution, fill, fees)
 
+    def after_historical_book_with_protection(
+        self, state: BookState, *, source_generation: int,
+        fills: tuple, events: tuple,
+    ):
+        """One ordered L2 owner boundary: receipts before original quote.
+
+        This explicit opt-in entrypoint never drives the Robot between native
+        receipts and quote protection. Venue execution remains fail-closed
+        until concurrent-order reconciliation is implemented.
+        """
+        self._require_open()
+        if (not isinstance(state, BookState)
+                or state != self.session.exchange._l2_book
+                or state.available_at_ms != self.virtual_clock_ms()
+                or not isinstance(fills, tuple) or not isinstance(events, tuple)
+                or len(fills) != len(events)
+                or any(fill.virtual_time_ms != state.available_at_ms
+                       or event.virtual_time_ms != state.available_at_ms
+                       for fill, event in zip(fills, events))):
+            raise SimulationExecutionNotConnected(
+                "ordered historical book receipts are not current"
+            )
+        self.after_historical_events(fills, events, drive=False)
+        return self.observe_historical_protection_book(
+            state, source_generation=source_generation,
+        )
+
     def after_historical_events(self, fills: tuple, events: tuple, *, drive: bool = True) -> None:
         """Return causal historical ENTRY/TAKE receipts to the native ledger."""
 
