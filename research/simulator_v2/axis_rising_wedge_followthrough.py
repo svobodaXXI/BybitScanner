@@ -50,6 +50,37 @@ def iter_hourly_taker_events(path, *, symbol, sha256, start_ms, end_ms):
 
 
 
+def advance_historical_minute(robot, session, replay, candle, *, paper_auto_arrival=False):
+    """The quote owner receives historical evidence BEFORE the Scanner close."""
+    replay.advance_before(candle.end_ms)
+    session.step(candle)
+    robot.after_committed_minute()
+    if not paper_auto_arrival:
+        return None
+    if candle.end_ms != TARGET + 300_000 or robot.current_candidate_id is not None:
+        raise RuntimeError("unexpected historical PAPER_AUTO arrival boundary")
+    matches = tuple(
+        observation for observation in session.wedge_scanner.observations
+        if observation.pattern == "Rising Wedge"
+        and observation.source_candle_start_ms == TARGET
+        and observation.scanner_filter_approved
+    )
+    if len(matches) != 1 or matches[0].available_at_ms != candle.end_ms:
+        raise RuntimeError("scanner observation missing at causal handoff")
+    print("MATCHES", 1, "AVAILABLE_AT", candle.end_ms, flush=True)
+    arrivals = robot.observe_closed_wedge_paper_auto()
+    print("PAPER_AUTO_ARRIVALS", arrivals, flush=True)
+    if robot.current_candidate_id is None:
+        return None
+    candidate = robot._store.get_robot_candidate(robot.current_candidate_id)
+    if (candidate is None or candidate.signal_snapshot.get("pattern") != "Rising Wedge"
+            or candidate.signal_snapshot.get("scanner_source_candle_time_ms") != TARGET
+            or not any(formation == matches[0].formation_id and outcome == "ALLOW"
+                       for formation, outcome, _reason in arrivals)):
+        raise RuntimeError("PAPER_AUTO target identity or decision disagrees")
+    return candidate
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fail-closed local Rising Wedge L2 replay")
     parser.add_argument("--trade-sha256", required=True)
@@ -59,13 +90,18 @@ def main():
     parser.add_argument("--archive-dir", type=Path, default=Path("historical-data") / SYMBOL)
     parser.add_argument("--quote-owner", action="store_true",
                         help="native account STOP/TAKE owner, execution-only regression")
+    parser.add_argument("--paper-auto", action="store_true",
+                        help="run-private canonical Scanner arrival, never direct APPROVED")
     args = parser.parse_args()
+    if args.paper_auto and not args.quote_owner:
+        parser.error("--paper-auto requires --quote-owner")
     for value in (args.trade_sha256, args.book_sha256,
                   args.trade_sha256_next, args.book_sha256_next):
         if re.fullmatch(r"[0-9a-f]{64}", value) is None:
             parser.error("original archive SHA-256 must be 64 lowercase hex characters")
     root = args.archive_dir
-    print("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
+    print("HISTORICAL_PRIVATE_PAPER_AUTO" if args.paper_auto
+          else "EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
     print("PROTECTION_OWNER", "NATIVE_QUOTE" if args.quote_owner else "LEGACY_VENUE", flush=True)
     registry = InstrumentRegistry(requests.Session())
     registry.refresh()
@@ -105,9 +141,12 @@ def main():
                 window_bars=100, mode="hunter", min_score=0),
         )
         observation = None
+        # The target source closes at TARGET+5m. In auto mode warm only
+        # through the preceding M1, then deliver original L2 before arrival.
+        warmup_end = TARGET + (240_000 if args.paper_auto else 300_000)
         for chunk in chunks:
             for candle in chunk.candles:
-                if candle.end_ms > TARGET + 300000:
+                if candle.end_ms > warmup_end:
                     break
                 session.step(candle)
                 matches = [
@@ -123,9 +162,13 @@ def main():
                     break
             if observation is not None:
                 break
-        if observation is None or session.virtual_time_ms != observation.available_at_ms:
-            raise RuntimeError("scanner observation missing at causal handoff")
-        print("MATCHES", 1, "AVAILABLE_AT", observation.available_at_ms, flush=True)
+        if args.paper_auto:
+            if observation is not None or session.virtual_time_ms != warmup_end:
+                raise RuntimeError("historical PAPER_AUTO warmup boundary disagrees")
+        else:
+            if observation is None or session.virtual_time_ms != observation.available_at_ms:
+                raise RuntimeError("scanner observation missing at causal handoff")
+            print("MATCHES", 1, "AVAILABLE_AT", observation.available_at_ms, flush=True)
 
         # Join complete UTC-day iterators in source order. Never restart the
         # Robot, its account, or the causal driver at the day boundary.
@@ -160,21 +203,36 @@ def main():
             session, tick_size=instrument.tick_size,
             terms=terms, instrument=instrument,
         ) as robot:
-            candidate = robot.prepare_wedge_candidate(observation)
-            print("CANDIDATE", candidate.candidate_id, flush=True)
             replay = HistoricalExecutionFlowReplay(
                 events, end_ms=REPLAY_END - 1, history=chunks,
                 retain_decisions=False,
             )
-            replay.begin(robot, observation)
+            candidate = None
+            if args.paper_auto:
+                robot.arm_historical_paper_auto()
+                replay.begin_before_admission(robot)
+            else:
+                candidate = robot.prepare_wedge_candidate(observation)
+                print("CANDIDATE", candidate.candidate_id, flush=True)
+                replay.begin(robot, observation)
             previous = None
             try:
                 for chunk in chunks:
                     for candle in chunk.candles:
-                        if observation.available_at_ms < candle.end_ms <= REPLAY_END:
-                            replay.advance_before(candle.end_ms)
-                            session.step(candle)
-                            robot.after_committed_minute()
+                        if warmup_end < candle.end_ms <= REPLAY_END:
+                            arrived = advance_historical_minute(
+                                robot, session, replay, candle,
+                                paper_auto_arrival=args.paper_auto and candidate is None,
+                            )
+                            if args.paper_auto and candidate is None:
+                                if arrived is None:
+                                    print("FINAL NO_ADMISSION", flush=True)
+                                    print("PROTECTION_HEALTH",
+                                          robot.historical_simulation_protection_health(), flush=True)
+                                    print("FILLS", session.account.fills, flush=True)
+                                    return
+                                candidate = arrived
+                                print("CANDIDATE", candidate.candidate_id, flush=True)
                             row = robot._store.get_robot_candidate(candidate.candidate_id)
                             current = (row.status, (row.robot_state or {}).get("phase"))
                             if current != previous:
@@ -191,6 +249,8 @@ def main():
                                     "STATE", current,
                                     flush=True,
                                 )
+                if candidate is None:
+                    raise RuntimeError("historical target arrival was not replayed")
                 row = robot._store.get_robot_candidate(candidate.candidate_id)
                 print("PROCESSED", replay.processed, flush=True)
                 print("FILLS", session.account.fills, flush=True)

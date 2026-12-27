@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from research.simulator_v2.axis_rising_wedge_followthrough import (
-    TRADE_WINDOW_MS, iter_hourly_taker_events,
+    TARGET, TRADE_WINDOW_MS, advance_historical_minute, iter_hourly_taker_events,
 )
 
 
@@ -47,6 +47,49 @@ class HourlyTakerWindowTests(unittest.TestCase):
                     start_ms=day - 1, end_ms=day + 1,
                 ))
             loader.assert_not_called()
+
+
+class HistoricalAutoArrivalTests(unittest.TestCase):
+    def test_owner_feed_and_committed_close_precede_native_arrival(self):
+        from types import SimpleNamespace
+        calls = []
+        close = TARGET + 300_000
+        observation = SimpleNamespace(
+            pattern="Rising Wedge", source_candle_start_ms=TARGET,
+            scanner_filter_approved=True, available_at_ms=close,
+            formation_id="exact-source",
+        )
+        candle = SimpleNamespace(end_ms=close)
+        session = SimpleNamespace(
+            wedge_scanner=SimpleNamespace(observations=(observation,)),
+            step=lambda minute: calls.append(("CLOSE", minute)),
+        )
+        replay = SimpleNamespace(
+            advance_before=lambda boundary: calls.append(("OWNER_FEED", boundary)),
+        )
+        candidate = SimpleNamespace(
+            candidate_id="private-candidate",
+            signal_snapshot={"pattern": "Rising Wedge",
+                             "scanner_source_candle_time_ms": TARGET},
+        )
+        robot = SimpleNamespace(
+            current_candidate_id=None,
+            after_committed_minute=lambda: calls.append(("RECONCILE",)),
+            _store=SimpleNamespace(get_robot_candidate=lambda ref: candidate),
+        )
+
+        def arrival():
+            calls.append(("PAPER_AUTO",))
+            robot.current_candidate_id = candidate.candidate_id
+            return (("exact-source", "ALLOW", "ELIGIBLE"),)
+
+        robot.observe_closed_wedge_paper_auto = arrival
+        self.assertIs(advance_historical_minute(
+            robot, session, replay, candle, paper_auto_arrival=True,
+        ), candidate)
+        self.assertEqual(calls, [
+            ("OWNER_FEED", close), ("CLOSE", candle), ("RECONCILE",), ("PAPER_AUTO",),
+        ])
 
 
 if __name__ == "__main__":
