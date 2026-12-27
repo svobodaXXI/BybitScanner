@@ -110,6 +110,73 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(replay.processed, 1)
         self.assertIn(("CLOSE",), calls)
 
+    def test_quote_owner_receives_book_before_decision_cut(self):
+        calls = []
+        exchange = _Exchange(calls)
+        exchange.account_quote_protection_enabled = True
+        account = SimpleNamespace(symbol="BTCUSDT", fills=())
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 1000,
+            session=SimpleNamespace(exchange=exchange, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        robot.after_historical_book_with_protection = (
+            lambda book, *, source_generation, fills, events:
+            calls.append(("OWNER", book, source_generation, fills, events))
+        )
+        observation = SimpleNamespace(symbol="BTCUSDT")
+        book = MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        })
+        replay = HistoricalExecutionFlowReplay((book,), end_ms=2000)
+        replay.begin(robot, observation)
+        replay.advance_before(2001)
+        replay.close()
+        self.assertEqual([call[0] for call in calls],
+                         ["INGEST", "BOOK", "OWNER", "DECIDE", "CLOSE"])
+        self.assertEqual(calls[2][1], calls[1][1])
+        self.assertEqual(calls[2][3:], ((), ()))
+
+    def test_quote_owner_rejects_mixed_bucket_before_dispatch(self):
+        calls = []
+        exchange = _Exchange(calls)
+        exchange.account_quote_protection_enabled = True
+        account = SimpleNamespace(symbol="BTCUSDT", fills=())
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 1000,
+            session=SimpleNamespace(exchange=exchange, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        robot.after_historical_book_with_protection = (
+            lambda *args, **kwargs: calls.append(("OWNER",))
+        )
+        observation = SimpleNamespace(symbol="BTCUSDT")
+        book = MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        })
+        trade = MarketEvent(10000, "TRADE", {
+            "timestamp": "1.000", "symbol": "BTCUSDT",
+            "trdMatchID": "trade-1", "price": "100",
+            "size": "1", "side": "Buy",
+        })
+        replay = HistoricalExecutionFlowReplay((book, trade), end_ms=2000)
+        replay.begin(robot, observation)
+        with self.assertRaisesRegex(ValueError, "unambiguous L2 book"):
+            replay.advance_before(2001)
+        replay.close()
+        self.assertNotIn(("OWNER",), calls)
+        self.assertFalse(any(call[0] == "DECIDE" for call in calls))
+
     def test_rejects_non_boolean_decision_retention(self):
         with self.assertRaisesRegex(TypeError, "retain_decisions"):
             HistoricalExecutionFlowReplay((), end_ms=2000, retain_decisions=0)
