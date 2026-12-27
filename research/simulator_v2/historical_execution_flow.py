@@ -87,6 +87,13 @@ class HistoricalExecutionFlowReplay:
 
         stamp = bucket[0].tick // 10
         venue = self._robot.session.exchange
+        # Reject ambiguous quote-owner buckets before any venue mutation.
+        # A post-commit rejection would leave unowned native receipts behind.
+        if (venue.account_quote_protection_enabled and books
+                and (trades or len(books) != 1)):
+            raise ValueError(
+                "quote-owner historical execution requires one unambiguous L2 book"
+            )
         fill_index = len(self._robot.session.account.fills)
         event_index = len(venue.events)
         if books and trades:
@@ -107,10 +114,6 @@ class HistoricalExecutionFlowReplay:
         # bucket is the only supported causal boundary: mixed or multiple-book
         # buckets cannot prove which residual depth belongs to the owner.
         if venue.account_quote_protection_enabled and books:
-            if trades or len(books) != 1:
-                raise ValueError(
-                    "quote-owner historical execution requires one unambiguous L2 book"
-                )
             self._robot.after_historical_book_with_protection(
                 books[0],
                 source_generation=self._ingress.current_book_generation,
