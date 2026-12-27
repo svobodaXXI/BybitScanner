@@ -316,6 +316,14 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 ),
             })
 
+            if auto == "ALLOW":
+                # Deliver the original synthetic L2 cut before the M1 closes;
+                # a successful admission must synchronize against a real venue cut.
+                stamp = source_ms + 300_000 - 1
+                session.exchange.on_historical_book(BookState(
+                    raw.symbol.value, stamp, stamp, 1, 1,
+                    ((D("99"), D("1000")),), ((D("101"), D("1000")),),
+                ))
             session.step(minute((source_ms + 300_000) // 60_000 - 1))
             observation = SimpleNamespace(
                 simulation_run_id="wedge-candidate",
