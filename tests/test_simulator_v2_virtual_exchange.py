@@ -456,6 +456,38 @@ class VirtualExchangeTests(unittest.TestCase):
         ))
         self.assertEqual(len(exchange.account.fills), 1)
 
+    def test_native_residual_preview_is_read_only_and_rejects_stale_book(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("2")),))
+        exchange.on_historical_book(first)
+        exchange.submit_robot_market(
+            MarketRequest("native-preview-long", "BUY", D("1")),
+            submitted_at_ms=stamp,
+        )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        before_fills = tuple(exchange.account.fills)
+        before_depth = exchange.native_l2_residual_for_book(current)
+        for _ in range(2):
+            self.assertEqual(exchange.preview_native_residual_protection(
+                book=current, side="SELL", quantity=D("1"),
+            ), D("99"))
+        self.assertEqual(tuple(exchange.account.fills), before_fills)
+        self.assertEqual(exchange.native_l2_residual_for_book(current), before_depth)
+        next_book = BookState("BTCUSDT", stamp + 2, stamp + 2, 3, 3,
+                              first.bids, first.asks)
+        exchange.on_historical_book(next_book)
+        with self.assertRaisesRegex(ValueError, "not current book"):
+            exchange.preview_native_residual_protection(
+                book=current, side="SELL", quantity=D("1"),
+            )
+
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
             with self.subTest(side=side):
