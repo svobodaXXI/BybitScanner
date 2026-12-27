@@ -406,14 +406,16 @@ class VirtualExchangeTests(unittest.TestCase):
                 side="SELL", quantity=D("1"), book=current,
             )
         exchange.reconcile_cancelled_robot_market(
-            "native-unfilled", cancelled_at_ms=stamp + 1,
+            MarketRequest("native-unfilled", "BUY", D("1")),
+            cancelled_at_ms=stamp + 1, book=current,
         )
         self.assertEqual(exchange.robot_markets, ())
         self.assertEqual(exchange.events[-1].kind, "CANCELLED")
         self.assertEqual(exchange.events[-1].order_id, "native-unfilled")
         with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
             exchange.reconcile_cancelled_robot_market(
-                "native-unfilled", cancelled_at_ms=stamp + 1,
+                MarketRequest("native-unfilled", "BUY", D("1")),
+            cancelled_at_ms=stamp + 1, book=current,
             )
         close = exchange.execute_account_protection_close(
             order_id="protected-close", exec_id="protected-exec",
@@ -439,13 +441,15 @@ class VirtualExchangeTests(unittest.TestCase):
         before = exchange.events
         with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
             exchange.reconcile_cancelled_robot_market(
-                "pending-native-market", cancelled_at_ms=stamp,
+                MarketRequest("pending-native-market", "BUY", D("1")),
+                cancelled_at_ms=stamp, book=first,
             )
         self.assertEqual(exchange.events, before)
         self.assertEqual(len(exchange.robot_markets), 1)
         with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
             exchange.reconcile_cancelled_robot_market(
-                "foreign-market", cancelled_at_ms=stamp + 1,
+                MarketRequest("foreign-market", "BUY", D("1")),
+                cancelled_at_ms=stamp + 1, book=first,
             )
         # A book with insufficient original depth leaves MARKET pending.
         next_book = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
