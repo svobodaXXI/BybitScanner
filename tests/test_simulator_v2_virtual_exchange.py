@@ -408,7 +408,7 @@ class VirtualExchangeTests(unittest.TestCase):
         # A book with insufficient original depth leaves MARKET pending.
         next_book = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
                               first.bids, ((D("101"), D("0.5")),))
-        with self.assertRaisesRegex(ValueError, "insufficient"):
+        with self.assertRaisesRegex(ValueError, "does not prove sufficient executable depth"):
             exchange.on_historical_book(next_book)
         self.assertEqual(len(exchange.account.fills), 0)
         self.assertEqual(len(exchange.robot_markets), 1)
