@@ -380,6 +380,66 @@ class VirtualExchangeTests(unittest.TestCase):
                 first.bids, first.asks,
             ))
 
+    def test_same_book_quote_close_uses_native_residual_and_is_idempotent(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("3")),))
+        exchange.on_historical_book(first)
+        exchange.submit_robot_market(
+            MarketRequest("native-quote-entry", "BUY", D("1")),
+            submitted_at_ms=stamp,
+        )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 1)
+        self.assertIsNone(exchange.pending)
+        close = exchange.execute_account_protection_close(
+            order_id="quote-close-1", exec_id="quote-exec-1",
+            side="SELL", quantity=D("1"), book=current,
+        )
+        self.assertEqual(close.price, D("99"))
+        self.assertEqual(len(exchange.account.fills), 2)
+        self.assertIs(exchange.execute_account_protection_close(
+            order_id="quote-close-1", exec_id="quote-exec-1",
+            side="SELL", quantity=D("1"), book=current,
+        ), close)
+        self.assertEqual(len(exchange.account.fills), 2)
+        with self.assertRaisesRegex(ValueError, "not current book"):
+            exchange.native_l2_residual_for_book(current)
+
+    def test_same_book_quote_close_refuses_unreconciled_native_order(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("1")),))
+        exchange.on_historical_book(first)
+        for suffix in ("a", "b"):
+            exchange.submit_robot_market(
+                MarketRequest("native-quote-" + suffix, "BUY", D("1")),
+                submitted_at_ms=stamp,
+            )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 1)
+        self.assertIsNotNone(exchange.pending)
+        with self.assertRaisesRegex(ValueError, "reconciled orders"):
+            exchange.execute_account_protection_close(
+                order_id="quote-close-2", exec_id="quote-exec-2",
+                side="SELL", quantity=D("1"), book=current,
+            )
+        self.assertEqual(len(exchange.account.fills), 1)
+
     def test_native_book_does_not_reuse_exhausted_depth(self):
         exchange = VirtualExchange(
             account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
