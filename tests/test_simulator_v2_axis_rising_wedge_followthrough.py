@@ -51,11 +51,17 @@ class HourlyTakerWindowTests(unittest.TestCase):
 
 class HistoricalAutoArrivalTests(unittest.TestCase):
     def test_owner_feed_and_committed_close_precede_native_arrival(self):
+        self._verify_arrival(TARGET, "Rising Wedge")
+
+    def test_falling_wedge_uses_same_owner_and_exact_target(self):
+        self._verify_arrival(1793175300000, "Falling Wedge")
+
+    def _verify_arrival(self, target_ms, pattern):
         from types import SimpleNamespace
         calls = []
-        close = TARGET + 300_000
+        close = target_ms + 300_000
         observation = SimpleNamespace(
-            pattern="Rising Wedge", source_candle_start_ms=TARGET,
+            pattern=pattern, source_candle_start_ms=target_ms,
             scanner_filter_approved=True, available_at_ms=close,
             formation_id="exact-source",
         )
@@ -69,8 +75,8 @@ class HistoricalAutoArrivalTests(unittest.TestCase):
         )
         candidate = SimpleNamespace(
             candidate_id="private-candidate",
-            signal_snapshot={"pattern": "Rising Wedge",
-                             "scanner_source_candle_time_ms": TARGET},
+            signal_snapshot={"pattern": pattern,
+                             "scanner_source_candle_time_ms": target_ms},
         )
         robot = SimpleNamespace(
             current_candidate_id=None,
@@ -86,6 +92,7 @@ class HistoricalAutoArrivalTests(unittest.TestCase):
         robot.observe_closed_wedge_paper_auto = arrival
         self.assertIs(advance_historical_minute(
             robot, session, replay, candle, paper_auto_arrival=True,
+            target_ms=target_ms, pattern=pattern,
         ), candidate)
         self.assertEqual(calls, [
             ("OWNER_FEED", close), ("CLOSE", candle), ("RECONCILE",), ("PAPER_AUTO",),

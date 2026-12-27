@@ -3,7 +3,7 @@ import argparse
 from itertools import chain
 import re
 from dataclasses import replace
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -50,19 +50,20 @@ def iter_hourly_taker_events(path, *, symbol, sha256, start_ms, end_ms):
 
 
 
-def advance_historical_minute(robot, session, replay, candle, *, paper_auto_arrival=False):
+def advance_historical_minute(robot, session, replay, candle, *, paper_auto_arrival=False,
+                              target_ms=TARGET, pattern="Rising Wedge"):
     """The quote owner receives historical evidence BEFORE the Scanner close."""
     replay.advance_before(candle.end_ms)
     session.step(candle)
     robot.after_committed_minute()
     if not paper_auto_arrival:
         return None
-    if candle.end_ms != TARGET + 300_000 or robot.current_candidate_id is not None:
+    if candle.end_ms != target_ms + 300_000 or robot.current_candidate_id is not None:
         raise RuntimeError("unexpected historical PAPER_AUTO arrival boundary")
     matches = tuple(
         observation for observation in session.wedge_scanner.observations
-        if observation.pattern == "Rising Wedge"
-        and observation.source_candle_start_ms == TARGET
+        if observation.pattern == pattern
+        and observation.source_candle_start_ms == target_ms
         and observation.scanner_filter_approved
     )
     if len(matches) != 1 or matches[0].available_at_ms != candle.end_ms:
@@ -73,8 +74,8 @@ def advance_historical_minute(robot, session, replay, candle, *, paper_auto_arri
     if robot.current_candidate_id is None:
         return None
     candidate = robot._store.get_robot_candidate(robot.current_candidate_id)
-    if (candidate is None or candidate.signal_snapshot.get("pattern") != "Rising Wedge"
-            or candidate.signal_snapshot.get("scanner_source_candle_time_ms") != TARGET
+    if (candidate is None or candidate.signal_snapshot.get("pattern") != pattern
+            or candidate.signal_snapshot.get("scanner_source_candle_time_ms") != target_ms
             or not any(formation == matches[0].formation_id and outcome == "ALLOW"
                        for formation, outcome, _reason in arrivals)):
         raise RuntimeError("PAPER_AUTO target identity or decision disagrees")
@@ -85,8 +86,11 @@ def main():
     parser = argparse.ArgumentParser(description="Fail-closed local Rising Wedge L2 replay")
     parser.add_argument("--trade-sha256", required=True)
     parser.add_argument("--book-sha256", required=True)
-    parser.add_argument("--trade-sha256-next", required=True)
-    parser.add_argument("--book-sha256-next", required=True)
+    parser.add_argument("--trade-sha256-next")
+    parser.add_argument("--book-sha256-next")
+    parser.add_argument("--target-utc", default="2026-10-24T21:50Z")
+    parser.add_argument("--pattern", choices=("Rising Wedge", "Falling Wedge"),
+                        default="Rising Wedge")
     parser.add_argument("--archive-dir", type=Path, default=Path("historical-data") / SYMBOL)
     parser.add_argument("--quote-owner", action="store_true",
                         help="native account STOP/TAKE owner, execution-only regression")
@@ -95,11 +99,29 @@ def main():
     args = parser.parse_args()
     if args.paper_auto and not args.quote_owner:
         parser.error("--paper-auto requires --quote-owner")
+    if (args.trade_sha256_next is None) != (args.book_sha256_next is None):
+        parser.error("next UTC day requires both pinned archives")
+    try:
+        target = datetime.strptime(args.target_utc, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        parser.error("--target-utc requires YYYY-MM-DDTHH:MMZ")
+    if target.minute % 5 or (target.hour == 0 and target.minute < 5):
+        parser.error("target must be an M5 start with same-day pre-roll")
+    target_ms = int(target.timestamp()) * 1000
+    day = target.date()
+    next_day = day + timedelta(days=1)
+    first_day_end = int(datetime.combine(next_day, datetime.min.time(), timezone.utc).timestamp()) * 1000
+    follow_next_day = args.trade_sha256_next is not None
+    day_end = first_day_end + (86_400_000 if follow_next_day else 0)
+    replay_end = day_end - 60_000
+    if target_ms + 300_000 >= replay_end:
+        parser.error("target needs an archived followthrough interval")
     for value in (args.trade_sha256, args.book_sha256,
                   args.trade_sha256_next, args.book_sha256_next):
-        if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        if value is not None and re.fullmatch(r"[0-9a-f]{64}", value) is None:
             parser.error("original archive SHA-256 must be 64 lowercase hex characters")
     root = args.archive_dir
+    print("TARGET", args.target_utc, args.pattern, flush=True)
     print("HISTORICAL_PRIVATE_PAPER_AUTO" if args.paper_auto
           else "EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
     print("PROTECTION_OWNER", "NATIVE_QUOTE" if args.quote_owner else "LEGACY_VENUE", flush=True)
@@ -123,16 +145,16 @@ def main():
         cache = Path(directory)
         proofs = import_local_trade_range(
             archive_dir=root, cache_dir=cache, symbol=SYMBOL,
-            start_day=date(2026, 10, 23), days=3,
-            latest_closed_boundary_ms=DAY_END,
+            start_day=day - timedelta(days=1), days=3 if follow_next_day else 2,
+            latest_closed_boundary_ms=day_end,
         )
-        if (len(proofs) != 3
+        if (len(proofs) != (3 if follow_next_day else 2)
                 or proofs[1].raw_archive_sha256 != args.trade_sha256
-                or proofs[2].raw_archive_sha256 != args.trade_sha256_next):
+                or (follow_next_day and proofs[2].raw_archive_sha256 != args.trade_sha256_next)):
             raise RuntimeError("trade archive does not match pinned day")
         chunks = tuple(iter_pinned_trade_chunks(
             cache_dir=cache, symbol=SYMBOL, proofs=proofs,
-            latest_closed_boundary_ms=DAY_END,
+            latest_closed_boundary_ms=day_end,
         ))
         session = VirtualReplaySession(
             simulation_run_id="axis-rising-wedge", symbol=SYMBOL,
@@ -143,7 +165,7 @@ def main():
         observation = None
         # The target source closes at TARGET+5m. In auto mode warm only
         # through the preceding M1, then deliver original L2 before arrival.
-        warmup_end = TARGET + (240_000 if args.paper_auto else 300_000)
+        warmup_end = target_ms + (240_000 if args.paper_auto else 300_000)
         for chunk in chunks:
             for candle in chunk.candles:
                 if candle.end_ms > warmup_end:
@@ -151,8 +173,8 @@ def main():
                 session.step(candle)
                 matches = [
                     item for item in session.wedge_scanner.observations
-                    if item.pattern == "Rising Wedge"
-                    and item.source_candle_start_ms == TARGET
+                    if item.pattern == args.pattern
+                    and item.source_candle_start_ms == target_ms
                     and item.scanner_filter_approved
                 ]
                 if matches:
@@ -172,30 +194,28 @@ def main():
 
         # Join complete UTC-day iterators in source order. Never restart the
         # Robot, its account, or the causal driver at the day boundary.
-        books = chain(
-            iter_pinned_orderbook_events(
-                root / "2026-10-24_AXISUSDT_ob200.data.zip",
-                symbol=SYMBOL, depth=200, sha256=args.book_sha256,
-                end_exclusive_ms=FIRST_DAY_END,
-            ),
-            iter_pinned_orderbook_events(
-                root / "2026-10-25_AXISUSDT_ob200.data.zip",
+        books = iter_pinned_orderbook_events(
+            root / f"{day.isoformat()}_{SYMBOL}_ob200.data.zip",
+            symbol=SYMBOL, depth=200, sha256=args.book_sha256,
+            end_exclusive_ms=first_day_end if follow_next_day else replay_end,
+        )
+        trades = iter_hourly_taker_events(
+            root / f"{SYMBOL}{day.isoformat()}.csv.gz",
+            symbol=SYMBOL, sha256=args.trade_sha256,
+            start_ms=target_ms - 300_000,
+            end_ms=first_day_end if follow_next_day else replay_end,
+        )
+        if follow_next_day:
+            books = chain(books, iter_pinned_orderbook_events(
+                root / f"{next_day.isoformat()}_{SYMBOL}_ob200.data.zip",
                 symbol=SYMBOL, depth=200, sha256=args.book_sha256_next,
-                end_exclusive_ms=REPLAY_END,
-            ),
-        )
-        trades = chain(
-            iter_hourly_taker_events(
-                root / "AXISUSDT2026-10-24.csv.gz",
-                symbol=SYMBOL, sha256=args.trade_sha256,
-                start_ms=TARGET - 300000, end_ms=FIRST_DAY_END,
-            ),
-            iter_hourly_taker_events(
-                root / "AXISUSDT2026-10-25.csv.gz",
+                end_exclusive_ms=replay_end,
+            ))
+            trades = chain(trades, iter_hourly_taker_events(
+                root / f"{SYMBOL}{next_day.isoformat()}.csv.gz",
                 symbol=SYMBOL, sha256=args.trade_sha256_next,
-                start_ms=FIRST_DAY_END, end_ms=REPLAY_END,
-            ),
-        )
+                start_ms=first_day_end, end_ms=replay_end,
+            ))
         events = merge_market_events(books, trades, tie_first="L2")
         if args.quote_owner:
             session.exchange.enable_account_quote_protection()
@@ -204,7 +224,7 @@ def main():
             terms=terms, instrument=instrument,
         ) as robot:
             replay = HistoricalExecutionFlowReplay(
-                events, end_ms=REPLAY_END - 1, history=chunks,
+                events, end_ms=replay_end - 1, history=chunks,
                 retain_decisions=False,
             )
             candidate = None
@@ -219,10 +239,11 @@ def main():
             try:
                 for chunk in chunks:
                     for candle in chunk.candles:
-                        if warmup_end < candle.end_ms <= REPLAY_END:
+                        if warmup_end < candle.end_ms <= replay_end:
                             arrived = advance_historical_minute(
                                 robot, session, replay, candle,
                                 paper_auto_arrival=args.paper_auto and candidate is None,
+                                target_ms=target_ms, pattern=args.pattern,
                             )
                             if args.paper_auto and candidate is None:
                                 if arrived is None:
@@ -257,6 +278,11 @@ def main():
                 print("VENUE_EVENTS", session.exchange.events[-20:], flush=True)
                 print("FINAL", row.status, row.robot_state, flush=True)
                 print("POSITION", session.account.snapshot(as_of_ms=session.virtual_time_ms), flush=True)
+                print("ROBOT_TRADES", tuple(
+                    trade for trade in robot._store.load_robot_trades_with_events_since(
+                        robot.account_id, target_ms,
+                    ) if trade.candidate_id == candidate.candidate_id
+                ), flush=True)
                 if args.quote_owner:
                     print("QUOTE_OWNER_INGRESS", robot.protection_ingress_recent(60), flush=True)
                     print("COVERAGE_ROLES", robot.robot_protection_coverage_roles(), flush=True)
