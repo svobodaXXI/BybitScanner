@@ -175,7 +175,10 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
             replay.advance_before(2001)
         replay.close()
         self.assertNotIn(("OWNER",), calls)
-        self.assertFalse(any(call[0] == "DECIDE" for call in calls))
+        self.assertFalse(any(call[0] in ("VENUE", "BOOK", "TRADE", "DECIDE")
+                             for call in calls))
+        self.assertEqual(exchange.events, ())
+        self.assertEqual(account.fills, ())
 
     def test_rejects_non_boolean_decision_retention(self):
         with self.assertRaisesRegex(TypeError, "retain_decisions"):
