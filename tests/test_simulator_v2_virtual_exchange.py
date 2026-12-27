@@ -363,6 +363,15 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(residual["SELL"], first.bids)
         self.assertEqual(current.asks, ((D("101"), D("3")),))
         self.assertEqual(exchange.native_l2_residual_for_book(current), residual)
+        self.assertEqual(
+            exchange.preview_native_residual_protection(
+                book=current, side="SELL", quantity=D("2"),
+            ), D("99"),
+        )
+        with self.assertRaisesRegex(ValueError, "exactly reduce"):
+            exchange.preview_native_residual_protection(
+                book=current, side="BUY", quantity=D("2"),
+            )
         with self.assertRaisesRegex(ValueError, "not current book"):
             exchange.native_l2_residual_for_book(first)
         with self.assertRaisesRegex(ValueError, "not current book"):
@@ -419,6 +428,11 @@ class VirtualExchangeTests(unittest.TestCase):
             exchange.native_l2_residual_for_book(current)["BUY"], first.asks,
         )
         self.assertIn("native-sell-exhaust-c", exchange._robot_markets)
+        self.assertEqual(
+            exchange.preview_native_residual_protection(
+                book=current, side="BUY", quantity=D("2"),
+            ), D("101"),
+        )
 
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
