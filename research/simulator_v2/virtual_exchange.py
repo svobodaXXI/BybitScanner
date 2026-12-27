@@ -437,25 +437,33 @@ class VirtualExchange:
         ))
 
     def reconcile_cancelled_robot_market(
-        self, order_id: str, *, cancelled_at_ms: int,
+        self, request: MarketRequest, *, cancelled_at_ms: int, book: BookState,
     ) -> None:
-        """Apply an explicit, causally confirmed native MARKET cancellation.
+        """Apply an owner-confirmed MARKET cancellation against an exact L2 cut.
 
-        The caller owns the cancellation evidence; this venue does not infer
-        cancellation from a protection trigger or an absent order projection.
+        This is not a cancellation request or proof of exchange acknowledgement:
+        the caller must already possess the durable cancellation confirmation.
+        A matching order ID alone cannot retire a different pending intent.
         """
-        pending = self._robot_markets.get(order_id)
+        pending = (
+            self._robot_markets.get(request.order_id)
+            if isinstance(request, MarketRequest) else None
+        )
         if (self.execution_mode != "HISTORICAL_L2"
-                or pending is None
+                or pending is None or pending[0] != request
+                or not isinstance(book, BookState)
+                or book != self._l2_book
+                or book.symbol != self.account.symbol
                 or type(cancelled_at_ms) is not int
                 or self._l2_event_at_ms is None
                 or self._l2_event_kind != "BOOK"
                 or cancelled_at_ms != self._l2_event_at_ms
+                or cancelled_at_ms != book.available_at_ms
                 or cancelled_at_ms <= pending[1]):
             raise ValueError("native MARKET cancellation requires exact current L2 evidence")
-        del self._robot_markets[order_id]
+        del self._robot_markets[request.order_id]
         self._events.append(OrderEvent(
-            order_id, "CANCELLED", cancelled_at_ms, order_type="MARKET",
+            request.order_id, "CANCELLED", cancelled_at_ms, order_type="MARKET",
         ))
 
     def synchronize_robot_limits(
