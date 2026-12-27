@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Mapping
@@ -240,7 +241,11 @@ def _reserve_direction_bound_first_impulse(
             return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE_CHANGED")
         if clock_ms() > intent["expires_at_ms"]:
             return _box_reject(rejection, "COMMIT_RESERVATION_EXPIRED")
-    except RobotEntryLimitError:
+    except RobotEntryLimitError as exc:
+        logging.getLogger(__name__).info(
+            "ROBOT_BOUNDARY_ENTRY_QUOTE_REFUSED reason=COMMIT_RESERVATION_QUOTE_UNPROVEN detail=%s",
+            str(exc),
+        )
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
@@ -403,7 +408,11 @@ def _read_fixed_direction_impulse_reservation(
             if not _deferred_entry_capital_available(store, record, portfolio_facts, account=account):
                 return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
         return quote, intent, risk
-    except RobotEntryLimitError:
+    except RobotEntryLimitError as exc:
+        logging.getLogger(__name__).info(
+            "ROBOT_BOUNDARY_ENTRY_QUOTE_REFUSED reason=COMMIT_RESERVATION_QUOTE_UNPROVEN detail=%s",
+            str(exc),
+        )
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
