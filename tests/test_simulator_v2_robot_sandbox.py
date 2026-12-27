@@ -562,8 +562,11 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     }))
                     state = ingress.current_book_state
                     self.assertIsNone(venue.on_historical_book(state))
-                    return robot.observe_historical_protection_book(
+                    # Exercise the same ordered receipt/quote boundary used by
+                    # HistoricalExecutionFlowReplay, with the real durable Robot.
+                    return robot.after_historical_book_with_protection(
                         state, source_generation=ingress.current_book_generation,
+                        fills=(), events=(),
                     )
 
                 first = observe(fill_ms + 10, 2, crossed, fill.quantity / 2)
