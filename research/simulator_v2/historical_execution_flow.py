@@ -108,7 +108,7 @@ class HistoricalExecutionFlowReplay:
         fills = self._robot.session.account.fills[fill_index:]
         receipt_events = tuple(
             event for event in venue.events[event_index:]
-            if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+            if event.kind in {"FILLED", "PARTIALLY_FILLED", "STOP_FILLED", "TAKE_FILLED"}
         )
         # Quote-owner replay is an explicit opt-in. The complete single-book
         # bucket is the only supported causal boundary: mixed or multiple-book
