@@ -214,6 +214,48 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(exchange.events, ())
         self.assertEqual(account.fills, ())
 
+    def test_partial_native_receipt_reaches_owner_before_quote_decision(self):
+        """A partial entry is still an owned fill, never an orphaned receipt."""
+        calls = []
+        exchange = _Exchange(calls)
+        exchange.account_quote_protection_enabled = True
+        account = SimpleNamespace(symbol="BTCUSDT", fills=())
+        fill = SimpleNamespace(virtual_time_ms=1000, fill_id="partial_fill")
+        event = SimpleNamespace(
+            virtual_time_ms=1000, kind="PARTIALLY_FILLED", order_id="entry",
+        )
+
+        def commit_partial(book):
+            calls.append(("BOOK", book))
+            account.fills = (fill,)
+            exchange.events = (event,)
+
+        exchange.on_historical_book = commit_partial
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 1000,
+            session=SimpleNamespace(exchange=exchange, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        robot.after_historical_book_with_protection = (
+            lambda book, *, source_generation, fills, events:
+            calls.append(("OWNER", book, source_generation, fills, events))
+        )
+        book = MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        })
+        replay = HistoricalExecutionFlowReplay((book,), end_ms=2000)
+        replay.begin(robot, SimpleNamespace(symbol="BTCUSDT"))
+        replay.advance_before(2001)
+        replay.close()
+        self.assertEqual([call[0] for call in calls],
+                         ["INGEST", "BOOK", "OWNER", "DECIDE", "CLOSE"])
+        self.assertEqual(calls[2][3:], ((fill,), (event,)))
+
     def test_real_native_entry_and_quote_protection_share_one_replayed_book(self):
         """Real L2 venue, not a mocked BOOK callback: ENTRY then protected EXIT."""
         from decimal import Decimal
