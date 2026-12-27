@@ -1083,6 +1083,91 @@ class L200WindowTests(unittest.TestCase):
                 self.assertIsNotNone(receipt)
                 self.assertEqual(receipt.absorption.direction, direction)
                 self.assertEqual(receipt.pattern, pattern)
+
+                from types import SimpleNamespace
+                paper_account = record.trading_account_id
+                paper_bounds = wedge_flow_bounds(record, now)
+                try:
+                    record.trading_account_id = SimpleNamespace(value="simulation:wedge-test")
+                    self.assertIsNone(wedge_flow_bounds(record, now))
+                    self.assertIsNone(wedge_flow_bounds(
+                        record, now, account="simulation:other"))
+                    self.assertEqual(wedge_flow_bounds(
+                        record, now, account="simulation:wedge-test"), paper_bounds)
+                    self.assertEqual(recent_wedge_window(
+                        record, data, cursor, decision_ms=now,
+                        account="simulation:wedge-test"), window)
+                    simulated = join_wedge_recent_prints(
+                        record, data, cursor, response,
+                        window=window, decision_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertEqual(simulated, receipt)
+
+                    crossing = simulated.boundary_crossing
+                    prints = data["tape"]["prints"]
+                    stamp = crossing.book_event_at_ms
+                    self.assertLess(stamp, window[1])
+                    extra = replace(
+                        prints[-2], trade_id="continuation",
+                        timestamp_ms=stamp, received_at_ms=stamp,
+                        sequence=prints[-1].sequence)
+                    post = replace(prints[-1], sequence=extra.sequence + 1)
+                    extended = (*prints[:-1], extra, post)
+                    continued_data = {
+                        **data, "tape": {**data["tape"], "prints": extended}}
+                    continued_response = deepcopy(response)
+                    continued_response["result"]["list"] = [
+                        {"symbol": record.symbol.value, "execId": p.trade_id,
+                         "time": str(p.timestamp_ms), "seq": str(p.sequence),
+                         "side": p.side, "price": str(p.price),
+                         "size": str(p.quantity)}
+                        for p in extended
+                    ]
+                    continued = join_wedge_recent_prints(
+                        record, continued_data, cursor, continued_response,
+                        window=window, decision_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertIsNotNone(continued)
+                    self.assertIsNotNone(continued.boundary_crossing)
+                    self.assertEqual(
+                        continued.boundary_crossing.last_outside_print_at_ms, stamp)
+                    self.assertEqual(
+                        continued.boundary_crossing.book_event_at_ms, stamp)
+                    record.trading_account_id = paper_account
+                    strict = join_wedge_recent_prints(
+                        record, continued_data, cursor, continued_response,
+                        window=window, decision_ms=now)
+                    self.assertIsNotNone(strict)
+                    self.assertIsNone(strict.boundary_crossing)
+                    record.trading_account_id = SimpleNamespace(
+                        value="simulation:wedge-test")
+
+                    reset_print = replace(extra, price=D("100") if long else D("102"))
+                    reset_data = {
+                        **continued_data, "tape": {
+                            **continued_data["tape"],
+                            "prints": (*prints[:-1], reset_print, post)}}
+                    reset_response = deepcopy(continued_response)
+                    reset_response["result"]["list"][-2]["price"] = str(reset_print.price)
+                    reset = join_wedge_recent_prints(
+                        record, reset_data, cursor, reset_response,
+                        window=window, decision_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertTrue(reset is None or reset.boundary_crossing is None)
+
+                    self.assertIsNone(join_wedge_recent_prints(
+                        record, data, cursor, response,
+                        window=window, decision_ms=now,
+                        account="simulation:other"))
+                    for forbidden in ("live", "mirror", "simulation:"):
+                        record.trading_account_id = SimpleNamespace(value=forbidden)
+                        self.assertIsNone(wedge_flow_bounds(
+                            record, now, account=forbidden))
+                finally:
+                    record.trading_account_id = paper_account
+                self.assertIsNone(wedge_flow_bounds(
+                    record, now, account="simulation:wedge-test"))
+
                 self.assertIsNotNone(receipt.boundary_crossing)
                 self.assertTrue(receipt.boundary_crossing.wave_accelerating)
                 self.assertFalse(receipt.trading_authorized)
@@ -1095,6 +1180,47 @@ class L200WindowTests(unittest.TestCase):
                 )
                 quote = build_wedge_impulse_limit_research(
                     record, receipt, book, tick_size=D("0.01"), now_ms=now)
+                crossing = receipt.boundary_crossing
+                continued = replace(
+                    receipt, boundary_crossing=replace(
+                        crossing, last_outside_print_at_ms=crossing.book_event_at_ms))
+                with self.assertRaises(RobotEntryLimitError):
+                    build_wedge_impulse_limit_research(
+                        record, continued, book, tick_size=D("0.01"), now_ms=now)
+                try:
+                    record.trading_account_id = SimpleNamespace(value="simulation:wedge-test")
+                    accepted = build_wedge_impulse_limit_research(
+                        record, continued, book, tick_size=D("0.01"), now_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertEqual(accepted.request.side, quote.request.side)
+                    last_print = continued.boundary_crossing.last_outside_print_at_ms
+                    fresh_book = replace(
+                        book, source_event_at_ms=last_print,
+                        source_matching_engine_cts_ms=last_print)
+                    self.assertEqual(
+                        build_wedge_impulse_limit_research(
+                            record, continued, fresh_book, tick_size=D("0.01"),
+                            now_ms=now, account="simulation:wedge-test").request.side,
+                        quote.request.side)
+                    for clock in ("source_event_at_ms", "source_matching_engine_cts_ms"):
+                        with self.subTest(stale_clock=clock):
+                            with self.assertRaises(RobotEntryLimitError):
+                                build_wedge_impulse_limit_research(
+                                    record, continued,
+                                    replace(fresh_book, **{clock: last_print - 1}),
+                                    tick_size=D("0.01"), now_ms=now,
+                                    account="simulation:wedge-test")
+
+                    premature = replace(
+                        continued, boundary_crossing=replace(
+                            continued.boundary_crossing,
+                            book_event_at_ms=crossing.outside_print_at_ms))
+                    with self.assertRaises(RobotEntryLimitError):
+                        build_wedge_impulse_limit_research(
+                            record, premature, book, tick_size=D("0.01"), now_ms=now,
+                            account="simulation:wedge-test")
+                finally:
+                    record.trading_account_id = paper_account
                 self.assertEqual(quote.request.side, OrderSide.BUY if long else OrderSide.SELL)
                 self.assertEqual(quote.quoted_price, D("102") if long else D("100"))
                 self.assertEqual(quote.stop_price, D("100.47") if long else D("101.5"))

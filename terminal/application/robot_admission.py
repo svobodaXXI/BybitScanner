@@ -106,7 +106,7 @@ def _reserve_reentry_with_canonical_candidate(
         if proposal.original_risk_budget_usdt is None:
             raise RobotAdmissionRejected("original campaign risk budget missing")
         store.create_robot_reentry_campaign(
-            account=PAPER_ACCOUNT_ID, campaign_id=proposal.campaign_id,
+            account=record.trading_account_id, campaign_id=proposal.campaign_id,
             first_candidate_id=record.candidate_id,
             frozen_thesis_sha256=proposal.frozen_thesis_sha256,
             direction=proposal.direction,
@@ -118,7 +118,7 @@ def _reserve_reentry_with_canonical_candidate(
         if proposal.confirmed_at_ms is None:
             raise RobotAdmissionRejected("post-STOP confirmation timestamp missing")
         store.reserve_robot_stop_reentry(
-            account=PAPER_ACCOUNT_ID, campaign_id=proposal.campaign_id,
+            account=record.trading_account_id, campaign_id=proposal.campaign_id,
             candidate_id=record.candidate_id,
             frozen_thesis_sha256=proposal.frozen_thesis_sha256,
             direction=proposal.direction,
@@ -265,7 +265,7 @@ def _reserve_direction_bound_first_impulse(
 def read_wedge_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000, rejection=None, portfolio_facts=None,
+    max_book_age_ms=1000, rejection=None, portfolio_facts=None, account=PAPER_ACCOUNT_ID,
 ):
     """Use the exact existing Wedge reservation, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
@@ -273,7 +273,7 @@ def read_wedge_impulse_reservation(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False,
-        portfolio_facts=portfolio_facts)
+        portfolio_facts=portfolio_facts, account=account)
 
 
 def read_l_shape_impulse_reservation(
@@ -307,7 +307,7 @@ def read_mirror_impulse_reservation(
 def _read_fixed_direction_impulse_reservation(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms, l_shape, mirror=False, rejection=None, portfolio_facts=None,
+    max_book_age_ms, l_shape, mirror=False, rejection=None, portfolio_facts=None, account=PAPER_ACCOUNT_ID,
 ):
     from robot_entry_limit import (
         freeze_wedge_impulse_intent, freeze_l_shape_impulse_intent, RobotEntryLimitError,
@@ -321,16 +321,26 @@ def _read_fixed_direction_impulse_reservation(
     if mirror and not robot_l_shape.mirror_standalone_enabled():
         return _box_reject(rejection, "COMMIT_RESERVATION_MIRROR_DISABLED")
 
+    if account != PAPER_ACCOUNT_ID:
+        if (
+            not isinstance(account, TradingAccountId)
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or l_shape or mirror
+            or portfolio_facts is not None
+        ):
+            raise RobotAdmissionRejected("Unsupported Wedge admission account or facts")
+
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
-    runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+    runtime = store.get_robot_runtime_state(account)
     record = store.get_robot_candidate(candidate_id)
     if (runtime is None or runtime.mode != "ROBOT_RUNNING"
             or runtime.recovery_status != "READY"):
         return _box_reject(rejection, "COMMIT_RESERVATION_RUNTIME_NOT_READY")
     if type(expected_ready_version) is not int or runtime.version != expected_ready_version:
         return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
-    if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
+    if (record is None or record.trading_account_id != account
             or record.status != "APPROVED" or record.state_revision != expected_revision
             or record.signal_snapshot.get("pattern") not in patterns):
         return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
@@ -338,24 +348,24 @@ def _read_fixed_direction_impulse_reservation(
             or record.robot_state.get("phase") != phase
             or record.robot_state.get("execution") not in (None, {})):
         return _box_reject(rejection, "COMMIT_RESERVATION_STATE")
-    if store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol):
+    if store.robot_symbol_quarantine_candidate_ids(account, record.symbol):
         return _box_reject(rejection, "COMMIT_RESERVATION_QUARANTINE")
     if not store.prove_approved_candidate_never_traded(record):
         return _box_reject(rejection, "COMMIT_RESERVATION_LINEAGE_UNPROVEN")
-    attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
+    attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
     retry = attempt in (2, 3)
     if attempt != 1 and not retry:
         return _box_reject(rejection, "COMMIT_RESERVATION_ATTEMPT_UNPROVEN")
-    key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
-    if store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol):
+    key = PositionKey(account, Category.LINEAR, record.symbol, 0)
+    if store.load_active_paper_limits(account, record.symbol):
         return _box_reject(rejection, "COMMIT_RESERVATION_ACTIVE_LIMIT")
     if store.get_protection_projection(key) is not None:
         return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_PRESENT")
-    if not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id):
+    if not retry and store.load_robot_reentry_campaign_trades(account, candidate_id):
         return _box_reject(rejection, "COMMIT_RESERVATION_CAMPAIGN_ALREADY_TRADED")
     if l_shape or mirror or retry:
         if any(other.candidate_id != candidate_id for other in
-               store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
+               store.load_active_robot_candidates_for_symbol(account, record.symbol)):
             return _box_reject(rejection, "COMMIT_RESERVATION_SYMBOL_OWNED")
         position = store.get_position_projection(key)
         if (position is not None and (position.side is not PositionSide.FLAT
@@ -364,10 +374,10 @@ def _read_fixed_direction_impulse_reservation(
         if retry and (position is None or position.sync_state != "synced"):
             return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_POSITION_UNPROVEN")
         if any(item.symbol == record.symbol for item in
-               store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
+               store.load_unresolved_paper_protection_obligations(account)):
             return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_OBLIGATION")
     try:
-        risk = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, candidate_id)
+        risk = store.get_robot_reentry_attempt_risk(account, candidate_id)
         if risk is None:
             return _box_reject(rejection, "COMMIT_RESERVATION_RISK_UNPROVEN")
         if coverage_ready(record.symbol.value) is not True:
@@ -375,7 +385,8 @@ def _read_fixed_direction_impulse_reservation(
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
         quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
-            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
+            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms,
+            **({"account": account.value} if not l_shape and not mirror else {}))
         if get_pinned_receipt(record) != receipt or get_book(record.symbol.value) != book:
             return _box_reject(rejection, "COMMIT_RESERVATION_SOURCE_CHANGED")
         if coverage_ready(record.symbol.value) is not True:
@@ -385,11 +396,11 @@ def _read_fixed_direction_impulse_reservation(
         if retry:
             from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
             if read_reserved_native_stop_retry(
-                    store, PAPER_ACCOUNT_ID, record=record, flow_start_ms=intent["flow_start_ms"],
+                    store, account, record=record, flow_start_ms=intent["flow_start_ms"],
                     flow_end_ms=intent["flow_end_ms"], now_ms=clock_ms()) != risk:
                 return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
         if "entry_capital_stage" in record.robot_state:
-            if not _deferred_entry_capital_available(store, record, portfolio_facts):
+            if not _deferred_entry_capital_available(store, record, portfolio_facts, account=account):
                 return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
         return quote, intent, risk
     except RobotEntryLimitError:
@@ -398,12 +409,12 @@ def _read_fixed_direction_impulse_reservation(
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
 
 
-def _deferred_entry_capital_available(store, record, portfolio_facts):
+def _deferred_entry_capital_available(store, record, portfolio_facts, *, account=PAPER_ACCOUNT_ID):
     """Reuse facts collected earlier in this exact Admission transaction."""
     if portfolio_facts is None:
         from terminal.application.robot_portfolio import entry_capital_available
         return entry_capital_available(
-            store, PAPER_ACCOUNT_ID, candidate_id=record.candidate_id,
+            store, account, candidate_id=record.candidate_id,
             expected_revision=record.state_revision)
     from terminal.application.robot_portfolio import _entry_capital_from_facts
     return _entry_capital_from_facts(record, portfolio_facts)
@@ -415,12 +426,23 @@ def _admit_box_plan_candidate(
     expected_snapshot_sha256: str | None = None,
     linked_mirror_parent_candidate_id: str | None = None,
     reentry: RobotReentryAdmissionRequest | None = None,
+    trading_account_id: TradingAccountId = PAPER_ACCOUNT_ID,
 ) -> tuple[RobotCandidateRecord, bool]:
     """Owner admission of one frozen Box plan through the existing atomic handoff.
 
     The source stays immutable; only store.handoff_box_plan_to_robot() creates the
     linked APPROVED / BOX_ENTRY_READY candidate. A repeated tap returns it unchanged.
     """
+    simulation = trading_account_id != PAPER_ACCOUNT_ID
+    if simulation and (
+        not trading_account_id.value.startswith("simulation:")
+        or not trading_account_id.value.removeprefix("simulation:")
+        or transaction_store is None
+        or not transaction_store.in_robot_admission_transaction()
+        or clock_ms is None
+        or linked_mirror_parent_candidate_id is not None
+    ):
+        raise RobotAdmissionRejected("Invalid SIMULATION Box admission context")
     source_prefix = _box_plan_source_prefix(handle)
     if source_prefix is None:
         raise RobotAdmissionRejected("Scanner candidate is not admissible")
@@ -440,11 +462,11 @@ def _admit_box_plan_candidate(
             # FIX-4: exact reads instead of the whole candidate table. The prefix read
             # holds every id the handle can name (any status); the lineage read holds
             # every non-plan row naming this source (any status, any symbol).
-            sources = store.load_robot_candidates_by_id_prefix(PAPER_ACCOUNT_ID, source_prefix)
+            sources = store.load_robot_candidates_by_id_prefix(trading_account_id, source_prefix)
             if len(sources) != 1:
                 raise RobotAdmissionRejected("Scanner candidate is not admissible")
             source = sources[0]
-            error = box_plan_source_admission_error(source)
+            error = box_plan_source_admission_error(source, trading_account_id=trading_account_id)
             if error is not None:
                 raise RobotAdmissionRejected(error)
             if (expected_snapshot_sha256 is not None
@@ -453,7 +475,7 @@ def _admit_box_plan_candidate(
 
             linked = [
                 item for item in store.load_robot_candidates_for_box_source(
-                    PAPER_ACCOUNT_ID, source.candidate_id)
+                    trading_account_id, source.candidate_id)
                 if item.status != "BOX_PLAN_ONLY"
                 and item.signal_snapshot.get("source_box_candidate_id") == source.candidate_id
             ]
@@ -466,13 +488,13 @@ def _admit_box_plan_candidate(
                     )
                 return linked[0], False
 
-            runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+            runtime = store.get_robot_runtime_state(trading_account_id)
             if runtime is None:
                 raise RobotAdmissionRejected("Robot runtime state is unavailable")
             if runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY":
                 raise RobotAdmissionRejected("Robot admission is not ready")
             quarantined = store.robot_symbol_quarantine_candidate_ids(
-                PAPER_ACCOUNT_ID, source.symbol,
+                trading_account_id, source.symbol,
             )
             if quarantined:
                 raise RobotAdmissionRejected(
@@ -482,7 +504,7 @@ def _admit_box_plan_candidate(
             direction = str((source.signal_snapshot.get("identity") or {}).get("direction", ""))
             parent = linked_mirror_parent_candidate(
                 store,
-                PAPER_ACCOUNT_ID,
+                trading_account_id,
                 source.symbol,
                 direction,
                 excluded_candidate_ids={source.candidate_id},
@@ -491,10 +513,10 @@ def _admit_box_plan_candidate(
                 parent is not None
                 and parent.candidate_id == linked_mirror_parent_candidate_id
             )
-            owners = active_robot_owner_candidate_ids(store, PAPER_ACCOUNT_ID, source.symbol)
+            owners = active_robot_owner_candidate_ids(store, trading_account_id, source.symbol)
             active_conflicts = [
                 item.candidate_id
-                for item in store.load_active_robot_candidate_states(PAPER_ACCOUNT_ID)
+                for item in store.load_active_robot_candidate_states(trading_account_id)
                 if item.symbol == source.symbol
                 and item.candidate_id != source.candidate_id
                 and item.status in {"APPROVED", "OPEN"}
@@ -508,18 +530,27 @@ def _admit_box_plan_candidate(
                     + ",".join(sorted(set(owners) | set(active_conflicts)))
                 )
             try:
-                record, created = store.handoff_box_plan_to_robot(
-                    source.candidate_id,
-                    symbol=source.symbol,
-                    expected_snapshot_sha256=source.snapshot_sha256,
-                    approved_at_ms=now,
-                    linked_mirror_parent_candidate_id=(
-                        parent.candidate_id if allowed_parent else None
-                    ),
-                    linked_mirror_parent_snapshot_sha256=(
-                        parent.snapshot_sha256 if allowed_parent else None
-                    ),
-                )
+                if simulation:
+                    record, created = store.handoff_box_plan_to_robot_for_account(
+                        source.candidate_id,
+                        trading_account_id=trading_account_id,
+                        symbol=source.symbol,
+                        expected_snapshot_sha256=source.snapshot_sha256,
+                        approved_at_ms=now,
+                    )
+                else:
+                    record, created = store.handoff_box_plan_to_robot(
+                        source.candidate_id,
+                        symbol=source.symbol,
+                        expected_snapshot_sha256=source.snapshot_sha256,
+                        approved_at_ms=now,
+                        linked_mirror_parent_candidate_id=(
+                            parent.candidate_id if allowed_parent else None
+                        ),
+                        linked_mirror_parent_snapshot_sha256=(
+                            parent.snapshot_sha256 if allowed_parent else None
+                        ),
+                    )
                 if reentry is not None:
                     _reserve_reentry_with_canonical_candidate(
                         store, record, reentry, now=now,
@@ -720,8 +751,7 @@ def box_plan_source_admission_error(
 
 
 def _reject_source_terminal_snapshot(
-    store: SQLiteStore, candidate_id: str, snapshot_sha256: str,
-) -> None:
+    store: SQLiteStore, candidate_id: str, snapshot_sha256: str, trading_account_id=PAPER_ACCOUNT_ID) -> None:
     """Fail closed: a proven source-terminal (EXPIRED/INVALIDATED) snapshot is never admitted.
 
     A missing sidecar proves nothing and admits; an unreadable, foreign or
@@ -732,12 +762,34 @@ def _reject_source_terminal_snapshot(
         return
     try:
         identities = load_terminal_identities(
-            source_terminal_events_path(path), PAPER_ACCOUNT_ID.value,
+            source_terminal_events_path(path), trading_account_id.value,
         )
     except SourceTerminalEventError:
         raise RobotAdmissionRejected("Source-terminal events are unavailable") from None
     if identities is not None and (candidate_id, snapshot_sha256) in identities:
         raise RobotAdmissionRejected("Scanner candidate snapshot is proven terminal")
+
+
+def historical_scanner_source_dir(store: SQLiteStore) -> Path:
+    """Scanner handoff files belong to the same disposable database directory."""
+    return store.path.resolve().parent / "historical-scanner-candidates"
+
+
+def isolated_historical_scanner_source(store, store_dir, candidate_id, digest=None):
+    if store is None or store_dir is None:
+        return False
+    expected = historical_scanner_source_dir(store)
+    if Path(store_dir).resolve() != expected or expected.is_symlink():
+        return False
+    prefix = "simulation-scanner-"
+    ref = str(candidate_id)
+    suffix = ref.removeprefix(prefix)
+    return (
+        ref.startswith(prefix) and len(suffix) == 64
+        and all(char in "0123456789abcdef" for char in suffix)
+        and not (expected / (ref + ".json")).is_symlink()
+        and (digest is None or suffix == digest)
+    )
 
 
 def admit_robot_candidate(
@@ -752,6 +804,7 @@ def admit_robot_candidate(
     mark_legacy_approved: bool = True,
     linked_mirror_parent_candidate_id: str | None = None,
     reentry: RobotReentryAdmissionRequest | None = None,
+    trading_account_id: TradingAccountId = PAPER_ACCOUNT_ID,
 ) -> tuple[RobotCandidateRecord, bool]:
     """Admit one approved Scanner candidate into authoritative SQLite state.
 
@@ -760,6 +813,31 @@ def admit_robot_candidate(
     A ``bp-`` handle names an immutable Ikigai Box plan (SQLite only, no JSON envelope).
     """
 
+    # Replay may use the same canonical admission only on a private
+    # SIMULATION store with a virtual clock and no live Scanner writes.
+    if trading_account_id != PAPER_ACCOUNT_ID and (
+        not isinstance(trading_account_id, TradingAccountId)
+        or not trading_account_id.value.startswith("simulation:")
+        or not trading_account_id.value.removeprefix("simulation:")
+        or transaction_store is None
+        or getattr(transaction_store, "_allow_simulation_box_accounts", False) is not True
+        or not transaction_store._box_account_allowed(trading_account_id)
+        or not transaction_store.in_robot_admission_transaction()
+        or clock_ms is None
+        or mark_legacy_approved
+        or linked_mirror_parent_candidate_id is not None
+        or (not str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
+            and (expected_snapshot_sha256 is None
+                 or not isolated_historical_scanner_source(
+                     transaction_store, store_dir, candidate_id,
+                     expected_snapshot_sha256)))
+    ):
+        raise RobotAdmissionRejected(
+            "SIMULATION Box admission requires isolated transaction"
+            if str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
+            else "SIMULATION Scanner admission requires isolated transaction"
+        )
+
     if str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX):
         return _admit_box_plan_candidate(
             str(candidate_id), database_path=database_path, clock_ms=clock_ms,
@@ -767,9 +845,45 @@ def admit_robot_candidate(
             expected_snapshot_sha256=expected_snapshot_sha256,
             linked_mirror_parent_candidate_id=linked_mirror_parent_candidate_id,
             reentry=reentry,
+            trading_account_id=trading_account_id,
         )
 
     candidate = load_candidate(candidate_id, store_dir=store_dir)
+    return _admit_scanner_candidate(
+        candidate_id, candidate=candidate,
+        trading_account_id=trading_account_id,
+        approval=approval, database_path=database_path,
+        store_dir=store_dir, clock_ms=clock_ms,
+        transaction_store=transaction_store,
+        expected_snapshot_sha256=expected_snapshot_sha256,
+        mark_legacy_approved=mark_legacy_approved,
+        reentry=reentry,
+    )
+
+
+def _admit_scanner_candidate(
+    candidate_id: str,
+    *,
+    candidate: Mapping[str, Any],
+    trading_account_id: TradingAccountId,
+    approval: Mapping[str, Any] | None = None,
+    database_path: Path | str | None = None,
+    store_dir: Path | str | None = None,
+    clock_ms=None,
+    transaction_store: SQLiteStore | None = None,
+    expected_snapshot_sha256: str | None = None,
+    mark_legacy_approved: bool = True,
+    reentry: RobotReentryAdmissionRequest | None = None,
+) -> tuple[RobotCandidateRecord, bool]:
+    if trading_account_id != PAPER_ACCOUNT_ID and (
+        not trading_account_id.value.startswith("simulation:")
+        or not trading_account_id.value.removeprefix("simulation:")
+        or transaction_store is None
+        or not transaction_store.in_robot_admission_transaction()
+        or clock_ms is None
+        or mark_legacy_approved
+    ):
+        raise RobotAdmissionRejected("Invalid SIMULATION Scanner admission context")
     error = scanner_candidate_admission_error(candidate)
     if error is not None:
         raise RobotAdmissionRejected(error)
@@ -808,7 +922,7 @@ def admit_robot_candidate(
                 if existing.status == "BOX_PLAN_ONLY":
                     raise RobotAdmissionRejected("BOX_PLAN_ONLY cannot enter execution admission")
                 if (
-                    existing.trading_account_id != PAPER_ACCOUNT_ID
+                    existing.trading_account_id != trading_account_id
                     or existing.symbol != symbol
                     or (expected_snapshot_sha256 is not None
                         and existing.snapshot_sha256 != expected_snapshot_sha256)
@@ -818,23 +932,23 @@ def admit_robot_candidate(
                     )
                 record, created = existing, False
             else:
-                runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+                runtime = store.get_robot_runtime_state(trading_account_id)
                 if runtime is None:
                     raise RobotAdmissionRejected("Robot runtime state is unavailable")
                 if runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY":
                     raise RobotAdmissionRejected("Robot admission is not ready")
                 quarantined = store.robot_symbol_quarantine_candidate_ids(
-                    PAPER_ACCOUNT_ID, symbol,
+                    trading_account_id, symbol,
                 )
                 if quarantined:
                     raise RobotAdmissionRejected(
                         "Robot symbol quarantined after unproven emergency close: "
                         + ",".join(quarantined)
                     )
-                _reject_source_terminal_snapshot(store, candidate_id, snapshot_sha256)
+                _reject_source_terminal_snapshot(store, candidate_id, snapshot_sha256, trading_account_id)
 
                 owners = active_robot_owner_candidate_ids(
-                    store, PAPER_ACCOUNT_ID, symbol, excluding_candidate_id=candidate_id,
+                    store, trading_account_id, symbol, excluding_candidate_id=candidate_id,
                 )
                 if owners:
                     raise RobotAdmissionRejected(
@@ -852,7 +966,7 @@ def admit_robot_candidate(
                             raise RobotAdmissionRejected("H&S source is not closed")
                     except RobotStateMachineError as error:
                         raise RobotAdmissionRejected("H&S targeting is unproven") from error
-                    if store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, symbol):
+                    if store.load_active_robot_candidates_for_symbol(trading_account_id, symbol):
                         raise RobotAdmissionRejected("H&S symbol already has active candidate")
                 if is_triangle:
                     from robot_state_machine import initialize_triangle_from_m5, triangle_snapshot_live_at, RobotStateMachineError
@@ -864,11 +978,11 @@ def admit_robot_candidate(
                         })
                     except RobotStateMachineError as error:
                         raise RobotAdmissionRejected("Triangle targeting is unproven") from error
-                    if store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, symbol):
+                    if store.load_active_robot_candidates_for_symbol(trading_account_id, symbol):
                         raise RobotAdmissionRejected("Triangle symbol already has active candidate")
                 record, created = store.create_robot_candidate(
                     candidate_id=candidate_id,
-                    trading_account_id=PAPER_ACCOUNT_ID,
+                    trading_account_id=trading_account_id,
                     symbol=symbol,
                     status="APPROVED",
                     signal_snapshot=snapshot,

@@ -43,6 +43,7 @@ from terminal.application.robot_admission import (
     candidate_snapshot_sha256,
     linked_mirror_parent_candidate,
     scanner_candidate_admission_error,
+    isolated_historical_scanner_source,
 )
 from terminal.application.robot_reentry_adapter import (
     ReentryProposalRejected, automatic_reentry_proposal,
@@ -97,7 +98,7 @@ def _daily_loss_gate(
     store: SQLiteStore, account: TradingAccountId, *, now_ms: int,
     decisions: tuple[RobotAutoDecisionRecord, ...], enabled: bool,
     daily_marks: DailyMarkProvider | None,
-    _portfolio_snapshot=None,
+    _portfolio_snapshot=None, simulation_replay=False,
 ) -> dict:
     """PAPER_AUTO daily-loss facts from the caller's admission transaction."""
     marks: Mapping[str, MarkPrice] = {}
@@ -112,7 +113,8 @@ def _daily_loss_gate(
     equity = paper_daily_equity_facts_in_transaction(
         store, account, as_of_ms=now_ms, marks=marks, max_mark_age_ms=max_age_ms,
         **({"_portfolio_snapshot": _portfolio_snapshot}
-           if _portfolio_snapshot is not None else {}))
+           if _portfolio_snapshot is not None else {}),
+        **({"simulation_replay": True} if simulation_replay else {}))
     return daily_loss_gate_facts(equity, decisions, enabled=enabled)
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +446,7 @@ def _arrival_portfolio_facts(
     store: SQLiteStore, account: TradingAccountId,
     decisions: tuple[RobotAutoDecisionRecord, ...], *,
     _source_terminal_snapshot: tuple[frozenset, str] | None = None,
+    simulation_replay=False,
 ) -> tuple[dict, PortfolioReadSnapshot | None]:
     """One exact transaction-local portfolio/account snapshot for PAPER_AUTO.
 
@@ -477,6 +480,7 @@ def _arrival_portfolio_facts(
         _read_snapshot_out=snapshots,
         **({"_source_terminal_snapshot": _source_terminal_snapshot}
            if _source_terminal_snapshot is not None else {}),
+        **({"simulation_replay": True} if simulation_replay else {}),
     )
     return portfolio, (snapshots[0] if snapshots else None)
 
@@ -513,8 +517,13 @@ class PreparedArrivalPortfolio:
 def prepare_arrival_portfolio(
     database_path: Path, account: TradingAccountId, *, source: str, candidate_ref: str,
     candidate_store_dir: Path | str | None = None, clock_ms: Callable[[], int] | None = None,
+    simulation_replay: bool = False,
 ) -> PreparedArrivalPortfolio | None:
     """Prepare the canonical arrival portfolio off the owner, with no writes."""
+    if simulation_replay and (
+            not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")):
+        raise ValueError("isolated SIMULATION arrival account required")
     connection = sqlite3.connect(
         Path(database_path).resolve().as_uri() + "?mode=ro", uri=True,
         timeout=1, isolation_level=None, check_same_thread=False,
@@ -524,7 +533,10 @@ def prepare_arrival_portfolio(
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
         version = connection.execute("PRAGMA data_version").fetchone()[0]
-        store = SQLiteStore(connection, Path(database_path), 1000)
+        store = SQLiteStore(
+            connection, Path(database_path), 1000,
+            **({"allow_simulation_box_accounts": True} if simulation_replay else {}),
+        )
         with store.read_snapshot():
             state = store.get_robot_autopilot_state(account)
             if state is None or state.mode != PAPER_AUTO_MODE:
@@ -545,7 +557,8 @@ def prepare_arrival_portfolio(
                     existing, now, state, store.get_robot_runtime_state(account)):
                 terminal_snapshot = _source_terminal_identities(store, account)
                 portfolio, snapshot = _arrival_portfolio_facts(
-                    store, account, decisions, _source_terminal_snapshot=terminal_snapshot)
+                    store, account, decisions, _source_terminal_snapshot=terminal_snapshot,
+                    **({"simulation_replay": True} if simulation_replay else {}))
         if connection.execute("PRAGMA data_version").fetchone()[0] != version:
             raise PreparedArrivalStale("arrival read snapshot changed during preparation")
         prepared = PreparedArrivalPortfolio(
@@ -570,12 +583,14 @@ def _fresh_facts(
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
     arrival_portfolio: tuple[dict, PortfolioReadSnapshot | None] | None = None,
+    simulation_replay=False,
 ) -> RobotAutoAdmissionFacts:
     portfolio_snapshot = None
     if batch is None:
         if arrival_portfolio is None:
             portfolio, portfolio_snapshot = _arrival_portfolio_facts(
-                store, account, decisions)
+                store, account, decisions,
+                **({"simulation_replay": True} if simulation_replay else {}))
         else:
             portfolio, portfolio_snapshot = arrival_portfolio
     else:
@@ -609,7 +624,8 @@ def _fresh_facts(
         daily_gate = _daily_loss_gate(
             store, account, now_ms=now_ms, decisions=decisions,
             enabled=daily_loss_gate_enabled, daily_marks=daily_marks,
-            _portfolio_snapshot=portfolio_snapshot)
+            _portfolio_snapshot=portfolio_snapshot,
+            **({"simulation_replay": True} if simulation_replay else {}))
     linked_parent = None
     if mode == PAPER_AUTO_MODE and candidate.pattern == "IKIGAI_BOX":
         identity = candidate.snapshot.get("identity") or {}
@@ -905,6 +921,7 @@ def admit_arrived_auto_candidate(
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
     prepared_arrival: PreparedArrivalPortfolio | None = None,
+    simulation_replay: bool = False,
 ) -> PaperAutoAdmission | None:
     """A7: evaluate one arrived candidate in PAPER_AUTO and admit it canonically.
 
@@ -913,6 +930,31 @@ def admit_arrived_auto_candidate(
     recorded WAIT is re-evaluated under the A6 rule; ALLOW/REJECT stay terminal.
     Returns None unless durable Autopilot state is PAPER_AUTO.
     """
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    simulation = account != PAPER_ACCOUNT_ID
+    if simulation:
+        if (
+            simulation_replay is not True
+            or not isinstance(account, TradingAccountId)
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or (source != SOURCE_BOX_PLAN
+                and (source != SOURCE_SCANNER
+                     or not isolated_historical_scanner_source(
+                         store, candidate_store_dir, candidate_ref)))
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True
+            or not store._box_account_allowed(account)
+            or not callable(clock_ms)
+            or not callable(protection_healthy)
+            or not callable(candidate_fresh)
+            or daily_loss_gate_enabled is not True
+            or prepared_arrival is None
+        ):
+            raise ValueError("isolated historical PAPER_AUTO evidence required")
+    elif simulation_replay:
+        raise ValueError("historical replay must never address the PAPER account")
+
     state = store.get_robot_autopilot_state(account)
     if state is None or state.mode != PAPER_AUTO_MODE:
         return None
@@ -927,6 +969,9 @@ def admit_arrived_auto_candidate(
             store, account, source=source, candidate_ref=candidate_ref,
             candidate_store_dir=candidate_store_dir,
         )
+        if simulation and source == SOURCE_SCANNER and not isolated_historical_scanner_source(
+                store, candidate_store_dir, candidate.ref, candidate.snapshot_sha256):
+            raise ValueError("historical Scanner snapshot identity mismatch")
         now = clock_ms() if clock_ms is not None else int(time.time() * 1000)
         decisions = store.load_robot_auto_decisions_for_admission(
             account, candidate_ref=candidate.ref, source_identity=candidate.source_identity,
@@ -958,6 +1003,7 @@ def admit_arrived_auto_candidate(
             candidate_fresh=candidate_fresh, now_ms=now, decision_count=decision_count,
             daily_loss_gate_enabled=daily_loss_gate_enabled, daily_marks=daily_marks,
             arrival_portfolio=arrival_portfolio,
+            **({"simulation_replay": True} if simulation else {}),
         )
         result = evaluate_auto_admission(facts)
         robot_candidate = None
@@ -994,6 +1040,7 @@ def admit_arrived_auto_candidate(
                         facts.linked_mirror_parent_candidate_id
                     ),
                     reentry=reentry_plan,
+                    trading_account_id=account,
                 )
         decision, decision_created = record_auto_decision(
             store,
@@ -1014,7 +1061,7 @@ def admit_arrived_auto_candidate(
         admission = PaperAutoAdmission(
             facts, result, decision, decision_created, robot_candidate, candidate_created,
         )
-        if source == SOURCE_SCANNER and robot_candidate is not None:
+        if source == SOURCE_SCANNER and robot_candidate is not None and not simulation:
             scanner_legacy_ref = candidate.ref
 
     if scanner_legacy_ref is not None:

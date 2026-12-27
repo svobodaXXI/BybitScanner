@@ -3484,7 +3484,15 @@ class SQLiteStore:
     ) -> tuple[PaperLimitOrderRecord, bool]:
         self._assert_owner()
         if admission_transaction and (
-                not robot_entry or trading_account_id.value != "paper"
+                not robot_entry
+                or not (
+                    trading_account_id.value == "paper"
+                    or (
+                        self._allow_simulation_box_accounts is True
+                        and trading_account_id.value.startswith("simulation:")
+                        and bool(trading_account_id.value.removeprefix("simulation:"))
+                    )
+                )
                 or not self.in_robot_admission_transaction()
                 or not self._connection.in_transaction):
             raise PersistenceError("Robot PAPER entry requires active Admission transaction")
@@ -4883,11 +4891,18 @@ class SQLiteStore:
         ).fetchone()[0]
         return json.loads(text)
 
-    def load_paper_portfolio_rows(self, account: TradingAccountId) -> dict[str, tuple[dict, ...]]:
+    def load_paper_portfolio_rows(
+        self, account: TradingAccountId, *, simulation_replay: bool = False,
+    ) -> dict[str, tuple[dict, ...]]:
         """Read account-scoped facts; caller holds the decision snapshot transaction."""
         self._assert_owner()
-        if account.value != "paper":
-            raise ValueError("portfolio collector is PAPER-only")
+        if (type(simulation_replay) is not bool
+                or (simulation_replay and (
+                    not account.value.startswith("simulation:")
+                    or not account.value.removeprefix("simulation:")
+                    or not self._box_account_allowed(account)))
+                or (not simulation_replay and account.value != "paper")):
+            raise ValueError("portfolio collector requires PAPER or explicit isolated SIMULATION")
         tables = ("paper_limit_orders", "box_order_ownership", "executions",
                   "position_projections", "trading_commands")
         return {table: tuple(self._aggregated_rows(

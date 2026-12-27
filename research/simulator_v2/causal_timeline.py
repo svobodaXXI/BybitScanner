@@ -56,3 +56,43 @@ def merge_market_events(
 
     for _, _, _, event in merge(checked(books, "L2"), checked(trades, "TRADE")):
         yield event
+
+
+class CausalIntervalTimer:
+    """Periodic causal timer preserving every scheduled firing."""
+
+    def __init__(self, *, start_ms: int, interval_ms: int):
+        if type(start_ms) is not int or type(interval_ms) is not int:
+            raise ValueError("causal timer bounds must be int ms")
+        if interval_ms <= 0:
+            raise ValueError("causal timer interval must be positive")
+        self._next_due_ms = start_ms + interval_ms
+        self._interval_ms = interval_ms
+
+    @property
+    def next_due_ms(self) -> int:
+        return self._next_due_ms
+
+    def pop_due(self, causal_ms: int) -> int | None:
+        """Fire once if causal time reached the due boundary.
+
+        Returns one scheduled boundary, else None. Drain all due boundaries
+        before advancing the market clock.
+        """
+        if type(causal_ms) is not int:
+            raise ValueError("causal clock ms must be int")
+        if causal_ms < self._next_due_ms:
+            return None
+        due = self._next_due_ms
+        self._next_due_ms += self._interval_ms
+        return due
+
+
+def iter_due_before(
+    timer: CausalIntervalTimer, boundary_ms: int
+) -> Iterator[int]:
+    """Drain scheduled deadlines strictly before the next event."""
+    if type(boundary_ms) is not int:
+        raise ValueError("causal boundary must be int ms")
+    while timer.next_due_ms < boundary_ms:
+        yield timer.pop_due(boundary_ms - 1)

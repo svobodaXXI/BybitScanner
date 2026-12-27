@@ -254,9 +254,9 @@ def read_triangle_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: 
         database_path, now_ms, candidate_id=candidate_id, directions=triangle_recent_directions)
 
 
-def read_wedge_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+def read_wedge_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str, account=_PAPER) -> tuple:
     return _read_boundary_flow_hosts(
-        database_path, now_ms, candidate_id=candidate_id, directions=wedge_recent_directions)
+        database_path, now_ms, candidate_id=candidate_id, directions=wedge_recent_directions, account=account)
 
 
 def read_l_shape_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
@@ -274,8 +274,11 @@ def read_head_shoulders_flow_hosts(database_path: Path, now_ms: int, *, candidat
         database_path, now_ms, candidate_id=candidate_id, directions=head_shoulders_recent_directions)
 
 
-def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions):
-    """Exact approved PAPER host and READY epoch from a query-only snapshot."""
+def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions, account=_PAPER):
+    """Exact approved account host and READY epoch from a query-only snapshot."""
+    _validate_flow_account(account)
+    if account != _PAPER and directions is not wedge_recent_directions:
+        raise ValueError("unsupported simulation boundary reader")
     path = Path(database_path)
     connection = sqlite3.connect(
         path.resolve().as_uri() + "?mode=ro", uri=True,
@@ -286,12 +289,14 @@ def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions
         connection.execute("PRAGMA query_only=ON")
         store = SQLiteStore(connection, path, 1000)
         with store.read_snapshot():
-            runtime = store.get_robot_runtime_state(_PAPER)
+            runtime = store.get_robot_runtime_state(account)
             if (runtime is None or runtime.mode != "ROBOT_RUNNING"
                     or runtime.recovery_status != "READY"):
                 return ()
             record = store.get_robot_candidate(candidate_id)
-            if record is None or not directions(record, decision_ms=now_ms):
+            if (record is None or record.trading_account_id != account
+                    or not directions(record, decision_ms=now_ms,
+                        **({} if account == _PAPER else {"account": account.value}))):
                 return ()
             return ((record, runtime.version),)
     finally:
@@ -837,6 +842,14 @@ class PatternFlowObserver:
             self._native_stage_log_ms = now
         if now - self._native_stage_log_ms < 60_000:
             return
+        # Publish immutable interval snapshots; readers never touch live counters.
+        try:
+            history = getattr(self, "_native_stage_history", ())
+            interval = (self._native_stage_log_ms, now,
+                        tuple(sorted(self._native_stage_counts.items())))
+            self._native_stage_history = (*history[-59:], interval)
+        except Exception:
+            pass  # Diagnostics must not affect entry decisions.
         LOGGER.info("Native PAPER entry stages: %s", json.dumps(self._native_stage_counts, sort_keys=True))
         samples = getattr(self, "_native_window_samples", [])
         if samples:
@@ -1271,7 +1284,8 @@ class PatternFlowObserver:
                 else:
                     window = recent_wedge_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure, on_detail=self._native_stage)
+                        on_failure=on_window_failure, on_detail=self._native_stage,
+                        **self._wedge_account_kwargs(host))
                 if window is None:
                     self._native_stage("window_unproven")
                     continue
@@ -1588,14 +1602,23 @@ class PatternFlowObserver:
             return (mirror_recent_directions(record, decision_ms=now)
                     if self._mirror_callback is not None else ())
         if self._wedge_callback is not None:
-            return wedge_recent_directions(record, decision_ms=now)
+            return wedge_recent_directions(record, decision_ms=now, **self._wedge_account_kwargs(record))
         return ()
 
     def _boundary_bounds(self, record, stamp):
         if record.signal_snapshot.get("pattern") in TRIANGLE_PATTERNS:
             return self._triangle_bounds(record, stamp)
         from robot_state_machine import wedge_flow_bounds
-        return wedge_flow_bounds(record, stamp)
+        return wedge_flow_bounds(record, stamp, **self._wedge_account_kwargs(record))
+
+    def _wedge_account_kwargs(self, record):
+        if (self._flow_account != _PAPER
+                and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")):
+            return {"account": self._flow_account.value}
+        return {}
+
+    def _boundary_reader_kwargs(self, record):
+        return {"account": self._flow_account} if self._wedge_account_kwargs(record) else {}
 
     @staticmethod
     def _boundary_reader(record):
@@ -1614,7 +1637,8 @@ class PatternFlowObserver:
             return None
         try:
             for host, epoch in self._boundary_reader(chosen)(
-                    self._db_path, self._clock(), candidate_id=chosen.candidate_id):
+                    self._db_path, self._clock(), candidate_id=chosen.candidate_id,
+                    **self._boundary_reader_kwargs(chosen)):
                 key = (chosen.candidate_id, chosen.state_revision,
                        chosen.snapshot_sha256, chosen.updated_at_ms)
                 if (host.symbol == chosen.symbol and self._same_recent_host(host, key)
@@ -1627,7 +1651,8 @@ class PatternFlowObserver:
 
     def _current_boundary_host(self, key, selected):
         for host, epoch in self._boundary_reader(selected)(
-                self._db_path, self._clock(), candidate_id=key[0]):
+                self._db_path, self._clock(), candidate_id=key[0],
+                **self._boundary_reader_kwargs(selected)):
             if (host.signal_snapshot.get("pattern") == selected.signal_snapshot.get("pattern")
                     and self._same_recent_host(host, key) and epoch == key[4]
                     and self._boundary_scope(host, self._clock())):
@@ -1885,7 +1910,8 @@ class PatternFlowObserver:
                 if l_shape else recent_mirror_window(
                     host, detached, cursor, decision_ms=self._clock())
                 if mirror else recent_wedge_window(
-                    host, detached, cursor, decision_ms=self._clock())
+                    host, detached, cursor, decision_ms=self._clock(),
+                    **self._wedge_account_kwargs(host))
             )
             if window is None:
                 self._native_stage("boundary_window_lost")
@@ -1918,7 +1944,8 @@ class PatternFlowObserver:
                     host, detached, cursor, recent, window=window, decision_ms=decision),)
             else:
                 joined = (join_wedge_recent_prints(
-                    host, detached, cursor, recent, window=window, decision_ms=decision),)
+                    host, detached, cursor, recent, window=window, decision_ms=decision,
+                    **self._wedge_account_kwargs(host)),)
             results = tuple(result for result in joined
                             if result is not None and (l_shape or mirror or result.boundary_crossing is not None))
             if not results or self._stop.is_set():

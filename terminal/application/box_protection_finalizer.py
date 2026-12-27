@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 import logging
+import hashlib
 
+from terminal.application.robot_breakout_monitor import INACTIVE_LIMIT_STATUSES
 from terminal.domain.models import Category, PositionKey, PositionSide
 from terminal.persistence.sqlite_store import (
     PaperProtectionObligationRecord,
@@ -18,6 +20,33 @@ from terminal.persistence.sqlite_store import (
 
 LOGGER = logging.getLogger(__name__)
 
+
+def cancel_box_aggregate_close_limits(
+    store, source_id, exit_order_id, account_id, symbol, *, now_ms,
+) -> None:
+    """Cancel only active limits owned by the closing Box lifecycle."""
+    # STOP/EMERGENCY_CLOSE wins the lifecycle. No resting Box entry
+    # or paired TAKE may survive and later reverse the flat position.
+    for owner in store.load_box_order_ownership(source_id):
+        if owner.order_id == exit_order_id:
+            continue
+        limit = store.get_paper_limit(
+            owner.order_id.value, account_id,
+        )
+        if limit is None or limit.status in INACTIVE_LIMIT_STATUSES:
+            continue
+        digest = hashlib.sha256(
+            f"{source_id}\0aggregate-close-cancel\0{owner.order_id.value}".encode("utf-8")
+        ).hexdigest()[:32]
+        store.cancel_paper_limit(
+            client_action_id=f"box-close-cancel-{digest}",
+            request_fingerprint=hashlib.sha256(
+                f"{symbol.value}\0{owner.order_id.value}".encode("utf-8")
+            ).hexdigest(),
+            order_id=owner.order_id,
+            trading_account_id=account_id,
+            updated_at_ms=now_ms,
+        )
 
 def finalize_box_protection_obligation(
     store: SQLiteStore,

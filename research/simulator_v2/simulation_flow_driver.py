@@ -102,11 +102,13 @@ class ModeledRecentREST(UnavailableHistoricalREST):
 class SimulationFlowDriver:
     def __init__(self, ingress, database_path, *, select_candidate_ids,
                  box_capture_path, simulation_account, owner_gate=None,
-                 history=None):
+                 history=None, wedge_owner_gate=None):
         if not str(getattr(simulation_account, "value", "")).startswith("simulation:"):
             raise ValueError("flow driver requires isolated SIMULATION account")
         if owner_gate is not None and not callable(owner_gate):
             raise TypeError("owner gate must be callable")
+        if wedge_owner_gate is not None and not callable(wedge_owner_gate):
+            raise TypeError("wedge owner gate must be callable")
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
         self.rest = ModeledRecentREST(ingress.symbol, ingress.clock_ms,
@@ -120,6 +122,8 @@ class SimulationFlowDriver:
             simulation_account=simulation_account)
         self.observer.bind_native_monitor_selection(select_candidate_ids)
         self.observer.bind_box_entry_callback(self._notify)
+        if wedge_owner_gate is not None:
+            self.observer.bind_wedge_flow(wedge_owner_gate)
         self._next_pass = None
         self._last_pass_ms = None
         self._trade_wakeup = False

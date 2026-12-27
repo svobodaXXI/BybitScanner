@@ -108,3 +108,7 @@ order and trigger time.
 ## Out of scope performed
 
 None. No publication, no runtime, no virtual_exchange.py changes.
+
+## Superseding owner decision ? 2026-12-23
+
+CR-HISTORICAL-STOP-EXECUTION-PARITY-001 supersedes all requirements above imposing a 250ms post-trigger settlement deadline or TRIGGER_WINDOW refusal. Those statements describe the former contract only. A latched STOP remains pending until proven causal execution. Settlement latency is diagnostic; independent pre-trigger book freshness, ownership, liquidity and causal evidence checks remain binding.

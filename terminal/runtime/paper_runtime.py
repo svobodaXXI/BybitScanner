@@ -47,6 +47,16 @@ from terminal.application.robot_autopilot_shadow import (
 )
 from terminal.application.wedge_source_terminal_producer import WedgeTerminalProducerWorker
 from mirror_retest_robot import build_runtime_policy as build_mirror_robot_policy
+from terminal.application.robot_protection_owner import (
+    evaluate_account_protection_crossing,
+    dispatch_account_protection_obligation,
+    attest_account_wedge_partial_for_protection,
+    finalize_account_protection_obligation,
+    robot_protection_crossing_leg as _robot_protection_crossing_leg,
+)
+from terminal.application.robot_protection_coverage import (
+    robot_protection_coverage_roles as account_protection_coverage_roles,
+)
 from terminal.application.robot_breakout_monitor import (
     DEFAULT_TICK_INTERVAL_S, DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
     EmergencyClosePath, INACTIVE_LIMIT_STATUSES, RobotBreakoutMonitor,
@@ -91,7 +101,6 @@ from terminal.application.paper_close_all_report import (
     verified_robot_close,
 )
 from terminal.application.ikigai_box_plan_persistence import persist_ikigai_box_plan
-from terminal.application.box_protection_finalizer import finalize_box_protection_obligation
 from terminal.application.ikigai_box_catchup import (
     build_box_manual_close_market_plan,
     durable_box_market_intent,
@@ -222,26 +231,6 @@ def _live_working_volume_projection(
         position["engaged_wv"] = str(engaged_wv) if engaged_wv is not None else None
         positions.append(position)
     return one_wv, positions
-
-
-def _robot_protection_crossing_leg(
-    side: PositionSide, stop_loss: Decimal | None, take_profit: Decimal | None,
-    exit_market: Decimal,
-) -> str | None:
-    """First-qualifying winning leg for one valid executable-side quote.
-
-    LONG: bid<=STOP / bid>=TAKE. SHORT: ask>=STOP / ask<=TAKE. STOP wins if a
-    single observation qualifies both legs (invalid/crossed geometry is
-    reported by latching STOP, never repaired here)."""
-    stop_triggered = stop_loss is not None and (
-        exit_market <= stop_loss if side is PositionSide.LONG else exit_market >= stop_loss
-    )
-    if stop_triggered:
-        return "STOP"
-    take_triggered = take_profit is not None and (
-        exit_market >= take_profit if side is PositionSide.LONG else exit_market <= take_profit
-    )
-    return "TAKE" if take_triggered else None
 
 
 class PaperOnlyAdapter:
@@ -4289,84 +4278,7 @@ class PaperRuntime:
 
     def robot_protection_coverage_roles(self) -> dict[str, str]:
         """Return the highest-severity lifecycle role for each covered symbol."""
-        # Only OPEN/APPROVED rows matter; skip snapshots and finished history (hot path).
-        candidates = self.store.load_active_robot_candidate_states(self._paper_account_id)
-        roles = {
-            candidate.symbol.value: "EXPOSURE"
-            for candidate in candidates
-            if candidate.status == "OPEN"
-        }
-        unresolved = self.store.load_unresolved_paper_protection_obligations(
-            self._paper_account_id,
-        )
-        for obligation in unresolved:
-            roles[obligation.symbol.value] = "OBLIGATION"
-
-        # ENTRY_PENDING starts at the durable resting-LIMIT ownership boundary: a
-        # linked entry LIMIT that is still active or already (partly) filled. Before
-        # that nothing can fill, so pre-LIMIT book traffic is not protection-critical;
-        # RobotProtectionCoverageManager.arm_entry_coverage() covers the symbol
-        # before the LIMIT is created and hands over to this durable role.
-        for candidate in candidates:
-            if candidate.status != "APPROVED" or candidate.robot_state is None:
-                continue
-            phase = candidate.robot_state.get("phase")
-            execution = candidate.robot_state.get("execution") or {}
-            # This lightweight projection deliberately has no signal_snapshot.
-            # Keep coverage for the durable Triangle entry phase and mode.
-            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
-                if (phase, execution.get("entry_mode")) not in (
-                        ("HEAD_SHOULDERS_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"),
-                        ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
-                        ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
-                        ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"),
-                        ("MIRROR_IMPULSE_ENTRY", "MIRROR_IMPULSE_LIMIT_V1")):
-                    continue
-                order_ids = (execution.get("limit_order_id"),)
-            elif phase == "RETEST_DETECTED" or (
-                phase in ("WAITING_RETEST", "L_SHAPE_WAITING_RETEST")
-                and execution.get("entry_mode") == "IMPULSE_EARLY_LIMIT"
-            ):
-                order_ids = (execution.get("limit_order_id"),)
-            elif phase == "BOX_ENTRY_READY":
-                source_id = execution.get("source_box_candidate_id")
-                if not isinstance(source_id, str) or not source_id.strip():
-                    source_id = candidate.robot_state.get("source_box_candidate_id")
-                order_ids = ()
-                if isinstance(source_id, str) and source_id.strip():
-                    try:
-                        box_proof = self.store.prove_box_owned_position(source_id.strip())
-                    except Exception:
-                        box_proof = None
-                    if box_proof is not None and box_proof.remaining_quantity > 0:
-                        roles[candidate.symbol.value] = "EXPOSURE"
-                        continue
-                    ownership = self.store.load_box_order_ownership(source_id.strip())
-                    order_ids = tuple(
-                        owner.order_id.value
-                        for owner in ownership
-                        if owner.role == "ENTRY"
-                    )
-                if not order_ids:
-                    # Backward-compatible recovery for pre-OFR-5 Box
-                    # candidates that durably linked the four entry LIMIT ids
-                    # directly in execution state before slot ownership existed.
-                    raw_order_ids = execution.get("limit_order_ids")
-                    if isinstance(raw_order_ids, (tuple, list)):
-                        order_ids = tuple(raw_order_ids)
-            else:
-                continue
-            for order_id in order_ids:
-                if not isinstance(order_id, str) or not order_id.strip():
-                    continue
-                order = self.store.get_paper_limit(order_id, self._paper_account_id)
-                if order is not None and (
-                    order.status not in INACTIVE_LIMIT_STATUSES
-                    or order.filled_quantity > 0
-                ):
-                    roles.setdefault(candidate.symbol.value, "ENTRY_PENDING")
-                    break
-        return dict(sorted(roles.items()))
+        return account_protection_coverage_roles(self.store, self._paper_account_id)
 
     def robot_protection_coverage_symbols(self) -> tuple[str, ...]:
         """Symbols needing independent ordered Robot market-data coverage."""
@@ -4375,314 +4287,27 @@ class PaperRuntime:
     def evaluate_robot_protection_crossing(
         self, symbol: str, book: NormalizedOrderBook, *, event_id: str, received_at_ms: int,
     ) -> PaperProtectionObligationRecord | None:
-        """Durably latch the first qualifying STOP/TAKE crossing for the
-        Robot trade owning ``symbol``, then drive it towards a real PAPER
-        close (D2.3), independent of Workspace selection, UI active account,
-        or Robot entry-admission state.
-
-        A trade whose obligation is already latched skips straight to
-        dispatch/resume using the CURRENT valid book -- a retreat after latch
-        or a restart between latch and finalization must not require a fresh
-        crossing to make progress (CR section 9/11). Returns None -- not an
-        error -- for anything that is not yet (or no longer) actionable: no
-        open Robot trade and no orphaned unresolved obligation for the
-        symbol, ambiguous attribution (more than one open trade for the
-        symbol), no confirmed protection, an already-flat position, or a
-        quote that does not cross either leg.
-        """
-        normalized = Symbol(symbol.strip().upper())
-        trade = self.store.get_open_robot_trade_for_symbol(self._paper_account_id, normalized)
-        if trade is not None:
-            obligation = self.store.get_paper_protection_obligation_for_trade(trade.trade_id)
-            if obligation is not None and obligation.status != "RESOLVED":
-                return self._dispatch_paper_protection_obligation(
-                    obligation, now_ms=received_at_ms, recovery_book=book,
-                )
-            return self._evaluate_fresh_protection_crossing(
-                trade, book, event_id=event_id, received_at_ms=received_at_ms,
-            )
-        # No currently open Robot trade for this symbol -- but coverage
-        # (robot_protection_coverage_symbols) keeps this symbol subscribed
-        # whenever a durable obligation from an already-exited lifecycle is
-        # still unresolved (e.g. crash between our own execution and
-        # finalization). Resume it here instead of silently dropping it.
-        for obligation in self.store.load_unresolved_paper_protection_obligations(
-            self._paper_account_id,
-        ):
-            if obligation.symbol == normalized:
-                return self._dispatch_paper_protection_obligation(
-                    obligation, now_ms=received_at_ms, recovery_book=book,
-                )
-        return None
-
-    def _evaluate_fresh_protection_crossing(
-        self, trade: RobotTradeRecord, book: NormalizedOrderBook, *, event_id: str,
-        received_at_ms: int,
-    ) -> PaperProtectionObligationRecord | None:
-        """Latch (D2.1) and immediately attempt dispatch (D2.3) for a Robot
-        trade that does not yet own a durable protection obligation."""
-        context = self._robot_context.context_for(trade.symbol.value)
-        position_key = context.pretrade.position_key
-        protection = self.store.get_protection_projection(position_key)
-        if protection is None or (
-            protection.stop_loss is None and protection.take_profit is None
-        ):
-            return None
-        position = self.store.get_position_projection(position_key)
-        if position is None or (
-            position.side is PositionSide.FLAT or position.quantity.value == 0
-        ):
-            return None
-        if not book.bids or not book.asks:
-            return None
-        if (
-            book.source_generation is None
-            or book.source_sequence is None
-            or book.source_update_id is None
-            or book.source_event_at_ms is None
-        ):
-            return None
-        observed_bid = book.bids[0].price.value
-        observed_ask = book.asks[0].price.value
-        exit_market = (
-            observed_bid
-            if position.side is PositionSide.LONG
-            else observed_ask
-        )
-        leg = _robot_protection_crossing_leg(
-            position.side, protection.stop_loss, protection.take_profit, exit_market,
-        )
-        if leg is None:
-            return None
-        trigger_price = protection.stop_loss if leg == "STOP" else protection.take_profit
-        record, _created = self.store.latch_paper_protection_obligation(
-            trade_id=trade.trade_id,
-            protection_version=protection.version,
-            winning_leg=leg,
-            trigger_price=trigger_price,
-            observed_exit_price=exit_market,
-            observed_quantity=position.quantity.value,
-            market_event_id=event_id,
-            source_received_at_ms=received_at_ms,
-            source_generation=book.source_generation,
-            source_sequence=book.source_sequence,
-            source_update_id=book.source_update_id,
-            source_event_at_ms=book.source_event_at_ms,
-            source_matching_engine_cts_ms=book.source_matching_engine_cts_ms,
-            observed_bid_price=observed_bid,
-            observed_ask_price=observed_ask,
-            latched_at_ms=received_at_ms,
-        )
-        # The authoritative crossing event is itself valid execution evidence.
-        # Do not wait for a separate streamed snapshot: it may be missing or
-        # stale while the STOP has already triggered (API3 PAPER incident).
-        return self._dispatch_paper_protection_obligation(
-            record, now_ms=received_at_ms, recovery_book=book,
+        """Native one-account protection policy with the real PAPER dispatch port."""
+        return evaluate_account_protection_crossing(
+            self.store, self._paper_account_id, symbol, book,
+            event_id=event_id, received_at_ms=received_at_ms,
+            position_key_for_symbol=lambda value: self._robot_context.context_for(
+                value,
+            ).pretrade.position_key,
+            dispatch=self._dispatch_paper_protection_obligation,
         )
 
     def _dispatch_paper_protection_obligation(
         self, obligation: PaperProtectionObligationRecord, *, now_ms: int,
         recovery_book: NormalizedOrderBook | None = None,
     ) -> PaperProtectionObligationRecord:
-        """Idempotently drive one durable D2.1 obligation from
-        TRIGGERED/DISPATCHING to RESOLVED (D2.3).
-
-        Dispatches the real PAPER close through the shared PaperMarketExecutor
-        using the obligation's own D2.1 stable order/exec identity, then
-        finalizes the Robot trade only from proven execution evidence. Safe
-        to call repeatedly for the same obligation -- new quotes, restart
-        resume, duplicate delivery -- because it never re-executes an
-        already-recorded stable exec (checked by identity before dispatch)
-        and never advances a step it cannot prove; any ownership/lifecycle
-        mismatch (manual close, replacement position) fails closed and
-        leaves the obligation for reconciliation rather than guessing.
-
-        Runs on the serialized owner, so it never waits on network I/O: the
-        close executes against the current already-streamed book, or -- only
-        for continuity recovery, whose stream may be down -- the authoritative
-        ``recovery_book`` snapshot fetched off the owner thread. Without
-        either, nothing executes and the obligation resumes on a later quote.
-        """
-        if obligation.status == "RESOLVED":
-            return obligation
-        trade = self.store.get_robot_trade(obligation.trade_id)
-        if trade is None:
-            LOGGER.error(
-                "Robot protection obligation references a missing trade; "
-                "obligation=%s trade_id=%s", obligation.obligation_id, obligation.trade_id,
-            )
-            return obligation
-        dedup_key = ExecutionDedupKey(trade.trading_account_id, Category.LINEAR, obligation.exec_id)
-        execution = self.store.get_execution(dedup_key)
-        if execution is None:
-            # A latched STOP/TAKE is retryable, but no Box EXIT cancellation or
-            # DISPATCHING transition may precede fresh execution evidence.
-            # Prefer the actual book delivered with this event to a potentially
-            # stale owner-thread snapshot; enforce the executor's same 1000ms
-            # clock/identity checks, with no network read on the owner thread.
-            execution_book = None
-            for candidate_book in (recovery_book, self._streamed_book(trade.symbol)):
-                try:
-                    self._market_executor.validate_book(trade.symbol, candidate_book)
-                except (RuntimeError, ValueError):
-                    continue
-                execution_book = candidate_book
-                break
-            if execution_book is None:
-                LOGGER.warning(
-                    "Robot protection close lacks fresh execution book; preserving "
-                    "obligation and Box EXIT work for retry; obligation=%s symbol=%s",
-                    obligation.obligation_id, trade.symbol.value,
-                )
-                return obligation
-            if trade.exit_time_ms is not None:
-                # The lifecycle already ended without our stable exec -- a
-                # manual/replacement close won the race. Never attribute a
-                # fill we did not make; leave the obligation for reconciliation.
-                LOGGER.error(
-                    "Robot protection obligation trade already closed without "
-                    "our stable exec -- leaving for reconciliation; "
-                    "obligation=%s trade_id=%s", obligation.obligation_id, trade.trade_id,
-                )
-                return obligation
-            position_key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
-            position = self.store.get_position_projection(position_key)
-            expected_side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
-            # Box has durable per-slot ownership and may legitimately have
-            # position.version > entry_position_version after paired EXIT fills.
-            # Prove its CURRENT remaining lot from the immutable Box journal.
-            if trade.pattern == "IKIGAI_BOX":
-                candidate = self.store.get_robot_candidate(trade.candidate_id)
-                source_id = (
-                    candidate.signal_snapshot.get("source_box_candidate_id")
-                    if candidate is not None else None
-                )
-                if not isinstance(source_id, str) or not source_id.strip():
-                    return obligation
-                try:
-                    box_proof = self.store.prove_box_owned_position(source_id.strip())
-                except Exception:
-                    return obligation
-                if (
-                    position is None
-                    or position.side is not expected_side
-                    or box_proof.remaining_quantity <= 0
-                    or position.quantity.value != box_proof.remaining_quantity
-                ):
-                    return obligation
-                try:
-                    self.store.reserve_box_order_identity(
-                        source_id.strip(),
-                        order_id=obligation.order_id,
-                        role="EXIT",
-                        slot=0,
-                    )
-                except Exception:
-                    # EXIT-0 may already be immutably reserved by a manual
-                    # Market close that never reached command persistence.
-                    # Accept only the STOP's own latched durable identity as
-                    # an additional virtual EXIT-0 owner, and only after the
-                    # store proves the old identity was NEVER submitted.
-                    # No ownership row is deleted, overwritten or adopted.
-                    if not self.store.prove_box_latched_stop_successor(
-                        source_id.strip(), obligation.order_id,
-                    ):
-                        LOGGER.exception(
-                            "Robot STOP EXIT-0 ownership cannot be proven; "
-                            "preserving obligation=%s", obligation.obligation_id,
-                        )
-                        return obligation
-
-                # STOP/EMERGENCY_CLOSE wins the lifecycle. No resting Box entry
-                # or paired TAKE may survive and later reverse the flat position.
-                for owner in self.store.load_box_order_ownership(source_id.strip()):
-                    if owner.order_id == obligation.order_id:
-                        continue
-                    limit = self.store.get_paper_limit(
-                        owner.order_id.value, self._paper_account_id,
-                    )
-                    if limit is None or limit.status in INACTIVE_LIMIT_STATUSES:
-                        continue
-                    digest = hashlib.sha256(
-                        f"{source_id}\0aggregate-close-cancel\0{owner.order_id.value}".encode("utf-8")
-                    ).hexdigest()[:32]
-                    self.store.cancel_paper_limit(
-                        client_action_id=f"box-close-cancel-{digest}",
-                        request_fingerprint=hashlib.sha256(
-                            f"{trade.symbol.value}\0{owner.order_id.value}".encode("utf-8")
-                        ).hexdigest(),
-                        order_id=owner.order_id,
-                        trading_account_id=self._paper_account_id,
-                        updated_at_ms=now_ms,
-                    )
-            # A Wedge with a proven reduce-only partial has a smaller LOT and
-            # a later position revision; original entry-version equality is no
-            # longer valid. Prove the original entry + exact partial instead.
-            # All other strategies and unpartially-filled Wedges retain D2.3.
-            else:
-                if (trade.entry_position_version is None
-                        or trade.entry_quantity is None
-                        or trade.entry_quantity <= 0
-                        or position is None or position.side is not expected_side):
-                    return obligation
-                candidate = self.store.get_robot_candidate(trade.candidate_id)
-                execution_state = (
-                    candidate.robot_state.get("execution") or {}
-                    if candidate is not None
-                    and isinstance(candidate.robot_state, Mapping) else {}
-                )
-                has_partial = (
-                    isinstance(execution_state, Mapping)
-                    and "wedge_be_partial_intent" in execution_state
-                )
-                if has_partial:
-                    if position.sync_state not in ("synced", "synchronized"):
-                        return obligation
-                    try:
-                        self._attested_wedge_partial_for_protection(
-                            trade, remaining_quantity=position.quantity.value,
-                            position=position,
-                        )
-                    except (RuntimeError, ValueError, TypeError, robot_protection.RobotProtectionError):
-                        LOGGER.exception(
-                            "Robot Wedge partial STOP/TAKE close lacks exact fill lineage; "
-                            "obligation=%s trade_id=%s", obligation.obligation_id, trade.trade_id,
-                        )
-                        return obligation
-                elif (position.quantity.value != trade.entry_quantity
-                        or position.version != trade.entry_position_version):
-                    return obligation
-            if obligation.status == "TRIGGERED":
-                obligation = self.store.transition_paper_protection_obligation(
-                    obligation.obligation_id,
-                    expected_status="TRIGGERED",
-                    next_status="DISPATCHING",
-                    expected_version=obligation.version,
-                    updated_at_ms=now_ms,
-                )
-            close_side = OrderSide.SELL if expected_side is PositionSide.LONG else OrderSide.BUY
-            try:
-                self._market_executor.execute(
-                    trading_account_id=trade.trading_account_id,
-                    symbol=trade.symbol,
-                    side=close_side,
-                    quantity=Quantity(position.quantity.value),
-                    order_link_id=obligation.obligation_id,
-                    order_id=obligation.order_id,
-                    exec_id=obligation.exec_id,
-                    book=execution_book,
-                )
-            except (RuntimeError, ValueError):
-                LOGGER.exception(
-                    "Robot protection close dispatch failed; will resume from "
-                    "current book on the next quote/restart; obligation=%s",
-                    obligation.obligation_id,
-                )
-                return obligation
-            # execute() either raised (handled above) or applied the execution
-            # durably (fresh or DUPLICATE) -- the row is guaranteed present.
-            execution = self.store.get_execution(dedup_key)
-        return self._finalize_paper_protection_obligation(obligation, trade, execution, now_ms=now_ms)
+        return dispatch_account_protection_obligation(
+            self.store, self._paper_account_id, obligation, now_ms=now_ms,
+            recovery_book=recovery_book, streamed_book=self._streamed_book,
+            market_executor=self._market_executor,
+            partial_reader=self._attested_wedge_partial_for_protection,
+            finalize=self._finalize_paper_protection_obligation,
+        )
 
     def _robot_entry_fees(self, trade: RobotTradeRecord) -> Decimal | None:
         """Reuse the canonical owned-entry fee proof for live and settled lots."""
@@ -4692,158 +4317,20 @@ class PaperRuntime:
         self, trade: RobotTradeRecord, *, remaining_quantity: Decimal,
         position=None, terminal_fill=None,
     ) -> robot_protection.AttestedPartialEconomics:
-        candidate = self.store.get_robot_candidate(trade.candidate_id)
-        state = (candidate.robot_state or {}).get("execution") or {} if candidate is not None else {}
-        intent = state.get("robot_close_all_manual_intent")
-        catapult = state.get("wedge_catapult_intent")
-        if isinstance(catapult, Mapping) and catapult.get("version") in (2, 3):
-            # Serialized PAPER Market cannot apply later in the background.
-            # A latched, unapplied remainder exit must not disable native STOP.
-            # Never attribute or replace an applied catapult execution.
-            if load_proven_residual_market_fill(self.store, trade, catapult, protective=True) is not None:
-                raise RuntimeError("Remainder catapult already has an execution")
-            return attest_wedge_residual_for_protection(
-                self.store, trade, candidate, position,
-                remaining_quantity=remaining_quantity, terminal_fill=terminal_fill,
-            )
-        if isinstance(intent, Mapping) and "partial_command_id" in intent:
-            return attest_wedge_residual_for_protection(
-                self.store, trade, candidate, position,
-                remaining_quantity=remaining_quantity, terminal_fill=terminal_fill,
-            )
-        return attest_wedge_partial(
+        return attest_account_wedge_partial_for_protection(
             self.store, trade, remaining_quantity=remaining_quantity,
+            position=position, terminal_fill=terminal_fill,
         )
 
     def _finalize_paper_protection_obligation(
         self, obligation: PaperProtectionObligationRecord, trade: RobotTradeRecord,
         execution: Execution, *, now_ms: int,
     ) -> PaperProtectionObligationRecord:
-        """Call close_robot_trade() from proven execution/position evidence
-        and resolve the obligation, only once FLAT is itself proven.
-
-        Deterministic from durable evidence alone (the obligation's own
-        recorded execution plus the trade's own recorded entry), so a restart
-        between execution and finalization reproduces the exact same close
-        evidence and close_robot_trade()'s own idempotent replay guard
-        (matching evidence -> no-op) makes this safe to repeat.
-        """
-        position_key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
-        position = self.store.get_position_projection(position_key)
-        if position is None or position.side is not PositionSide.FLAT:
-            # Our own exec is recorded but FLAT is not yet proven: leave
-            # DISPATCHING for reconciliation rather than finalize from an
-            # unproven position state.
-            return obligation
-        if trade.pattern == "IKIGAI_BOX":
-            return finalize_box_protection_obligation(
-                self.store, obligation, trade, now_ms=now_ms,
-            )
-
-        if trade.entry_quantity is None:
-            # Reached only if an exec was somehow recorded for a trade
-            # lacking the ownership attestation (e.g. resuming a lifecycle
-            # dispatched before this gate existed): missing attestation
-            # fails closed here too, not only at the pre-execute gate.
-            LOGGER.error(
-                "Robot protection finalize cannot prove entry attestation; "
-                "leaving for reconciliation; obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            return obligation
-        exit_price = execution.price.value
-        exit_quantity = execution.quantity.value
-        entry_fees = self._robot_entry_fees(trade)
-        if entry_fees is None:
-            # Unproven entry correlation keeps the previous exit-only total
-            # rather than guessing; the close itself must still finalize.
-            LOGGER.error(
-                "Robot protection finalize cannot prove entry fees; recording exit fee only; "
-                "obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            entry_fees = Decimal("0")
-        fees_costs_usdt = entry_fees + execution.fee
-        expected_side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
-        sign = Decimal(1) if expected_side is PositionSide.LONG else Decimal(-1)
-        realized_pnl_usdt = sign * exit_quantity * (exit_price - trade.average_entry)
-        candidate = self.store.get_robot_candidate(trade.candidate_id)
-        execution_state = (
-            candidate.robot_state.get("execution") or {}
-            if candidate is not None and isinstance(candidate.robot_state, Mapping)
-            else {}
+        return finalize_account_protection_obligation(
+            self.store, obligation, trade, execution, now_ms=now_ms,
+            entry_fees_reader=self._robot_entry_fees,
+            partial_reader=self._attested_wedge_partial_for_protection,
         )
-        if (isinstance(execution_state, Mapping)
-                and "wedge_be_partial_intent" in execution_state):
-            try:
-                facts = self._attested_wedge_partial_for_protection(
-                    trade, remaining_quantity=exit_quantity, position=position,
-                    terminal_fill=execution,
-                )
-                residual_intent = execution_state.get("robot_close_all_manual_intent")
-                residual_close = isinstance(residual_intent, Mapping) and "partial_command_id" in residual_intent
-                if (execution.order_id != obligation.order_id
-                        or execution.dedup_key.exec_id != obligation.exec_id
-                        or execution.symbol != trade.symbol
-                        or execution.dedup_key.trading_account_id != trade.trading_account_id
-                        or execution.side is not (
-                            OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
-                        )
-                        or execution.exchange_timestamp_ms < facts.latest_partial_fill_ms
-                        or (not residual_close and execution.exchange_timestamp_ms == facts.latest_partial_fill_ms)
-                        or trade.entry_quantity != facts.closed_quantity + exit_quantity):
-                    raise RuntimeError("Wedge final STOP execution contradicts partial lineage")
-                realized_pnl_usdt += facts.realized_gross_pnl
-                fees_costs_usdt = (
-                    facts.total_entry_fees + facts.realized_exit_fees + execution.fee
-                )
-            except (RuntimeError, ValueError, TypeError, robot_protection.RobotProtectionError):
-                LOGGER.exception(
-                    "Wedge aggregate partial+STOP PnL proof unavailable; "
-                    "preserving unresolved obligation=%s trade_id=%s",
-                    obligation.obligation_id, trade.trade_id,
-                )
-                return obligation
-        # Owner-frozen convention (CR-PAPER-PROTECTION-LIFECYCLE-001 section 12):
-        # actual_entry_notional_usdt is the attested Robot-owned entry
-        # quantity (trade.entry_quantity, proven -- not merely assumed --
-        # equal to the aggregate at dispatch time by the ownership gate
-        # above) times the actual average entry price; never the closing
-        # execution/aggregate quantity, and never actual_wv, which is a WV
-        # fraction, not a USDT notional.
-        actual_entry_notional_usdt = trade.entry_quantity * trade.average_entry
-        if actual_entry_notional_usdt <= 0:
-            LOGGER.error(
-                "Robot protection close cannot prove a positive entry notional; "
-                "leaving for reconciliation; obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            return obligation
-        realized_pnl_pct = (
-            (realized_pnl_usdt - fees_costs_usdt) / actual_entry_notional_usdt * 100
-        )
-        # The crossing receipt precedes execution on the owner thread.
-        # A settled ledger cannot be updated before its own immutable fill.
-        finalized_at_ms = max(now_ms, execution.exchange_timestamp_ms)
-        self.store.close_robot_trade(
-            trade.trade_id,
-            exit_time_ms=execution.exchange_timestamp_ms,
-            exit_price=exit_price,
-            exit_reason=obligation.winning_leg,
-            realized_pnl_usdt=realized_pnl_usdt,
-            realized_pnl_pct=realized_pnl_pct,
-            fees_costs_usdt=fees_costs_usdt,
-            updated_at_ms=finalized_at_ms,
-        )
-        if obligation.status == "DISPATCHING":
-            obligation = self.store.transition_paper_protection_obligation(
-                obligation.obligation_id,
-                expected_status="DISPATCHING",
-                next_status="RESOLVED",
-                expected_version=obligation.version,
-                updated_at_ms=finalized_at_ms,
-            )
-        return obligation
 
     def paper_state(self, symbol: str) -> dict[str, object]:
         normalized_symbol = symbol.strip().upper()
@@ -8057,58 +7544,16 @@ class PaperRuntime:
     def _create_limit(
         self, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
         *, robot_entry: bool = False, admission_transaction: bool = False,
+        created_at_ms: int | None = None,
     ) -> PaperLimitMutationResult:
-        symbol = request.symbol.strip().upper()
-        if request.time_in_force is not TimeInForce.GTC:
-            raise ValueError("PAPER Limit supports GTC only")
-        context = context_provider.context_for(symbol)
-        volume = (
-            NotionalIntent(request.volume.amount)
-            if request.volume.unit.value == "usdt"
-            else WorkingVolumeIntent(request.volume.amount, context.one_wv_usdt)
-        )
-        decision = self._guard.evaluate(
-            PreTradeIntent(
-                symbol, request.side, OrderKind.LIMIT, volume,
-                request.sizing_reference_price, request.limit_price,
-            ),
-            context.pretrade,
-        )
-        if not decision.admitted:
-            code = decision.reason_code.value if decision.reason_code else "blocked"
-            return PaperLimitMutationResult(
-                request.client_action_id.value, CommandResultStatus.BLOCKED, code, None,
-            )
-        admitted = decision.request
-        assert admitted is not None and admitted.normalized_limit_price is not None
-        if not robot_entry and self.store.robot_symbol_quarantine_candidate_ids(
-            self._paper_account_id, Symbol(symbol),
-        ):
-            return PaperLimitMutationResult(
-                request.client_action_id.value, CommandResultStatus.BLOCKED,
-                "robot_symbol_quarantined", None,
-            )
-        fingerprint = _fingerprint(
-            symbol, request.side.value, str(request.volume.amount), request.volume.unit.value,
-            str(admitted.normalized_limit_price), request.time_in_force.value,
-        )
-        order_id = OrderId(f"paper-limit-{admitted.identity.order_link_id}")
-        order, created = self.store.create_paper_limit(
-            client_action_id=request.client_action_id.value,
-            request_fingerprint=fingerprint,
-            order_id=order_id,
-            order_link_id=admitted.identity.order_link_id,
-            trading_account_id=self._account_id,
-            symbol=Symbol(symbol), side=request.side,
-            price=admitted.normalized_limit_price,
-            quantity=admitted.final_quantity,
-            created_at_ms=int(time.time() * 1000),
+        return create_account_limit(
+            store=self.store, guard=self._guard,
+            account_id=self._account_id,
+            paper_account_id=self._paper_account_id,
+            request=request, context_provider=context_provider,
             robot_entry=robot_entry,
-            **({"admission_transaction": True} if admission_transaction else {}),
-        )
-        return PaperLimitMutationResult(
-            request.client_action_id.value, CommandResultStatus.COMPLETED,
-            "created" if created else "duplicate_action", order.order_id.value,
+            admission_transaction=admission_transaction,
+            created_at_ms=created_at_ms,
         )
 
     def cancel_limit(self, request: PaperLimitCancelRequest) -> PaperLimitMutationResult:
@@ -8300,3 +7745,62 @@ class PaperRuntime:
 
 def _fingerprint(*values: str) -> str:
     return hashlib.sha256("\x1f".join(values).encode("utf-8")).hexdigest()
+
+
+def create_account_limit(
+    *, store, guard, account_id, paper_account_id, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
+    robot_entry: bool = False, admission_transaction: bool = False,
+    created_at_ms: int | None = None,
+) -> PaperLimitMutationResult:
+    symbol = request.symbol.strip().upper()
+    if request.time_in_force is not TimeInForce.GTC:
+        raise ValueError("PAPER Limit supports GTC only")
+    context = context_provider.context_for(symbol)
+    volume = (
+        NotionalIntent(request.volume.amount)
+        if request.volume.unit.value == "usdt"
+        else WorkingVolumeIntent(request.volume.amount, context.one_wv_usdt)
+    )
+    decision = guard.evaluate(
+        PreTradeIntent(
+            symbol, request.side, OrderKind.LIMIT, volume,
+            request.sizing_reference_price, request.limit_price,
+        ),
+        context.pretrade,
+    )
+    if not decision.admitted:
+        code = decision.reason_code.value if decision.reason_code else "blocked"
+        return PaperLimitMutationResult(
+            request.client_action_id.value, CommandResultStatus.BLOCKED, code, None,
+        )
+    admitted = decision.request
+    assert admitted is not None and admitted.normalized_limit_price is not None
+    if not robot_entry and store.robot_symbol_quarantine_candidate_ids(
+        paper_account_id, Symbol(symbol),
+    ):
+        return PaperLimitMutationResult(
+            request.client_action_id.value, CommandResultStatus.BLOCKED,
+            "robot_symbol_quarantined", None,
+        )
+    fingerprint = _fingerprint(
+        symbol, request.side.value, str(request.volume.amount), request.volume.unit.value,
+        str(admitted.normalized_limit_price), request.time_in_force.value,
+    )
+    order_id = OrderId(f"paper-limit-{admitted.identity.order_link_id}")
+    order, created = store.create_paper_limit(
+        client_action_id=request.client_action_id.value,
+        request_fingerprint=fingerprint,
+        order_id=order_id,
+        order_link_id=admitted.identity.order_link_id,
+        trading_account_id=account_id,
+        symbol=Symbol(symbol), side=request.side,
+        price=admitted.normalized_limit_price,
+        quantity=admitted.final_quantity,
+        created_at_ms=(int(time.time() * 1000) if created_at_ms is None else created_at_ms),
+        robot_entry=robot_entry,
+        **({"admission_transaction": True} if admission_transaction else {}),
+    )
+    return PaperLimitMutationResult(
+        request.client_action_id.value, CommandResultStatus.COMPLETED,
+        "created" if created else "duplicate_action", order.order_id.value,
+    )

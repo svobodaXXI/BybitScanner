@@ -59,6 +59,51 @@ class IncidentTelemetryTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertEqual(len(result["facts"]["incident_id"]), 32)
 
+    def test_diagnostic_host_classification_requires_explicit_identity(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="nt"), "LOCAL")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix"), "UNKNOWN")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix", deployment_identity="vps"), "VPS")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="nt", deployment_identity="vps"), "UNKNOWN")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix", deployment_identity="local"), "UNKNOWN")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="other", deployment_identity="vps"), "UNKNOWN")
+
+    def test_unknown_host_emits_warning_once_without_startup_failure(self):
+        with patch.object(telemetry, "_active", None):
+            with patch.object(telemetry, "diagnostic_runtime_source", return_value="UNKNOWN"):
+                with patch.object(telemetry, "IncidentTelemetry", return_value=self.events):
+                    self.assertIs(telemetry.start_incident_telemetry(), self.events)
+                    self.assertIs(telemetry.start_incident_telemetry(), self.events)
+        self.events.queue.join()
+        records = load_recent_robot_incidents(incident_dir=self.directory)
+        self.assertEqual([x["stage"] for x in records], ["RUNTIME_SOURCE_UNKNOWN"])
+
+    def test_unknown_runtime_source_warning_is_sanitized_and_nonblocking(self):
+        self.assertTrue(self.events.publish(
+            "RUNTIME_SOURCE_UNKNOWN", reason="MISSING_RUNTIME_IDENTITY",
+            instance="local_1", diagnostic_route="DISABLED",
+            token="secretTokenHere",
+        ))
+        self.assertTrue(self.events.publish(
+            "RUNTIME_SOURCE_RESOLVED", instance="local_1",
+            diagnostic_route="LOCAL",
+        ))
+        self.events.queue.join()
+        records = load_recent_robot_incidents(incident_dir=self.directory)
+        self.assertEqual(
+            {item["stage"] for item in records},
+            {"RUNTIME_SOURCE_UNKNOWN", "RUNTIME_SOURCE_RESOLVED"},
+        )
+        self.assertNotIn("secretTokenHere", json.dumps(records))
+        self.assertTrue(all(item["incident_type"] == "PAPER_OWNER_OBSERVABILITY"
+                            for item in records))
+
     def test_full_queue_never_waits_for_slow_filesystem(self):
         entered, release = threading.Event(), threading.Event()
         def hung_writer(**_):

@@ -93,6 +93,7 @@ class WedgeObservation:
     frozen_structural_extreme: Decimal | None = None
     frozen_reference_price: Decimal | None = None
     frozen_target_price: Decimal | None = None
+    scanner_geometry: dict[str, Any] | None = None
 
 
 class ReadOnlyWedgeScanner:
@@ -258,6 +259,7 @@ class ReadOnlyWedgeScanner:
             frozen_structural_extreme=frozen_extreme,
             frozen_reference_price=frozen_reference,
             frozen_target_price=frozen_target,
+            scanner_geometry=geometry if isinstance(geometry, dict) else None,
         )
 
     def observe_staged(

@@ -201,11 +201,29 @@ def commit_head_shoulders_impulse_entry(
         max_book_age_ms=max_book_age_ms, wedge=False, head_shoulders=True, rejection=rejection)
 
 
+def commit_simulation_wedge_impulse_entry(
+    store, *, account, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    clock_ms, create_entry, risk_reader, max_book_age_ms=1000, rejection=None,
+):
+    if account == PAPER_ACCOUNT_ID:
+        return _box_reject(rejection, "COMMIT_SIMULATION_ACCOUNT")
+    return _commit_boundary_impulse_entry(
+        store, account=account, risk_reader=risk_reader,
+        candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version,
+        get_pinned_receipt=get_pinned_receipt, get_book=get_book,
+        coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=None, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=True, rejection=rejection)
+
+
 def _commit_boundary_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
     clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False, mirror=False,
     prepared_campaign=None, rejection=None, head_shoulders=False,
+    account=PAPER_ACCOUNT_ID, risk_reader=None,
 ):
     patterns = tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else (
         ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
@@ -221,7 +239,16 @@ def _commit_boundary_impulse_entry(
             "wedge_impulse_intent" if wedge else "triangle_impulse_intent"))
     if store.in_robot_admission_transaction():
         raise ValueError("Boundary impulse entry owns its Admission transaction")
-    account = PAPER_ACCOUNT_ID
+    simulation = account != PAPER_ACCOUNT_ID
+    if simulation:
+        if (not wedge or l_shape or mirror or head_shoulders
+                or not account.value.startswith("simulation:")
+                or not account.value.removeprefix("simulation:")
+                or getattr(store, "_allow_simulation_box_accounts", False) is not True
+                or risk_reader is None):
+            return _box_reject(rejection, "COMMIT_SIMULATION_ACCOUNT")
+    elif risk_reader is not None:
+        return _box_reject(rejection, "COMMIT_PAPER_RISK_OVERRIDE")
     try:
         with store.robot_admission_transaction():
             record = store.get_robot_candidate(candidate_id)
@@ -233,9 +260,15 @@ def _commit_boundary_impulse_entry(
             # refuses unknown/unbounded pending obligations (including
             # non-Box working LIMITs) rather than inventing spare capacity.
             portfolio_facts = []
-            maximum = _box_impulse_account_limit(
-                store, account, now_ms=clock_ms(), daily_marks=daily_marks,
-                portfolio_out=portfolio_facts)
+            if simulation:
+                maximum, facts = risk_reader(
+                    store, account, now_ms=clock_ms(), daily_marks=daily_marks)
+                if facts is not None:
+                    return _box_reject(rejection, "COMMIT_SIMULATION_FACTS")
+            else:
+                maximum = _box_impulse_account_limit(
+                    store, account, now_ms=clock_ms(), daily_marks=daily_marks,
+                    portfolio_out=portfolio_facts)
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)
@@ -250,6 +283,7 @@ def _commit_boundary_impulse_entry(
                     coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
                     max_book_age_ms=max_book_age_ms, rejection=rejection,
                     portfolio_facts=(portfolio_facts[0] if portfolio_facts else None),
+                    **({'account': account} if simulation else {}),
                 )
             except PersistenceError as error:
                 if wedge or l_shape or mirror:
@@ -283,7 +317,9 @@ def _commit_boundary_impulse_entry(
                         return (freeze(
                             record, receipt, book, ready_version=expected_ready_version,
                             tick_size=tick_size, now_ms=intent["decision_ms"],
-                            max_book_age_ms=max_book_age_ms) == (quote, intent)
+                            max_book_age_ms=max_book_age_ms,
+                            **({"account": account.value}
+                               if wedge else {})) == (quote, intent)
                             and (attempt_index == 1 or attempt_index in (2, 3))
                             and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
@@ -367,8 +403,8 @@ def _commit_boundary_impulse_entry(
         return _box_reject(rejection, "COMMIT_ROLLBACK")
 
 
-def wedge_owned_order_identity_valid(record, order) -> bool:
-    return _boundary_owned_order_identity_valid(record, order, wedge=True)
+def wedge_owned_order_identity_valid(record, order, *, account=PAPER_ACCOUNT_ID) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=True, account=account)
 
 
 def triangle_owned_order_identity_valid(record, order) -> bool:
@@ -388,12 +424,17 @@ def head_shoulders_owned_order_identity_valid(record, order) -> bool:
 
 
 def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False,
-                                         head_shoulders=False) -> bool:
+                                         head_shoulders=False, account=PAPER_ACCOUNT_ID) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
+        if account != PAPER_ACCOUNT_ID and (
+                not wedge or l_shape or mirror or head_shoulders
+                or not account.value.startswith("simulation:")
+                or not account.value.removeprefix("simulation:")):
+            return False
         execution = record.robot_state["execution"]
         intent = execution["head_shoulders_impulse_intent" if head_shoulders else
                            "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
@@ -437,7 +478,7 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
                     or Decimal(attachment["target_price"]) != Decimal(intent["take_price"])):
                 return False
         return (
-            record.trading_account_id == PAPER_ACCOUNT_ID
+            record.trading_account_id == account
             and record.signal_snapshot["pattern"] in (tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else
                 ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
                     ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
@@ -457,7 +498,7 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
             and intent["direction"] == record.robot_state["direction"]
             and intent["direction"] in ("LONG", "SHORT")
             and intent["side"] == ("Buy" if intent["direction"] == "LONG" else "Sell")
-            and order.trading_account_id == PAPER_ACCOUNT_ID
+            and order.trading_account_id == account
             and order.symbol == record.symbol
             and execution["limit_order_id"] == intent["order_id"] == order.order_id.value
             and order.side.value == intent["side"]

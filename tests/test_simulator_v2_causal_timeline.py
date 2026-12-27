@@ -1,7 +1,8 @@
 import unittest
 
 from research.simulator_v2.causal_timeline import (
-    MarketEvent, merge_market_events, trade_tick,
+    CausalIntervalTimer, MarketEvent, merge_market_events, trade_tick,
+    iter_due_before,
 )
 
 
@@ -41,6 +42,51 @@ class CausalTimelineTest(unittest.TestCase):
     def test_explicit_tie_policy(self):
         with self.assertRaises(ValueError):
             list(merge_market_events([], [], tie_first="UNKNOWN"))
+
+
+class CausalIntervalTimerTest(unittest.TestCase):
+    """NautilusTrader-style backtest timer on the causal market-event clock."""
+
+    def test_no_fire_before_due(self):
+        timer = CausalIntervalTimer(start_ms=1_000, interval_ms=60_000)
+        self.assertIsNone(timer.pop_due(60_999))
+        self.assertEqual(timer.next_due_ms, 61_000)
+
+    def test_fire_once_at_due_and_advance(self):
+        timer = CausalIntervalTimer(start_ms=1_000, interval_ms=60_000)
+        self.assertEqual(timer.pop_due(61_000), 61_000)
+        self.assertEqual(timer.next_due_ms, 121_000)
+        self.assertIsNone(timer.pop_due(120_999))
+        self.assertEqual(timer.pop_due(121_000), 121_000)
+
+    def test_elapsed_dues_preserve_every_scheduled_fire(self):
+        timer = CausalIntervalTimer(start_ms=1_000, interval_ms=60_000)
+        for due in range(61_000, 500_001, 60_000):
+            self.assertEqual(timer.pop_due(500_000), due)
+        self.assertIsNone(timer.pop_due(500_000))
+        self.assertEqual(timer.next_due_ms, 541_000)
+
+    def test_invalid_bounds(self):
+        with self.assertRaises(ValueError):
+            CausalIntervalTimer(start_ms=1_000, interval_ms=0)
+        with self.assertRaises(ValueError):
+            CausalIntervalTimer(start_ms="1_000", interval_ms=60_000)
+        with self.assertRaises(ValueError):
+            CausalIntervalTimer(start_ms=1_000, interval_ms=60_000).pop_due("x")
+
+
+class CausalDispatcherTest(unittest.TestCase):
+    def test_gap_drains_all_deadlines_before_market_event(self):
+        timer = CausalIntervalTimer(start_ms=0, interval_ms=60_000)
+        self.assertEqual(
+            list(iter_due_before(timer, 180_000)),
+            [60_000, 120_000],
+        )
+        self.assertEqual(timer.next_due_ms, 180_000)
+        self.assertEqual(
+            list(iter_due_before(timer, 180_001)),
+            [180_000],
+        )
 
 
 if __name__ == "__main__":

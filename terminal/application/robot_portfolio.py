@@ -446,6 +446,7 @@ def collect_portfolio_facts(
     _verified_robot_candidates: Iterable[RobotCandidateRecord] = (),
     _read_snapshot_out: list[PortfolioReadSnapshot] | None = None,
     _source_terminal_snapshot: tuple[frozenset, str] | None = None,
+    simulation_replay: bool = False,
 ) -> dict:
     """Caller serializes this read with audit append. No PAPER writes or services.
 
@@ -457,7 +458,12 @@ def collect_portfolio_facts(
              "deferred_controls": {name: "NOT_EVALUATED" for name in DEFERRED}}
     try:
         paper_account = store.get_paper_account(account)
-        if account.value != "paper" or paper_account is None:
+        if (paper_account is None or type(simulation_replay) is not bool
+                or (simulation_replay and (
+                    not account.value.startswith("simulation:")
+                    or not account.value.removeprefix("simulation:")
+                    or not store._box_account_allowed(account)))
+                or (not simulation_replay and account.value != "paper")):
             raise Unavailable("PAPER account is unavailable")
         # A persisted, potentially dispatched emergency close is NOT a bounded
         # 250-USDT RO. It might belong to an unprotected or replaced position.
@@ -471,7 +477,8 @@ def collect_portfolio_facts(
                 for symbol in sorted(quarantine)
             ]
             raise Unavailable("unproven emergency close prevents account risk attestation")
-        rows = store.load_paper_portfolio_rows(account)
+        rows = store.load_paper_portfolio_rows(
+            account, **({"simulation_replay": True} if simulation_replay else {}))
         candidates = {c.candidate_id: c for c in (
             store.load_robot_candidates(account) if robot_candidates is None else robot_candidates)}
         verified_rows = tuple(_verified_robot_candidates)

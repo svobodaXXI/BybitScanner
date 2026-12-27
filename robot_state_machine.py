@@ -369,7 +369,7 @@ def triangle_flow_bounds(record, event_ms: int):
         return None
 
 
-def wedge_flow_bounds(record, event_ms: int):
+def wedge_flow_bounds(record, event_ms: int, *, account="paper"):
     """Frozen Wedge boundaries in the forming M1 slot, without a candle trigger."""
     from decimal import Decimal
     from scanner_geometry_cursor import (
@@ -381,7 +381,12 @@ def wedge_flow_bounds(record, event_ms: int):
         snapshot, state = record.signal_snapshot, record.robot_state
         if (type(event_ms) is not int or event_ms <= 0
                 or record.status != "APPROVED"
-                or record.trading_account_id.value != "paper"
+                or not isinstance(account, str)
+                or not (account == "paper" or (
+                    account.startswith("simulation:")
+                    and len(account) > len("simulation:")
+                ))
+                or record.trading_account_id.value != account
                 or snapshot.get("symbol") != record.symbol.value
                 or snapshot.get("pattern") not in _PATTERN_DIRECTION
                 or state.get("phase") != PHASE_WAITING_BREAKOUT

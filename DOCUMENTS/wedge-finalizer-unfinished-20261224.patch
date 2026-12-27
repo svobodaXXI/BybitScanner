@@ -1,0 +1,102 @@
+--- a/research/simulator_v2/robot_sandbox.py
++++ b/research/simulator_v2/robot_sandbox.py
+@@ -1306,6 +1306,17 @@
+             raise SimulationExecutionNotConnected(
+                 f"historical STOP unproven: {refusal}"
+             )
++        if trade.pattern != "IKIGAI_BOX":
++            from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
++            candidate = self._store.get_robot_candidate(trade.candidate_id)
++            if (trade.pattern not in ("Falling Wedge", "Rising Wedge")
++                    or trade.trading_account_id != self.account_id
++                    or trade.candidate_id != self._source_candidate_id
++                    or candidate is None
++                    or candidate.trading_account_id != self.account_id
++                    or "wedge_be_partial_intent" in ((candidate.robot_state or {}).get("execution") or {})
++                    or robot_owned_entry_fees(self._store, trade) is None):
++                raise SimulationExecutionNotConnected("SIMULATION wedge exit proof unavailable")
+         obligation, _ = self._store.latch_paper_protection_obligation(
+             trade_id=trade.trade_id, protection_version=protection.version,
+             winning_leg="STOP", trigger_price=evidence.stop_price,
+@@ -1346,9 +1357,28 @@
+             raise SimulationExecutionNotConnected(
+                 "historical STOP execution was not durable"
+             )
+-        finalize_box_protection_obligation(
+-            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+-        )
++        if trade.pattern == "IKIGAI_BOX":
++            finalize_box_protection_obligation(
++                self._store, obligation, trade, now_ms=fill.virtual_time_ms,
++            )
++        else:
++            from terminal.runtime.paper_runtime import finalize_account_protection_obligation
++            from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
++
++            def reject_partial(*args, **kwargs):
++                raise RuntimeError("SIMULATION partial lineage not connected")
++
++            fees = robot_owned_entry_fees(self._store, trade)
++            if fees is None:
++                raise SimulationExecutionNotConnected("SIMULATION entry fees unproven")
++            resolved = finalize_account_protection_obligation(
++                self._store, obligation, trade, execution,
++                now_ms=fill.virtual_time_ms,
++                entry_fees_reader=lambda _: fees,
++                partial_reader=reject_partial,
++            )
++            if resolved.status != "RESOLVED":
++                raise SimulationExecutionNotConnected("SIMULATION protection unresolved")
+ 
+     def _apply_historical_take_fill(self, fill: VirtualFill, event) -> None:
+         """Map original L2 TAKE evidence onto the production exit ledger."""
+@@ -1392,6 +1422,17 @@
+             raise SimulationExecutionNotConnected(
+                 f"historical TAKE unproven: {refusal}"
+             )
++        if trade.pattern != "IKIGAI_BOX":
++            from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
++            candidate = self._store.get_robot_candidate(trade.candidate_id)
++            if (trade.pattern not in ("Falling Wedge", "Rising Wedge")
++                    or trade.trading_account_id != self.account_id
++                    or trade.candidate_id != self._source_candidate_id
++                    or candidate is None
++                    or candidate.trading_account_id != self.account_id
++                    or "wedge_be_partial_intent" in ((candidate.robot_state or {}).get("execution") or {})
++                    or robot_owned_entry_fees(self._store, trade) is None):
++                raise SimulationExecutionNotConnected("SIMULATION wedge exit proof unavailable")
+         obligation, _ = self._store.latch_paper_protection_obligation(
+             trade_id=trade.trade_id, protection_version=protection.version,
+             winning_leg="TAKE", trigger_price=evidence.take_price,
+@@ -1428,9 +1469,28 @@
+             raise SimulationExecutionNotConnected(
+                 "historical TAKE execution was not durable"
+             )
+-        finalize_box_protection_obligation(
+-            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+-        )
++        if trade.pattern == "IKIGAI_BOX":
++            finalize_box_protection_obligation(
++                self._store, obligation, trade, now_ms=fill.virtual_time_ms,
++            )
++        else:
++            from terminal.runtime.paper_runtime import finalize_account_protection_obligation
++            from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
++
++            def reject_partial(*args, **kwargs):
++                raise RuntimeError("SIMULATION partial lineage not connected")
++
++            fees = robot_owned_entry_fees(self._store, trade)
++            if fees is None:
++                raise SimulationExecutionNotConnected("SIMULATION entry fees unproven")
++            resolved = finalize_account_protection_obligation(
++                self._store, obligation, trade, execution,
++                now_ms=fill.virtual_time_ms,
++                entry_fees_reader=lambda _: fees,
++                partial_reader=reject_partial,
++            )
++            if resolved.status != "RESOLVED":
++                raise SimulationExecutionNotConnected("SIMULATION protection unresolved")
+ 
+     def after_historical_events(self, fills: tuple, events: tuple) -> None:
+         """Return causal historical ENTRY/TAKE receipts to the native ledger."""

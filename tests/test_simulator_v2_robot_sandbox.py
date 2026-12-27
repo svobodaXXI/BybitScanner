@@ -6,10 +6,12 @@ from unittest.mock import MagicMock, patch
 
 from research.historical_market_replay import Candle
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.protection_ingress import HistoricalProtectionIngress
 from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
 )
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, TradingAccountId
+from terminal.exchange.events import InstrumentSnapshot
 
 
 def minute(index, close="100"):
@@ -18,6 +20,140 @@ def minute(index, close="100"):
         start_ms=index * 60_000, interval_ms=60_000,
         open=c, high=c + 1, low=c - 1, close=c, volume=D("1"),
     )
+
+
+def _instrument(symbol):
+    # Keep the isolated simulator fixture free of the HTTP runtime dependency.
+    return InstrumentSnapshot(
+        Category.LINEAR, symbol, "LinearPerpetual", "Trading",
+        "ACCEPT", "USDT", "USDT", D("0.1"), D("1000000"),
+        D("0.1"), D("0.001"), D("100"), D("50"),
+        D("0.001"), D("5"),
+    )
+
+
+class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
+    def test_native_receipts_reconciled_before_quote_and_without_robot_drive(self):
+        from research.simulator_v2.virtual_exchange import BookState
+
+        book = BookState(
+            "BTCUSDT", 100, 100, 1, 1,
+            ((D("99"), D("2")),), ((D("101"), D("2")),),
+        )
+        robot = object.__new__(ConnectedSimulationRobot)
+        robot._require_open = MagicMock()
+        robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
+        robot.virtual_clock_ms = MagicMock(return_value=100)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(
+            robot.virtual_clock_ms, ordered_quotes=True,
+        )
+        robot._historical_owner_book = None
+        robot._historical_owner_generation = None
+        robot._historical_owner_contiguous = False
+        sequence = []
+        robot.after_historical_events = MagicMock(
+            side_effect=lambda fills, events, drive: sequence.append(
+                ("receipts", fills, events, drive)
+            )
+        )
+        robot.observe_historical_protection_book = MagicMock(
+            side_effect=lambda state, source_generation: sequence.append(
+                ("quote", state, source_generation)
+            ) or "observed"
+        )
+        fill = SimpleNamespace(virtual_time_ms=100)
+        event = SimpleNamespace(virtual_time_ms=100)
+        self.assertEqual(robot.after_historical_book_with_protection(
+            book, source_generation=1, fills=(fill,), events=(event,),
+        ), "observed")
+        self.assertEqual(sequence, [
+            ("receipts", (fill,), (event,), False),
+            ("quote", book, 1),
+        ])
+
+        stale = SimpleNamespace(virtual_time_ms=99)
+        sequence.clear()
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "not current",
+        ):
+            robot.after_historical_book_with_protection(
+                book, source_generation=1, fills=(stale,), events=(event,),
+            )
+        self.assertEqual(sequence, [])
+        self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 1)
+        with self.assertRaisesRegex(RuntimeError, "duplicate"):
+            robot.after_historical_book_with_protection(
+                book, source_generation=1, fills=(fill,), events=(event,),
+            )
+        self.assertEqual(sequence, [])
+        with self.assertRaisesRegex(RuntimeError, "continuity failed"):
+            robot.protection_ingress_recent(1)
+
+
+    def test_partial_receipt_is_owned_and_applied_before_quote(self):
+        """Real ordered handler and receipt reconciliation; no synthetic drive."""
+        from research.simulator_v2.virtual_exchange import BookState
+
+        book = BookState(
+            "BTCUSDT", 100, 100, 1, 1,
+            ((D("99"), D("2")),), ((D("101"), D("2")),),
+        )
+        robot = object.__new__(ConnectedSimulationRobot)
+        robot._require_open = MagicMock()
+        robot._source_candidate_id = "candidate"
+        robot._historical_quote_owner_observed = False
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(
+                _l2_book=book, execution_mode="HISTORICAL_L2",
+                account_quote_protection_enabled=True,
+            ),
+            account=SimpleNamespace(
+                simulation_run_id="partial-owner", symbol="BTCUSDT",
+            ),
+        )
+        robot.virtual_clock_ms = MagicMock(return_value=100)
+        robot._historical_protection_ingress = HistoricalProtectionIngress(
+            robot.virtual_clock_ms, ordered_quotes=True,
+        )
+        robot._historical_owner_book = None
+        robot._historical_owner_generation = None
+        robot._historical_owner_contiguous = False
+        robot.order_ownership = MagicMock(
+            return_value={"entry": ("candidate", "ENTRY")},
+        )
+        sequence = []
+        robot._apply_fill = MagicMock(
+            side_effect=lambda fill, order_id:
+            sequence.append(("apply", order_id, fill.fill_id)),
+        )
+        robot._monitor = SimpleNamespace(
+            process_authoritative_fill=lambda symbol:
+            sequence.append(("monitor", symbol)),
+        )
+        robot._drive_robot = MagicMock(
+            side_effect=AssertionError("unexpected drive"),
+        )
+        robot.observe_historical_protection_book = MagicMock(
+            side_effect=lambda state, source_generation:
+            sequence.append(("quote", state, source_generation)),
+        )
+        fill = SimpleNamespace(
+            virtual_time_ms=100, fill_id="entry_fill",
+            simulation_run_id="partial-owner", symbol="BTCUSDT",
+        )
+        event = SimpleNamespace(
+            virtual_time_ms=100, kind="PARTIALLY_FILLED", order_id="entry",
+        )
+        robot.after_historical_book_with_protection(
+            book, source_generation=1, fills=(fill,), events=(event,),
+        )
+        self.assertEqual(sequence, [
+            ("apply", "entry", "entry_fill"),
+            ("monitor", "BTCUSDT"),
+            ("quote", book, 1),
+        ])
+        robot._drive_robot.assert_not_called()
+
 
 
 class NativeRobotSandboxTests(unittest.TestCase):
@@ -60,6 +196,762 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     _BlockedExecutionPort().create_limit(object())
         with self.assertRaisesRegex(RuntimeError, "closed"):
             a.tick()
+
+    def test_wedge_simulation_account_isolation(self):
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-isolation",
+            symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        with IsolatedSimulationRobot(session, tick_size=D("0.01")) as robot:
+            self.assertEqual(robot.account_id.value, "simulation:wedge-isolation")
+            self.assertIsNone(robot._store.get_robot_runtime_state(TradingAccountId("paper")))
+            self.assertEqual(session.account.fills, ())
+
+    def test_wedge_simulation_candidate_persistence(self):
+        self._verify_wedge_lifecycle("STOP")
+
+    def test_wedge_native_quote_owner_latches_and_resumes_without_execution(self):
+        self._verify_wedge_lifecycle("QUOTE_OWNER_STOP")
+
+    def test_wedge_native_quote_stop_executes_after_depth_recovers(self):
+        self._verify_wedge_lifecycle("QUOTE_EXEC_STOP")
+
+    def test_wedge_native_quote_take_executes_partial_entry_lot(self):
+        self._verify_wedge_lifecycle("QUOTE_EXEC_TAKE", partial=True)
+
+    def test_wedge_simulation_take_lifecycle(self):
+        self._verify_wedge_lifecycle("TAKE")
+
+    def test_historical_rising_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Rising Wedge")
+
+    def test_historical_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Falling Wedge")
+
+    def test_scanner_wedge_auto_wait_does_not_create_approved_candidate(self):
+        self._verify_historical_wedge_adapter("Rising Wedge", auto=True)
+
+    def test_scanner_wedge_auto_allow_uses_canonical_campaign(self):
+        self._verify_historical_wedge_adapter("Rising Wedge", auto="ALLOW")
+
+    def _verify_historical_wedge_adapter(self, pattern, *, auto=False):
+        from terminal.domain.models import Symbol
+        from dataclasses import replace as replace_fields
+        from research.simulator_v2.causal_ingress import CausalIngress
+        from research.simulator_v2.causal_timeline import MarketEvent
+        from research.simulator_v2.virtual_exchange import BookState
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = (
+            L200WindowTests().recent_fixture(day_offset=offset)
+        )
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-candidate",
+            symbol=raw.symbol.value,
+            initial_balance=D("1000"),
+            execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
+        )
+        instrument = _instrument(raw.symbol.value)
+        risk_terms = replace_fields(
+            terms(), tick_size=instrument.tick_size,
+            quantity_step=instrument.quantity_step,
+            minimum_quantity=instrument.min_order_quantity,
+        )
+        with ConnectedSimulationRobot(
+            session, tick_size=instrument.tick_size,
+            terms=risk_terms, instrument=instrument,
+        ) as robot:
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            self.assertEqual(runtime.mode, "ROBOT_RUNNING")
+            self.assertEqual(runtime.recovery_status, "READY")
+            snapshot = {
+                "pattern": pattern,
+                "geometry": {
+                    "current_index": 100,
+                    "upper_line": {"slope": -2, "intercept": 303},
+                    "lower_line": {"slope": -1, "intercept": 200},
+                    "apex": {
+                        "index": 103,
+                        "price": 97,
+                        "valid_intersection": True,
+                    },
+                    "pair_metrics": {
+                        "reference_price": "100",
+                        "start_width": "10",
+                    },
+                    "touches": {
+                        "lower_touch_points": [
+                            {"index": 99, "price": "99", "counted": True},
+                        ],
+                        "upper_touch_points": [
+                            {"index": 99, "price": "101", "counted": True},
+                        ],
+                    },
+                },
+                "symbol": raw.symbol.value,
+            }
+            from robot_state_machine import initialize_state
+            from scanner_geometry_cursor import (
+                project_frozen_geometry_to_robot_1m,
+                build_scanner_geometry_cursor_anchor,
+            )
+            geometry = snapshot["geometry"]
+            source_ms = offset + 1_500_000
+            snapshot.update({
+                "scanner_source_timeframe": "5",
+                "scanner_source_candle_time_ms": source_ms,
+                "robot_handoff_ready": True,
+                "robot_geometry": project_frozen_geometry_to_robot_1m(
+                    geometry, source_timeframe="5",
+                ),
+                "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                    geometry_index=100,
+                    source_candle_time_ms=source_ms,
+                    timeframe="1",
+                ),
+            })
+
+            if auto == "ALLOW":
+                # Deliver the original synthetic L2 cut before the M1 closes;
+                # a successful admission must synchronize against a real venue cut.
+                stamp = source_ms + 300_000 - 1
+                session.exchange.on_historical_book(BookState(
+                    raw.symbol.value, stamp, stamp, 1, 1,
+                    ((D("99"), D("1000")),), ((D("101"), D("1000")),),
+                ))
+            session.step(minute((source_ms + 300_000) // 60_000 - 1))
+            observation = SimpleNamespace(
+                simulation_run_id="wedge-candidate",
+                symbol=raw.symbol.value,
+                pattern=pattern,
+                formation_id="historical-wedge-test",
+                scanner_filter_approved=True,
+                robot_geometry_ready=True,
+                source_candle_start_ms=source_ms,
+                available_at_ms=source_ms + 300_000,
+                scanner_geometry=geometry,
+                robot_geometry=snapshot["robot_geometry"],
+            )
+            if auto:
+                from robot_candidate_store import load_candidate
+                from terminal.application.robot_admission import (
+                    admit_robot_candidate, RobotAdmissionRejected,
+                    candidate_snapshot_sha256, historical_scanner_source_dir,
+                )
+                session.wedge_scanner = SimpleNamespace(observations=(observation,))
+                robot.arm_historical_paper_auto()
+                envelope = robot.prepare_wedge_candidate(observation, source_only=True)
+                source_id = envelope["candidate_id"]
+                self.assertEqual(source_id, "simulation-scanner-" +
+                                 candidate_snapshot_sha256(envelope["signal_snapshot"]))
+                self.assertEqual(envelope["status"], "AVAILABLE")
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(robot._store.get_robot_candidate(source_id))
+                with robot._store.robot_admission_transaction():
+                    with self.assertRaises(RobotAdmissionRejected):
+                        admit_robot_candidate(
+                            source_id, transaction_store=robot._store,
+                            trading_account_id=robot.account_id,
+                            clock_ms=robot.virtual_clock_ms,
+                            store_dir=robot._store_path.parent / "foreign",
+                            expected_snapshot_sha256=candidate_snapshot_sha256(
+                                envelope["signal_snapshot"]),
+                            mark_legacy_approved=False,
+                        )
+                if auto == "ALLOW":
+                    # The normal PAPER-only read refuses this private account.
+                    from terminal.application.paper_daily_equity import (
+                        paper_daily_equity_facts_in_transaction,
+                    )
+                    with robot._store.read_snapshot():
+                        self.assertFalse(paper_daily_equity_facts_in_transaction(
+                            robot._store, robot.account_id,
+                            as_of_ms=observation.available_at_ms,
+                            marks={}, max_mark_age_ms=0,
+                        ).data_available)
+                        equity = paper_daily_equity_facts_in_transaction(
+                            robot._store, robot.account_id,
+                            as_of_ms=observation.available_at_ms,
+                            marks={}, max_mark_age_ms=0, simulation_replay=True,
+                        )
+                        self.assertTrue(equity.data_available, equity)
+                        self.assertEqual(equity.baseline_equity_usdt, D("1000"))
+                        self.assertEqual(equity.current_adjusted_equity_usdt, D("1000"))
+                    # Policy plumbing unit test, NOT historical coverage proof.
+                    import os
+                    with patch.dict(os.environ, {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+                        with patch.object(robot, "historical_simulation_protection_health",
+                                          return_value=True):
+                            results = robot.observe_closed_wedge_paper_auto()
+                    self.assertEqual(results[0][1], "ALLOW", results)
+                    self.assertEqual(robot.current_candidate_id, source_id)
+                    saved = robot._store.get_robot_candidate(source_id)
+                    self.assertEqual(saved.status, "APPROVED")
+                    self.assertEqual(saved.trading_account_id, robot.account_id)
+                    self.assertEqual(robot._store.get_robot_reentry_attempt_index(
+                        robot.account_id, source_id), 1)
+                    self.assertEqual(load_candidate(
+                        source_id, store_dir=historical_scanner_source_dir(robot._store),
+                    )["status"], "AVAILABLE")
+                    self.assertFalse(session.exchange.events)
+                    return
+                results = robot.observe_closed_wedge_paper_auto()
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0][1], "WAIT")
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(robot._store.get_robot_candidate(source_id))
+                self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+                self.assertEqual(load_candidate(
+                    source_id, store_dir=historical_scanner_source_dir(robot._store),
+                )["status"], "AVAILABLE")
+                self.assertEqual(session.account.fills, ())
+                self.assertFalse(session.exchange.events)
+                return
+            with patch.object(robot, "virtual_clock_ms",
+                              return_value=observation.available_at_ms - 1):
+                with self.assertRaises(ValueError):
+                    robot.prepare_wedge_candidate(observation)
+            self.assertIsNone(robot.current_candidate_id)
+            with patch.object(robot, "virtual_clock_ms",
+                              return_value=observation.available_at_ms):
+                saved = robot.prepare_wedge_candidate(observation)
+                self.assertEqual(saved.status, "APPROVED")
+                self.assertEqual(saved.trading_account_id, robot.account_id)
+                self.assertEqual(saved.candidate_id, robot.current_candidate_id)
+                self.assertEqual(saved.signal_snapshot["geometry"], geometry)
+                other_session = VirtualReplaySession(
+                    simulation_run_id="wedge-isolation-peer",
+                    symbol=raw.symbol.value,
+                    initial_balance=D("1000"),
+                    execution_mode="HISTORICAL_L2",
+                    ikigai_scanner_config=IkigaiScannerConfig(
+                        window_bars=50, timeframes=("1m",),
+                    ),
+                )
+                other_session.step(
+                    minute((source_ms + 300_000) // 60_000 - 1)
+                )
+                with ConnectedSimulationRobot(
+                    other_session, tick_size=instrument.tick_size,
+                    terms=risk_terms, instrument=instrument,
+                ) as other:
+                    self.assertNotEqual(robot.account_id, other.account_id)
+                    self.assertNotEqual(robot._store_path, other._store_path)
+                    self.assertIsNone(
+                        other._store.get_robot_candidate(saved.candidate_id)
+                    )
+                    with self.assertRaises(ValueError):
+                        robot.prepare_wedge_candidate(observation)
+                self.assertTrue(robot._monitor._wedge_first_targeting(saved))
+                retired_state = dict(saved.robot_state)
+                retired_state["phase"] = "RETEST_DETECTED"
+                robot._store.save_robot_candidate_state(
+                    saved.candidate_id, status="APPROVED",
+                    robot_state=retired_state, expected_revision=saved.state_revision,
+                    updated_at_ms=observation.available_at_ms,
+                )
+                robot._monitor.tick()
+                retired = robot._store.get_robot_candidate(saved.candidate_id)
+                self.assertEqual(retired.status, "INVALIDATED")
+                self.assertEqual(
+                    retired.robot_state["execution"]["stopped_without_entry_reason"],
+                    "WEDGE_LEGACY_UNOWNED_ENTRY_RETIRED",
+                )
+                self.assertEqual(session.account.fills, ())
+                self.assertFalse(session.exchange.events)
+
+    def test_wedge_unfilled_native_order_ownership(self):
+        self._verify_wedge_lifecycle("UNFILLED")
+
+    def test_wedge_partial_stop_lifecycle(self):
+        self._verify_wedge_lifecycle("STOP", partial=True)
+
+    def test_wedge_partial_take_lifecycle(self):
+        self._verify_wedge_lifecycle("TAKE", partial=True)
+
+    def _verify_wedge_lifecycle(self, exit_kind, *, partial=False):
+        from terminal.domain.models import Symbol
+        from dataclasses import replace as replace_fields
+        from research.simulator_v2.causal_ingress import CausalIngress
+        from research.simulator_v2.causal_timeline import MarketEvent
+        from research.simulator_v2.virtual_exchange import BookState
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = (
+            L200WindowTests().recent_fixture(day_offset=offset)
+        )
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-candidate",
+            symbol=raw.symbol.value,
+            initial_balance=D("1000"),
+            execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
+        )
+        if exit_kind.startswith("QUOTE_EXEC_"):
+            session.exchange.enable_account_quote_protection()
+        instrument = _instrument(raw.symbol.value)
+        risk_terms = replace_fields(
+            terms(), tick_size=instrument.tick_size,
+            quantity_step=instrument.quantity_step,
+            minimum_quantity=instrument.min_order_quantity,
+        )
+        with ConnectedSimulationRobot(
+            session, tick_size=instrument.tick_size,
+            terms=risk_terms, instrument=instrument,
+        ) as robot:
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            self.assertEqual(runtime.mode, "ROBOT_RUNNING")
+            self.assertEqual(runtime.recovery_status, "READY")
+            snapshot = {
+                "pattern": "Falling Wedge",
+                "geometry": {
+                    "current_index": 100,
+                    "upper_line": {"slope": -2, "intercept": 303},
+                    "lower_line": {"slope": -1, "intercept": 200},
+                    "apex": {
+                        "index": 103,
+                        "price": 97,
+                        "valid_intersection": True,
+                    },
+                    "pair_metrics": {
+                        "reference_price": "100",
+                        "start_width": "10",
+                    },
+                    "touches": {
+                        "lower_touch_points": [
+                            {"index": 99, "price": "99", "counted": True},
+                        ],
+                        "upper_touch_points": [
+                            {"index": 99, "price": "101", "counted": True},
+                        ],
+                    },
+                },
+                "symbol": raw.symbol.value,
+            }
+            from robot_state_machine import initialize_state
+            from scanner_geometry_cursor import (
+                project_frozen_geometry_to_robot_1m,
+                build_scanner_geometry_cursor_anchor,
+            )
+            geometry = snapshot["geometry"]
+            source_ms = offset + 1_500_000
+            snapshot.update({
+                "scanner_source_timeframe": "5",
+                "scanner_source_candle_time_ms": source_ms,
+                "robot_handoff_ready": True,
+                "robot_geometry": project_frozen_geometry_to_robot_1m(
+                    geometry, source_timeframe="5",
+                ),
+                "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                    geometry_index=100,
+                    source_candle_time_ms=source_ms,
+                    timeframe="1",
+                ),
+            })
+            state, _ = initialize_state({
+                "status": "APPROVED",
+                "timeframe": "1",
+                "signal_snapshot": snapshot,
+            })
+            row, _ = robot._store.create_robot_candidate(
+                candidate_id=raw.candidate_id,
+                trading_account_id=robot.account_id,
+                symbol=Symbol(raw.symbol.value),
+                status="APPROVED",
+                signal_snapshot=snapshot,
+                approved_at_ms=raw.approved_at_ms,
+                updated_at_ms=raw.approved_at_ms,
+            )
+            robot._store.save_robot_candidate_state(
+                row.candidate_id,
+                status="APPROVED",
+                robot_state=state,
+                expected_revision=row.state_revision,
+                updated_at_ms=raw.approved_at_ms,
+            )
+            saved = robot._store.get_robot_candidate(row.candidate_id)
+            self.assertEqual(saved.trading_account_id, robot.account_id)
+            self.assertEqual(saved.signal_snapshot["pattern"], "Falling Wedge")
+            self.assertEqual(saved.status, "APPROVED")
+            self.assertEqual(saved.robot_state, state)
+
+            from copy import deepcopy
+            from tests.test_robot_pattern_flow_observer import _Context, _REST
+            from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+
+            frames = deepcopy(detached["book_frames"])
+            frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+            detached = {**detached, "book_frames": frames}
+            ctx = _Context(detached["tape"])
+            hub = SimpleNamespace(
+                list_contexts=lambda: (ctx,),
+                subscribe_flow_only=lambda _: ctx,
+                release_flow_only=lambda _: None,
+                promote_flow_research_book=lambda context, rolling=False: True,
+                private_passive_wedge_snapshot=lambda _: detached,
+                retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
+                release_box_flow_handoff=lambda _: None,
+            )
+            observer = PatternFlowObserver(
+                hub, _REST(recent, None, None), robot._store_path,
+                clock_ms=lambda: now,
+                get_candidates=lambda: (saved,),
+                simulation_account=robot.account_id,
+            )
+            observer.bind_wedge_flow(lambda *args, **kwargs: None)
+            self.assertEqual(observer.once(), 0)
+            self.assertTrue(observer.recent_once())
+
+            from terminal.application.robot_admission import candidate_snapshot_sha256
+
+            with robot._store.robot_admission_transaction():
+                robot._store.create_robot_reentry_campaign(
+                    account=robot.account_id,
+                    campaign_id="simulation-wedge-first-campaign",
+                    first_candidate_id=saved.candidate_id,
+                    frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
+                    direction="LONG",
+                    original_risk_budget_usdt=D("10"),
+                    reserved_risk_usdt=D("10"),
+                    reserved_at_ms=raw.approved_at_ms,
+                )
+            print("SIMULATION_WEDGE_CAMPAIGN_CREATED")
+
+            ingress = CausalIngress(raw.symbol.value)
+            driver = robot.create_passive_flow_driver(ingress)
+            self.addCleanup(driver.close)
+
+            closed_index = (now - 1) // 60_000 - 1
+            session.step(minute(closed_index))
+            self.assertLess(session.virtual_time_ms, now)
+
+            depth = D("0.200") if partial else D("1000")
+            stamp = now - 1
+            payload = {
+                "topic": "orderbook.200." + raw.symbol.value,
+                "type": "snapshot", "ts": stamp, "cts": stamp,
+                "data": {
+                    "s": raw.symbol.value, "u": 1, "seq": 1,
+                    "b": [["101.5", "1000"]],
+                    "a": [["102", str(depth)], ["103", "1000"]],
+                },
+            }
+            ingress.publish(MarketEvent(stamp * 10, "L2", payload))
+            session.exchange.on_historical_book(BookState(
+                raw.symbol.value, stamp, stamp, 1, 1,
+                ((D("101.5"), D("1000")),),
+                ((D("102"), depth), (D("103"), D("1000"))),
+            ))
+            ingress.advance_decision_cut(now)
+            if exit_kind == "UNFILLED":
+                venue = session.exchange
+                with patch.object(venue, "match_historical_wedge_submission",
+                                  return_value=None):
+                    self.assertTrue(robot._dispatch_simulation_wedge(
+                        observer, saved, runtime.version,
+                    ))
+                committed = robot._store.get_robot_candidate(saved.candidate_id)
+                intent = committed.robot_state["execution"]["wedge_impulse_intent"]
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
+                    robot.account_id)), 1)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "ENTRY_PENDING"})
+                robot._synchronize_exchange()
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertFalse(venue._robot_limits)
+                self.assertEqual(session.account.fills, ())
+                return
+            self.assertTrue(robot._dispatch_simulation_wedge(
+                observer, saved, runtime.version,
+            ))
+            self.assertFalse(robot._store.load_active_paper_limits_for_account(
+                robot.account_id))
+            committed = robot._store.get_robot_candidate(saved.candidate_id)
+            intent = committed.robot_state["execution"]["wedge_impulse_intent"]
+            self.assertEqual(saved.signal_snapshot["geometry"], snapshot["geometry"])
+            venue = session.exchange
+            self.assertEqual(len(session.account.fills), 1)
+            fill = session.account.fills[0]
+            fill_ms = now
+            self.assertEqual(fill.virtual_time_ms, now)
+            expected = depth if partial else D(intent["quantity"])
+            self.assertEqual(fill.quantity, expected)
+            self.assertEqual(fill.price, D(intent["price"]))
+            self.assertIsNone(venue.pending)
+            self.assertEqual(venue._active_protection.entry.quantity, expected)
+            self.assertEqual([e.kind for e in venue.events],
+                ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"] if partial
+                else ["SUBMITTED", "FILLED"])
+            if partial:
+                robot.after_committed_minute()
+
+            opened = robot._store.get_robot_candidate(saved.candidate_id)
+            self.assertEqual(opened.status, "OPEN")
+            self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "EXPOSURE"})
+            trade = robot._store.get_robot_trade(
+                "robot-trade-" + saved.candidate_id
+            )
+            self.assertIsNotNone(trade)
+            self.assertEqual(trade.entry_quantity, fill.quantity)
+            self.assertEqual(trade.actual_wv, fill.quantity / D(intent["quantity"]))
+            self.assertEqual(trade.entry_path, "LIMIT")
+            print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
+            from research.simulator_v2.virtual_exchange import TakerPrint
+
+            if exit_kind.startswith("QUOTE_EXEC_"):
+                from terminal.domain.models import ExecutionDedupKey
+                leg = exit_kind.removeprefix("QUOTE_EXEC_")
+                trigger = D(intent["stop_price"] if leg == "STOP" else intent["take_price"])
+                crossed = trigger - D("0.1") if leg == "STOP" else trigger + D("0.1")
+                # A qualifying last-price print cannot own the close in quote mode.
+                self.assertIsNone(venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "external-owner-print", fill_ms + 1,
+                    "Sell" if leg == "STOP" else "Buy", crossed, fill.quantity,
+                )))
+                self.assertEqual(session.account.fills, (fill,))
+
+                def observe(stamp, uid, bid, depth, extra=False):
+                    bids = [[str(bid), str(depth)]]
+                    if extra:
+                        bids.append([str(bid - D("0.1")), str(fill.quantity * 2)])
+                    ingress.publish(MarketEvent(stamp * 10, "L2", {
+                        "topic": "orderbook.200." + raw.symbol.value,
+                        "type": "snapshot", "ts": stamp, "cts": stamp,
+                        "data": {"s": raw.symbol.value, "u": uid, "seq": uid,
+                                 "b": bids, "a": [[str(bid + D("0.1")), "1000"]]},
+                    }))
+                    state = ingress.current_book_state
+                    self.assertIsNone(venue.on_historical_book(state))
+                    # Exercise the same ordered receipt/quote boundary used by
+                    # HistoricalExecutionFlowReplay, with the real durable Robot.
+                    return robot.after_historical_book_with_protection(
+                        state, source_generation=ingress.current_book_generation,
+                        fills=(), events=(),
+                    )
+
+                first = observe(fill_ms + 10, 2, crossed, fill.quantity / 2)
+                self.assertEqual(first.status, "DISPATCHING")
+                self.assertEqual(first.winning_leg, leg)
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+                retreat = trigger + D("0.1") if leg == "STOP" else trigger - D("0.1")
+                resolved = observe(fill_ms + 20, 3, retreat, fill.quantity / 2, extra=True)
+                self.assertEqual(resolved.status, "RESOLVED")
+                self.assertEqual(resolved.order_id, first.order_id)
+                self.assertEqual(resolved.exec_id, first.exec_id)
+                self.assertEqual(resolved.winning_leg, leg)
+                exit_fill = session.account.fills[-1]
+                self.assertEqual(len(session.account.fills), 2)
+                self.assertEqual(exit_fill.quantity, fill.quantity)
+                self.assertEqual(exit_fill.price, retreat - D("0.05"))
+                execution = robot._store.get_execution(ExecutionDedupKey(
+                    robot.account_id, Category.LINEAR, first.exec_id,
+                ))
+                self.assertEqual(execution.order_id, first.order_id)
+                self.assertEqual(execution.price.value, exit_fill.price)
+                closed = robot._store.get_robot_trade(trade.trade_id)
+                self.assertEqual(closed.exit_reason, leg)
+                self.assertEqual(closed.fees_costs_usdt, fill.fee + exit_fill.fee)
+                self.assertEqual(robot._store.get_robot_candidate(saved.candidate_id).status, "CLOSED")
+                self.assertEqual(robot.robot_protection_coverage_roles(), {})
+                self.assertEqual(session.account.snapshot(
+                    as_of_ms=fill_ms + 20, mark_price=retreat,
+                ).position_quantity, D("0"))
+                # Re-submission under the stable identity returns the same
+                # receipt even after depth consumption, never an extra fill.
+                self.assertEqual(venue.execute_account_protection_close(
+                    order_id=first.order_id.value, exec_id=first.exec_id.value,
+                    side="SELL", quantity=fill.quantity, book=ingress.current_book_state,
+                ), exit_fill)
+                self.assertEqual(len(session.account.fills), 2)
+                self.assertIsNone(observe(fill_ms + 30, 4, retreat, fill.quantity))
+                self.assertEqual(len(session.account.fills), 2)
+                metrics = robot.protection_ingress_recent(1)
+                self.assertEqual(metrics["recent_samples"], 3)
+                self.assertEqual(metrics["current_pending"], 0)
+                return
+
+            if exit_kind == "QUOTE_OWNER_STOP":
+                stop = D(intent["stop_price"])
+                # Test the shared native owner on causal quotes only. Do not
+                # feed these quotes to the legacy trade-trigger venue path.
+                def observe(stamp, uid, bid, ask):
+                    ingress.publish(MarketEvent(stamp * 10, "L2", {
+                        "topic": "orderbook.200." + raw.symbol.value,
+                        "type": "snapshot", "ts": stamp, "cts": stamp,
+                        "data": {
+                            "s": raw.symbol.value, "u": uid, "seq": uid,
+                            "b": [[str(bid), "1000"]],
+                            "a": [[str(ask), "1000"]],
+                        },
+                    }))
+                    return robot.observe_historical_protection_book(
+                        ingress.current_book_state,
+                        source_generation=ingress.current_book_generation,
+                    )
+
+                self.assertIsNone(observe(fill_ms + 10, 2, stop + D("0.1"), stop + D("0.2")))
+                first = observe(fill_ms + 20, 3, stop - D("0.1"), stop)
+                self.assertEqual(first.status, "TRIGGERED")
+                self.assertEqual(first.winning_leg, "STOP")
+                self.assertEqual(first.trigger_price, stop)
+                self.assertEqual(first.observed_exit_price, stop - D("0.1"))
+                self.assertEqual(first.observed_quantity, fill.quantity)
+                self.assertEqual(first.trading_account_id, robot.account_id)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "OBLIGATION"})
+                retreat = observe(fill_ms + 30, 4, stop + D("0.1"), stop + D("0.2"))
+                self.assertEqual(retreat, first)
+                self.assertEqual(robot._store.load_unresolved_paper_protection_obligations(
+                    robot.account_id), (first,))
+                self.assertEqual(robot._store.load_unresolved_paper_protection_obligations(
+                    TradingAccountId("paper")), ())
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+
+                # The shared dispatch boundary must not confuse an accepted
+                # venue request with a durable execution, even after retreat.
+                from terminal.application.robot_protection_owner import (
+                    dispatch_account_protection_obligation,
+                )
+                from terminal.paper.executor import PaperMarketExecutor
+                clock = [fill_ms + 30]
+                validator = PaperMarketExecutor(
+                    None, None, max_book_age_ms=1000, clock_ms=lambda: clock[0],
+                )
+                requests = []
+                port = SimpleNamespace(
+                    validate_book=validator.validate_book,
+                    execute=lambda **request: requests.append(request),
+                )
+
+                def unexpected(*args, **kwargs):
+                    self.fail("unproven protection must not finalize or attest a partial")
+
+                book = robot.market_book(raw.symbol.value)
+                def drive(account):
+                    return dispatch_account_protection_obligation(
+                        robot._store, account, first, now_ms=clock[0],
+                        recovery_book=book, streamed_book=lambda _: None,
+                        market_executor=port, partial_reader=unexpected,
+                        finalize=unexpected,
+                    )
+
+                with self.assertRaisesRegex(ValueError, "another account"):
+                    drive(TradingAccountId("paper"))
+                clock[0] += 1001
+                self.assertEqual(drive(robot.account_id), first)
+                self.assertEqual(requests, [])
+                clock[0] = book.received_at_ms
+                pending = drive(robot.account_id)
+                self.assertEqual(pending.status, "DISPATCHING")
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["order_id"], first.order_id)
+                self.assertEqual(requests[0]["exec_id"], first.exec_id)
+                self.assertEqual(requests[0]["trading_account_id"], robot.account_id)
+                self.assertEqual(requests[0]["quantity"].value, fill.quantity)
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+                return
+
+            if exit_kind == "STOP":
+                stop_ms = fill_ms + 100
+                stop = D(intent["stop_price"])
+                stop_bid = stop - D("0.1")
+                stop_ask = stop
+                fill_index = len(session.account.fills)
+                event_index = len(venue.events)
+
+                venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "wedge-stop-print",
+                    stop_ms, "Sell", stop_bid, fill.quantity,
+                ))
+                settlement_ms = stop_ms + 1
+                payload = {
+                    "topic": "orderbook.200." + raw.symbol.value,
+                    "type": "snapshot",
+                    "ts": settlement_ms, "cts": settlement_ms,
+                    "data": {
+                        "s": raw.symbol.value, "u": 3, "seq": 3,
+                        "b": [[str(stop_bid), "1000"]],
+                        "a": [[str(stop_ask), "1000"]],
+                    },
+                }
+                ingress.publish(MarketEvent(
+                    settlement_ms * 10, "L2", payload,
+                ))
+                exit_fill = venue.on_historical_book(BookState(
+                    raw.symbol.value, settlement_ms, settlement_ms, 3, 3,
+                    ((stop_bid, D("1000")),),
+                    ((stop_ask, D("1000")),),
+                ))
+            else:
+                settlement_ms = fill_ms + 100
+                take = D(intent["take_price"])
+                stop_bid = take + D("0.1")
+                fill_index = len(session.account.fills)
+                event_index = len(venue.events)
+                ingress.publish(MarketEvent(
+                    settlement_ms * 10, "TRADE", {
+                        "symbol": raw.symbol.value,
+                        "trdMatchID": "wedge-take-print",
+                        "side": "Buy",
+                        "price": str(stop_bid),
+                        "size": str(fill.quantity),
+                    },
+                ))
+                self.assertEqual(robot.virtual_clock_ms(), settlement_ms)
+                exit_fill = venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "wedge-take-print",
+                    settlement_ms, "Buy", stop_bid, fill.quantity,
+                ))
+            self.assertIsNotNone(exit_fill)
+            self.assertEqual(exit_fill.quantity, fill.quantity)
+            fills = tuple(session.account.fills[fill_index:])
+            events = tuple(
+                event for event in venue.events[event_index:]
+                if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+            )
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].kind, exit_kind + "_FILLED")
+            robot.after_historical_events(fills, events)
+
+            closed = robot._store.get_robot_trade(trade.trade_id)
+            self.assertEqual(closed.exit_reason, exit_kind)
+            self.assertEqual(closed.exit_price, exit_fill.price)
+            if exit_kind == "STOP":
+                self.assertLess(closed.realized_pnl_usdt, D("0"))
+            else:
+                self.assertGreater(closed.realized_pnl_usdt, D("0"))
+                self.assertEqual(closed.exit_price, D(intent["take_price"]))
+            self.assertEqual(
+                robot._store.get_robot_candidate(saved.candidate_id).status,
+                "CLOSED",
+            )
+            self.assertEqual(
+                session.account.snapshot(
+                    as_of_ms=settlement_ms, mark_price=stop_bid,
+                ).position_quantity, D("0"),
+            )
+            self.assertFalse(
+                robot._store.load_active_paper_limits_for_account(
+                    robot.account_id
+                )
+            )
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
+            print("SIMULATION_WEDGE_" + exit_kind + "_CLOSED", closed)
+
+
 
     def test_connected_causal_clock_and_book(self):
         from research.simulator_v2.virtual_exchange import BookState
@@ -190,7 +1082,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         store = MagicMock()
         store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
-            trade_id="trade-1", take_price=D("110"),
+            trade_id="trade-1", pattern="IKIGAI_BOX", take_price=D("110"),
         )
         store.get_protection_projection.return_value = SimpleNamespace(
             version=3, status="confirmed_active", pending_command_id=None,
@@ -261,7 +1153,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         robot._apply_fill.reset_mock()
         robot.session.exchange.last_historical_take_settlement = evidence
         store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
-            trade_id="trade-1", take_price=D("109"),
+            trade_id="trade-1", pattern="IKIGAI_BOX", take_price=D("109"),
         )
         with self.assertRaisesRegex(
             SimulationExecutionNotConnected, "historical TAKE unproven: TRADE_TAKE_PRICE",
@@ -302,7 +1194,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         store = MagicMock()
         store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
-            trade_id="trade-1", stop_price=D("100"),
+            trade_id="trade-1", pattern="IKIGAI_BOX", stop_price=D("100"),
         )
         store.get_protection_projection.return_value = SimpleNamespace(
             version=3, status="confirmed_active", pending_command_id=None,
@@ -376,7 +1268,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
             (dataclasses.replace(evidence, entry_order_id="other"), "ENTRY_ORDER_ID"),
             (None, "EVIDENCE_MISSING"),
             (dataclasses.replace(evidence, trigger_at_ms=60_003), "TRIGGER_ORDER"),
-            (dataclasses.replace(evidence, trigger_at_ms=59_000), "TRIGGER_WINDOW"),
         ]
         for broken, refusal in negatives:
             store.reset_mock()
@@ -414,7 +1305,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             stop_loss=D("100"),
         )
         store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
-            trade_id="trade-1", stop_price=D("101"),
+            trade_id="trade-1", pattern="IKIGAI_BOX", stop_price=D("101"),
         )
         with self.assertRaisesRegex(
             SimulationExecutionNotConnected, "historical STOP unproven: TRADE_STOP_PRICE",
@@ -573,7 +1464,38 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         robot.virtual_clock_ms = lambda: stamp + 4
 
+        for oid, side, price, role, slot in (
+            ("remaining-entry", OrderSide.BUY, D("85"), "ENTRY", 2),
+            ("remaining-take", OrderSide.SELL, D("99"), "EXIT", 1),
+            ("unrelated-limit", OrderSide.BUY, D("80"), None, None),
+        ):
+            if role is not None:
+                self.assertTrue(store.reserve_box_order_identity(
+                    source.candidate_id, order_id=OrderId(oid),
+                    role=role, slot=slot,
+                ))
+            store.create_paper_limit(
+                client_action_id=oid, request_fingerprint=oid,
+                order_id=OrderId(oid), order_link_id=oid,
+                trading_account_id=account_id, symbol=symbol,
+                side=side, price=price, quantity=D("2"),
+                created_at_ms=stamp + 2,
+            )
+            self.assertNotIn(
+                store.get_paper_limit(oid, account_id).status,
+                ("filled", "cancelled"),
+            )
+
         robot._apply_historical_stop_fill(exit_fill, stop_event)
+
+        for oid in ("remaining-entry", "remaining-take"):
+            self.assertEqual(
+                store.get_paper_limit(oid, account_id).status, "cancelled",
+            )
+        self.assertNotIn(
+            store.get_paper_limit("unrelated-limit", account_id).status,
+            ("filled", "cancelled"),
+        )
 
         closed = store.get_robot_trade(trade.trade_id)
         self.assertIsNotNone(closed.exit_time_ms)

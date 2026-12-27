@@ -633,9 +633,13 @@ class TriggeredStopRetryEvidenceTests(unittest.TestCase):
         obligation = SimpleNamespace(
             obligation_id="api3-triggered-stop",
             trade_id="api3-trade", status="TRIGGERED",
+            trading_account_id=account, symbol=Symbol("API3USDT"),
             exec_id=ExecutionId("api3-exec"),
         )
         runtime = SimpleNamespace(
+            _paper_account_id=account,
+            _attested_wedge_partial_for_protection=Mock(),
+            _finalize_paper_protection_obligation=Mock(),
             store=SimpleNamespace(
                 get_robot_trade=Mock(return_value=SimpleNamespace(
                     trading_account_id=account, symbol=Symbol("API3USDT"),
@@ -659,7 +663,10 @@ class TriggeredStopRetryEvidenceTests(unittest.TestCase):
         runtime.store.reserve_box_order_identity.assert_not_called()
         runtime.store.cancel_paper_limit.assert_not_called()
         runtime.store.transition_paper_protection_obligation.assert_not_called()
+        runtime._market_executor.validate_book.assert_called()
         runtime._market_executor.execute.assert_not_called()
+        runtime._attested_wedge_partial_for_protection.assert_not_called()
+        runtime._finalize_paper_protection_obligation.assert_not_called()
 
 
 class BoxStopImmutableExitZeroIntegrationTests(unittest.TestCase):

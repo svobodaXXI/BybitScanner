@@ -12,7 +12,7 @@ from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.box_backtest import (
-    HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
+    BoxBacktestResult, HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
 )
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
@@ -29,6 +29,7 @@ from research.simulator_v2.robot_sandbox import (
 )
 from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
 from terminal.domain.models import OrderSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
@@ -65,6 +66,29 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_execution_model_matches_report_scenario(self):
+        cases = (
+            ("NATIVE_BOX_HISTORICAL_L2_EXECUTION_SIMULATION",
+             "SIMULATION_HISTORICAL_L2_EXECUTION_NOT_REAL_BYBIT_FILLS"),
+            ("NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION",
+             "SIMULATION_PASSIVE_OBSERVATION_NO_EXECUTIONS"),
+            ("ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION",
+             "SIMULATION_OHLC_ONE_BOX_FILL_PER_CLOSED_M1_STOP_FIRST_NOT_REAL_BYBIT_FILLS"),
+        )
+        for scenario, expected in cases:
+            with self.subTest(scenario=scenario):
+                report = SimpleNamespace(
+                    scenario_type=scenario,
+                    to_payload=lambda: {"scenario_type": scenario},
+                )
+                result = BoxBacktestResult(
+                    report=report, requested_start_ms=0,
+                    requested_end_inclusive_ms=0, scanner_box_observations=0,
+                    admitted_box_candidates=0, entry_fills=0,
+                    stop_exits=0, take_exits=0,
+                )
+                self.assertEqual(result.to_payload()["execution_model"], expected)
+
     def test_take_report_counts_legacy_and_historical_receipts_once(self):
         roles = {"entry": "ENTRY", "exit": "EXIT"}
         events = tuple(SimpleNamespace(kind=kind, order_id=order_id) for kind, order_id in (
@@ -195,6 +219,291 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    return_value=formation()):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
+
+    def test_closed_historical_box_auto_uses_every_scanner_signal_no_forced_admission(self):
+        session = self._detected_session("historical_auto_all_signals")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            decisions = robot.observe_closed_box_paper_auto()
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(decisions[0], (
+                observation.formation_id, "WAIT", "PROTECTION_HEALTH_UNKNOWN",
+            ))
+            source = robot._store.get_robot_candidate(robot.current_candidate_id)
+            self.assertEqual(source.status, "BOX_PLAN_ONLY")
+            self.assertEqual(
+                source.signal_snapshot["decision_time_ms"],
+                observation.available_at_ms - 60_000,
+            )
+            self.assertEqual(robot.observe_closed_box_paper_auto(), decisions)
+            self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+            self.assertEqual(
+                [c for c in robot._store.load_robot_candidates(robot.account_id)
+                 if c.status in ("APPROVED", "OPEN")], [],
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertFalse(session.exchange.events)
+
+    def test_quote_owner_receives_l2_before_native_paper_auto_arrival(self):
+        from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+
+        session = VirtualReplaySession(
+            simulation_run_id="causal_pre_admission", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   return_value=None):
+            for index in range(31):
+                session.step(candle(index))
+        close = 32 * 60_000
+        session.exchange.enable_account_quote_protection()
+
+        def book(stamp, uid):
+            return MarketEvent(stamp * 10, "L2", {
+                "topic": "orderbook.200.BTCUSDT",
+                "type": "snapshot" if uid == 1 else "delta",
+                "ts": stamp, "cts": stamp - 1,
+                "data": {"s": "BTCUSDT", "u": uid, "seq": uid,
+                         "b": [["99", "5"]], "a": [["100", "7"]]},
+            })
+
+        replay = HistoricalExecutionFlowReplay(
+            (book(close - 2, 1), book(close - 1, 2), book(close + 1, 3)),
+            end_ms=close + 2,
+        )
+        with ConnectedSimulationRobot(session, tick_size=D("0.01"), terms=terms()) as robot:
+            robot.arm_historical_paper_auto()
+            replay.begin_before_admission(robot)
+            try:
+                replay.advance_before(close)
+                self.assertIsNone(robot.current_candidate_id)
+                self.assertIsNone(replay.candidate_id)
+                self.assertEqual(replay.decision_count, 0)
+                self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 2)
+                self.assertEqual(robot.market_book("BTCUSDT").received_at_ms, close - 1)
+                self.assertFalse(session.exchange.events)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {})
+
+                with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                           return_value=formation()):
+                    session.step(candle(31))
+                decisions = robot.observe_closed_box_paper_auto()
+                self.assertEqual(len(decisions), 1)
+                self.assertEqual(decisions[0][1:], ("WAIT", "PROTECTION_HEALTH_UNKNOWN"))
+                self.assertIsNotNone(robot.current_candidate_id)
+                self.assertEqual(robot._store.get_robot_candidate(
+                    robot.current_candidate_id).status, "BOX_PLAN_ONLY")
+                replay.advance_before(close + 2)
+                self.assertEqual(replay.candidate_id, robot.current_candidate_id)
+                self.assertEqual(robot.protection_ingress_recent(1)["recent_samples"], 3)
+                self.assertFalse(session.exchange.events)
+                self.assertFalse(session.account.fills)
+            finally:
+                replay.close()
+
+    def test_pinned_l2_owner_coverage_gates_isolated_auto_without_external_callback(self):
+        import hashlib
+        import json
+        from research.simulator_v2.historical_orderbook import iter_pinned_orderbook_events
+        from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+
+        session = VirtualReplaySession(
+            simulation_run_id="pinned_pre_admission", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   return_value=None):
+            for index in range(31):
+                session.step(candle(index))
+        close = 32 * 60_000
+        session.exchange.enable_account_quote_protection()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.data"
+            frames = [
+                {"topic": "orderbook.200.BTCUSDT",
+                 "type": "snapshot" if uid == 1 else "delta",
+                 "ts": stamp, "cts": stamp - 1,
+                 "data": {"s": "BTCUSDT", "u": uid, "seq": uid,
+                          "b": [["99", "5"]], "a": [["100", "7"]]}}
+                for stamp, uid in ((close - 2, 1), (close - 1, 2))
+            ]
+            raw = ("\n".join(json.dumps(frame) for frame in frames) + "\n").encode()
+            path.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+            replay = HistoricalExecutionFlowReplay(
+                iter_pinned_orderbook_events(
+                    path, symbol="BTCUSDT", depth=200, sha256=sha,
+                    end_exclusive_ms=close,
+                ), end_ms=close + 60_000,
+            )
+            with ConnectedSimulationRobot(session, tick_size=D("0.01"), terms=terms()) as robot:
+                robot.arm_historical_paper_auto()
+                self.assertIsNone(robot.historical_simulation_protection_health())
+                self.assertFalse(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                replay.begin_before_admission(robot)
+                try:
+                    replay.advance_before(close - 1)
+                    self.assertIsNone(robot.historical_simulation_protection_health())
+                    replay.advance_before(close)
+                    self.assertIs(robot.historical_simulation_protection_health(), True)
+                    self.assertTrue(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                    self.assertFalse(robot._simulation_entry_coverage_ready("ETHUSDT"))
+
+                    with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                               return_value=formation()):
+                        session.step(candle(31))
+                    observation = session.ikigai_scanner.observations[-1]
+                    robot.prepare_candidate(observation, source_only=True)
+                    decision = robot.decide_staged_box_paper_auto()
+                    self.assertIsNotNone(decision)
+                    # The other native Admission/risk checks remain authoritative.
+                    self.assertNotEqual(decision.result.reason_code, "PROTECTION_HEALTH_UNKNOWN")
+                    self.assertFalse(session.exchange.events)
+                    self.assertFalse(session.account.fills)
+
+                    with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                               return_value=None):
+                        session.step(candle(32))
+                    self.assertIs(robot.historical_simulation_protection_health(), False)
+                    self.assertFalse(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                finally:
+                    replay.close()
+
+    def test_historical_l2_precedes_closed_scanner_m1_and_native_book_is_original(self):
+        session = VirtualReplaySession(
+            simulation_run_id="causal_native_book", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        session.step(candle(0))
+        original = BookState(
+            symbol="BTCUSDT", available_at_ms=60_096,
+            engine_at_ms=60_094, update_id=1, sequence=1,
+            bids=((D("99"), D("5")),),
+            asks=((D("100"), D("7")),),
+        )
+        session.exchange.on_historical_book(original)
+        session.step(candle(1))
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            observed = robot.market_book("BTCUSDT")
+            self.assertEqual(observed.received_at_ms, original.available_at_ms)
+            self.assertEqual(observed.bids[0].price.value, D("99"))
+            self.assertEqual(observed.asks[0].price.value, D("100"))
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+
+    def test_historical_auto_refuses_synthetic_protection_before_any_write(self):
+        session = self._detected_session("historical_health_refusal")
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            before = robot._store.load_robot_candidates(robot.account_id)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected,
+                "arbitrary callback refused",
+            ):
+                robot.observe_closed_box_paper_auto(
+                    protection_healthy=lambda: True,
+                )
+            self.assertEqual(
+                robot._store.load_robot_candidates(robot.account_id), before,
+            )
+            self.assertEqual(
+                robot._store.count_robot_auto_decisions(robot.account_id), 0,
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+            self.assertEqual(session.exchange.robot_limits, ())
+
+    def test_direct_historical_admission_rejects_synthetic_health_without_decision(self):
+        session = self._detected_session("historical_direct_health_refusal")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            robot.prepare_candidate(observation, source_only=True)
+            before = robot._store.load_robot_candidates(robot.account_id)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected,
+                "arbitrary callback refused",
+            ):
+                robot.decide_staged_box_paper_auto(
+                    protection_healthy=lambda: True,
+                )
+            self.assertEqual(
+                robot._store.load_robot_candidates(robot.account_id), before,
+            )
+            self.assertEqual(
+                robot._store.count_robot_auto_decisions(robot.account_id), 0,
+            )
+            self.assertFalse(session.exchange.events)
+            self.assertFalse(session.account.fills)
+            decision = robot.decide_staged_box_paper_auto()
+            self.assertEqual(
+                (decision.result.outcome, decision.result.reason_code),
+                ("WAIT", "PROTECTION_HEALTH_UNKNOWN"),
+            )
+
+    def test_native_box_source_only_never_shortcuts_paper_auto(self):
+        session = self._detected_session("box_source_only_auto")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.prepare_candidate(observation, source_only=True)
+            source = robot._store.get_robot_candidate(robot.current_candidate_id)
+            self.assertIsNotNone(source)
+            self.assertEqual(source.status, "BOX_PLAN_ONLY")
+            self.assertEqual(
+                source.signal_snapshot["decision_time_ms"],
+                observation.available_at_ms - 60_000,
+            )
+            self.assertEqual(
+                [c for c in robot._store.load_robot_candidates(robot.account_id)
+                 if c.status in ("APPROVED", "OPEN")], [],
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+            self.assertEqual(session.exchange.robot_limits, ())
+            self.assertEqual(session.exchange.robot_markets, ())
+            self.assertIsNone(session.exchange.robot_stop)
+            robot.arm_historical_paper_auto()
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected, "MARKET preflight unavailable"
+            ):
+                robot.market_preflight(None, None)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected, "MARKET preflight unavailable"
+            ):
+                robot.submit_market(None, None)
+            decision = robot.decide_staged_box_paper_auto()
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision.result.outcome, "WAIT")
+            self.assertEqual(decision.result.reason_code, "PROTECTION_HEALTH_UNKNOWN")
+            self.assertIsNone(decision.candidate)
+            self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+            self.assertEqual(session.account.fills, ())
+            with self.assertRaisesRegex(ValueError, "forced historical admission"):
+                robot.prepare_candidate(
+                    observation, source_only=True,
+                    decision_time_ms=observation.available_at_ms,
+                    approved_at_ms=observation.available_at_ms,
+                )
 
     def test_historical_notice_reaches_canonical_owner_guard_without_mutation(self):
         session = self._detected_session("historical_owner_guard")
@@ -336,7 +645,9 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         with ConnectedSimulationRobot(
             session, tick_size=D("0.01"), terms=terms(),
         ) as robot:
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
             preview = robot.admit(observation)
+            self.assertEqual(robot.robot_protection_coverage_roles(), {"BTCUSDT": "ENTRY_PENDING"})
             visual.record_admitted_box(robot, observation)
             visual.record(session, robot, session.last_committed_minute)
             self.assertEqual(preview.plan.limit_prices,
@@ -360,6 +671,11 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 robot.after_committed_minute()
                 visual.record(session, robot, session.last_committed_minute)
                 if index == 1:
+                    self.assertEqual(robot.robot_protection_coverage_roles(), {"BTCUSDT": "EXPOSURE"})
+                    for other in ("paper", "simulation:other-run"):
+                        self.assertEqual(robot_protection_coverage_roles(
+                            robot._store, TradingAccountId(other),
+                        ), {})
                     projected = session.exchange.robot_limits
                     self.assertEqual(sum(not item.reduce_only for item in projected), 3)
                     self.assertEqual(sum(item.reduce_only for item in projected), 1)
@@ -398,6 +714,8 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.exchange.robot_limits, ())
             self.assertIsNone(session.exchange.robot_stop)
             self.assertTrue(robot.can_admit)
+
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
 
             # A completed campaign releases the same native one-symbol owner;
             # the isolated ledger and exchange are reused for a later signal.
