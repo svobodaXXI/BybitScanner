@@ -5,12 +5,12 @@
 {
   "schema_version": "1.0",
   "id": "CR-NATIVE-SOURCE-ROTATION-001",
-  "title": "Bounded fair native-source rotation: retain past warm-up only actionable/near-entry hosts, rotate all others by a monotonic fairness queue, queue strictly precedes tape-activity rank within the rotating tier",
+  "title": "Bounded fair native-source rotation with a reserved rotating opportunity under Box contention",
   "governance_type": "DESIGN_TO_IMPLEMENTATION_CHANGE_REQUEST",
-  "status": "OWNER_APPROVED_IMPLEMENTED_LOCAL_UNPUBLISHED",
-  "revision": "1.0",
+  "status": "OWNER_APPROVED_IMPLEMENTATION_PENDING_VERIFICATION",
+  "revision": "1.1",
   "lifecycle_stage": "IMPLEMENT",
-  "objective": "Implement the owner ChangeRequest from https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7931122611 (owner diagnostic: APPROVED=NATIVE_SELECTED=289, 150 candidates older than 24h, zero entries). Native PAPER flow-only sources (flow_only_capacity=8) were monopolized: any incumbent with merely active tape kept activity_rank=0 past the warm-up turn and held its slot indefinitely, so the rotating cohort never reached long-waiting APPROVED candidates. After this change: (1) only proven actionable (native trigger) or near-entry (IKIGAI_BOX with BOX_ENTRY_READY phase) hosts are retained past warm-up; (2) every other warmed lease rotates out after the warm-up turn and rejoins the fairness queue at the back; (3) the queue is a strictly monotonic per-candidate turn counter stamped at selection and at release, eliminating same-millisecond timestamp ties that candidate_id sort order resolved into a stable 50/50/33.33/33.33/33.33 share split; (4) within tier=2 the queue position strictly precedes activity_rank; the early-sparse mechanism (tier-1 live recheck of a sparse warm host and one early slot for a positively active unwatched peer) and the warm-up turn are preserved; (5) bounded waiting is verified under constantly rotating activity hints.",
+  "objective": "Implement the owner ChangeRequest from https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7931122611 (owner diagnostic: APPROVED=NATIVE_SELECTED=289, 150 candidates older than 24h, zero entries). Native PAPER flow-only sources (flow_only_capacity=8) were monopolized: any incumbent with merely active tape kept activity_rank=0 past the warm-up turn and held its slot indefinitely, so the rotating cohort never reached long-waiting APPROVED candidates. After this change: (1) only proven actionable (native trigger) or near-entry (IKIGAI_BOX with BOX_ENTRY_READY phase) hosts are retained past warm-up; (2) every other warmed lease rotates out after the warm-up turn and rejoins the fairness queue at the back; (3) the queue is a strictly monotonic per-candidate turn counter stamped at selection and at release, eliminating same-millisecond timestamp ties that candidate_id sort order resolved into a stable 50/50/33.33/33.33/33.33 share split; (4) within tier=2 the queue position strictly precedes activity_rank; the early-sparse mechanism (tier-1 live recheck of a sparse warm host and one early slot for a positively active unwatched peer) and the warm-up turn are preserved; (5) bounded waiting is verified under constantly rotating activity hints. Revision 1.1 (owner 2026-12-27): near-entry-only Box retention must not consume the last rotating seat when eligible demand exceeds capacity; exact actionable and open-management sources keep priority, pinned handoffs are unchanged, and the extra Box lease follows existing warm-up/rotation rules. If actionable or open-management sources consume every slot, no forced preemption.",
   "non_goals": [
     "Any change to the 20s/5s evidence window, Admission, strategy thresholds, risk, STOP/TAKE or refusal-capture gates",
     "Any change to selector/Admission side (read_native_monitor_selection, select_native_monitor_candidates); near_entry selector wiring stays as is",
@@ -22,7 +22,8 @@
     "terminal/market_data/pattern_flow_observer.py: _sync_native_pool rank() — tier 0 retains actionable or near-entry (box) incumbents; tier 1 warm-up turn unchanged including missed_warm_turn; tier 2 sorts by (tier, monotonic turn stamp, activity_rank) so the fairness queue precedes tape activity and ties are impossible",
     "terminal/market_data/pattern_flow_observer.py: new _native_pool_turn dict + _native_turn_counter with _next_native_turn(); stamped at cohort selection and at lease release; pruned with _native_pool_served by approved candidate ids; cleared in close()",
     "terminal/market_data/pattern_flow_observer.py: _native_pool_served keeps wall-clock semantics only for the existing missed_warm_turn inspection rule",
-    "tests/test_robot_pattern_flow_observer.py: shared _native_pool_fixture plus five regression tests — mere-activity rotation after warm-up, actionable retention, isolated near-entry Box retention (host explicitly not actionable), multi-cycle no-starvation with mixed activity (120 passes, shares within 44..52 of equal 48), bounded waiting under constantly rotating activity hints (100 passes, per-candidate max gap <= 10 passes, shares within 42..58)"
+    "tests/test_robot_pattern_flow_observer.py: shared _native_pool_fixture plus five regression tests — mere-activity rotation after warm-up, actionable retention, isolated near-entry Box retention (host explicitly not actionable), multi-cycle no-starvation with mixed activity (120 passes, shares within 44..52 of equal 48), bounded waiting under constantly rotating activity hints (100 passes, per-candidate max gap <= 10 passes, shares within 42..58)",
+    "Revision 1.1: cap optional retained BOX_ENTRY_READY incumbents at remaining capacity minus one under contention; use existing exact identities, monotonic turn order, warm-up, early-sparse logic and tested pool capacity. Adjust the near-entry retention test and exercise full eight-Box cohort with queued Wedges, actionable priority and no REST side effects."
   ],
   "prohibited_scope": [
     "Relaxing chronology, coverage, freshness, admission, causal-check or trading thresholds to manufacture entries",
@@ -35,7 +36,8 @@
     "AGENTS.md",
     "https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7931122611 (owner ChangeRequest and Kimi local-execution handoff)",
     "DOCUMENTS/ASSISTANT_RULES/80-development.md",
-    "DOCUMENTS/GITHUB_FIRST_WORKFLOW.md"
+    "DOCUMENTS/GITHUB_FIRST_WORKFLOW.md",
+    "https://github.com/svobodaXXI/BybitScanner/pull/1820#issuecomment-8130236160 (follow-up evidence; explicit owner authorization in chat 2026-12-27)"
   ],
   "context_scope_paths": [
     "terminal/market_data/pattern_flow_observer.py",
@@ -105,3 +107,9 @@
 No merge, publication, runtime start/stop, PAPER/VPS/LIVE/MIRROR mutation.
 Publication and PR remain MONOLITH-owned per the owner handoff. Owner
 acceptance is not claimed.
+
+## Revision 1.1 — owner authorization 2026-12-27
+
+Supersedes only the unconditional near-entry retention and conditional waiting bound of revision 1.0 above. When eligible demand exceeds existing capacity, cap non-actionable near-entry Box retention at available capacity after existing open-management selection and exact actionable incumbents, less one rotating seat. Excess Box leases obey the unchanged warm-up, early-sparse and monotonic rotation rules. No protected/pinned or actionable source is preempted for this reserve. If all seats are needed by actionable/open-management hosts, rotation waits for their release. No capacity, evidence, Admission, risk or protection change. Prior verification above applies only to revision 1.0; revision 1.1 needs focused regression and CI. No merge or runtime authority.
+
+Reuse First: [LEAN SubscriptionSynchronizer.Sync](https://github.com/QuantConnect/Lean/blob/master/Engine/DataFeeds/SubscriptionSynchronizer.cs#L88-L132) and [multi-subscription performance test](https://github.com/QuantConnect/Lean/blob/master/Tests/Engine/DataFeeds/SubscriptionSynchronizerTests.cs#L35-L48), Apache-2.0. They exercise service opportunity across subscriptions, not a bounded passive pool. Reuse the native BybitScanner queue, no external code or dependency.

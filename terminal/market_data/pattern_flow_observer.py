@@ -1004,6 +1004,8 @@ class PatternFlowObserver:
         Bounded fair native-source rotation (owner CR 2026-12-22): only proven
         actionable or near-entry hosts keep a source past the warm-up turn;
         every other warmed lease rotates out and rejoins the fairness queue.
+        Near-entry retention leaves a rotating seat under contention unless
+        actionable or open-management hosts already consume all capacity.
         """
         capacity = self._hub.flow_only_capacity
         self._native_activity_candidates = ()
@@ -1074,8 +1076,31 @@ class PatternFlowObserver:
             )
             early_sparse = set()
 
+            # CR revision 1.1: BOX_ENTRY_READY alone must not monopolize all
+            # passive slots. Retain exact actionable hosts first, then bound
+            # optional Box retention by the remaining capacity. The excess
+            # Boxes use the existing warm-up and monotonic rotation rules.
+            actionable = set()
+            near_entry = []
+            for symbol, (record, box) in eligible.items():
+                prior = self._native_pool.get(symbol)
+                if prior is None or not self._same_recent_host(record, prior[0]):
+                    continue
+                if prior[0] in self._native_pool_actionable:
+                    actionable.add(symbol)
+                elif box:
+                    near_entry.append((symbol, record))
+            contested = len(selected) + len(eligible) > capacity
+            retention_limit = max(
+                0, capacity - len(selected) - len(actionable) - int(contested))
+            retained_boxes = {
+                symbol for symbol, _ in sorted(
+                    near_entry, key=lambda item: self._native_pool_turn.get(
+                        item[1].candidate_id, -1))[:retention_limit]
+            }
+
             def rank(item):
-                symbol, (record, box) = item
+                symbol, (record, _) = item
                 prior = self._native_pool.get(symbol)
                 same = prior is not None and self._same_recent_host(record, prior[0])
                 hint = self._native_activity.get(symbol)
@@ -1094,11 +1119,9 @@ class PatternFlowObserver:
                     and age >= NATIVE_PROBE_TURN_MS
                     and 0 <= last_turn - started < RECENT_BOX_WINDOW_MS
                 )
-                if same and (prior[0] in self._native_pool_actionable or box):
-                    # Proven actionable trigger or near-entry Box lease: the
-                    # only hosts retained past the warm-up turn (owner CR
-                    # 2026-12-22). Near-entry is the source owner's own
-                    # BOX_ENTRY_READY phase, not tape activity.
+                if symbol in actionable:
+                    tier = 0
+                elif symbol in retained_boxes:
                     tier = 0
                 elif same and (0 <= age < NATIVE_PROBE_TURN_MS or missed_warm_turn):
                     tier = 1

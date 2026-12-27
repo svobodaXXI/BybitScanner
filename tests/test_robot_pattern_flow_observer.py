@@ -1458,14 +1458,12 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
     def test_native_pool_retains_near_entry_box_host_past_warmup(self):
-        # BOX_ENTRY_READY is the source owner's near-entry proof; such a lease
-        # is retained past warm-up like an actionable host (owner CR). The
-        # host must NOT be actionable here: retention has to come solely from
-        # the near-entry tier, not from the actionable set recompute.
+        # With another rotating seat available, near-entry Box retention
+        # survives warm-up without any actionable trigger.
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         records, clock, contexts, released, observer, rest, patches = \
-            self._native_pool_fixture(("BTCUSDT", "XRPUSDT"), capacity=1)
-        box, xrp = records
+            self._native_pool_fixture(("BTCUSDT", "XRPUSDT", "ETHUSDT"), capacity=2)
+        box = records[0]
         box.signal_snapshot = {"pattern": "IKIGAI_BOX",
                                "source_box_candidate_id": "box-plan-1"}
         state = dict(box.robot_state)
@@ -1477,17 +1475,83 @@ class ObserverTests(unittest.TestCase):
         observer.bind_box_entry_callback(lambda *args, **kwargs: None)
         try:
             with patches[0], patches[1], patches[2], patches[3], patch.object(
-                    observer, "_observe_selected_box",
+                    observer, "_resolve_selected_box",
                     side_effect=lambda r, c: (r, 0, c)), patch(
                     "terminal.market_data.pattern_flow_observer.recent_box_window",
                     return_value=object()), patch(
                     "terminal.market_data.pattern_flow_observer.native_fixed_window_actionable",
                     return_value=False):
                 observer._sync_native_pool(tuple(records), clock[0])
-                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertIn("BTCUSDT", contexts)
+                self.assertNotIn(observer._native_pool["BTCUSDT"][0],
+                                 observer._native_pool_actionable)
                 clock[0] += NATIVE_PROBE_TURN_MS
                 observer._sync_native_pool(tuple(records), clock[0])
-                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertIn("BTCUSDT", contexts)
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                self.assertNotIn("BTCUSDT", released)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_box_contention_reserves_a_rotating_seat(self):
+        # The old policy held all eight Box sources indefinitely even when
+        # none had a trigger. Exercise the real selection loop with a full
+        # Box cohort, ten queued Wedges and one continuously actionable Box.
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        flow = "terminal.market_data.pattern_flow_observer"
+        boxes = tuple("BOX%dUSDT" % i for i in range(8))
+        wedges = tuple("WEDGE%dUSDT" % i for i in range(10))
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(boxes + wedges, capacity=8)
+        for record in records[:8]:
+            record.signal_snapshot = {"pattern": "IKIGAI_BOX"}
+            record.robot_state = dict(record.robot_state, phase="BOX_ENTRY_READY")
+        observer._box_capture_path = Path("unused-box.json")
+        observer.bind_box_entry_callback(lambda *args, **kwargs: None)
+        visited = set()
+        try:
+            with patches[0], patches[1], patches[2], patches[3], patch.object(
+                    observer, "_resolve_selected_box",
+                    side_effect=lambda r, c: (r, 0, c)), patch(
+                    flow + ".recent_box_window", return_value=object()), patch(
+                    flow + ".native_fixed_window_actionable", return_value=False):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), set(boxes))
+                # Simulate the single exact actionable identity at each
+                # selection (the mocked detector itself remains false).
+                identity = observer._native_pool[boxes[0]][0]
+                clock[0] += 8000
+                observer._native_pool_actionable = {identity}
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), set(boxes))  # warm-up intact
+                for _ in range(100):
+                    clock[0] += NATIVE_PROBE_TURN_MS
+                    observer._native_pool_actionable = {identity}
+                    observer._sync_native_pool(tuple(records), clock[0])
+                    self.assertEqual(len(contexts), 8)
+                    self.assertIn(boxes[0], contexts)
+                    visited.update(contexts)
+                self.assertTrue(set(wedges).issubset(visited), visited)
+                self.assertNotIn(boxes[0], released)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_never_reserves_a_seat_over_actionable_hosts(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(("BTCUSDT", "ETHUSDT", "XRPUSDT"), capacity=2)
+        try:
+            with patches[0], patches[1], patches[2], patches[3]:
+                observer._sync_native_pool(tuple(records), clock[0])
+                observer._native_pool_actionable = {
+                    value[0] for value in observer._native_pool.values()}
+                clock[0] += NATIVE_PROBE_TURN_MS
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
                 self.assertEqual(released, [])
                 self.assertEqual(rest.requests, [])
         finally:
