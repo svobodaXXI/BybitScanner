@@ -3711,6 +3711,13 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_paper_entry_defers_ro_but_keeps_campaign(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True)
 
+    def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
+
+    def test_wedge_prepared_dispatch_refuses_after_coverage_delay(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_delay_ms=5001)
+
     def test_mirror_native_paper_entry_reuses_campaign_and_structural_stop(self):
         self._native_boundary_entry(wedge=False, mirror=True)
 
@@ -3748,7 +3755,8 @@ class ObserverTests(unittest.TestCase):
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
-                               hs_retire=False, prepared_dispatch=False, stale_portfolio=False):
+                               hs_retire=False, prepared_dispatch=False, stale_portfolio=False,
+                               dispatch_delay_ms=0):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -4274,7 +4282,43 @@ class ObserverTests(unittest.TestCase):
                         prepared = replace(prepared, revision=record.state_revision + 1)
                         self.assertIsNone(runtime.call(commit))  # stale campaign must not submit
                         prepared = original_prepared
-                    committed = runtime.call(commit)
+                    if wedge and prepared_dispatch:
+                        # The historical driver calls its own commit adapter.
+                        # Exercise the actual off-owner PAPER dispatch, real
+                        # prepared portfolio witness, serialized command and
+                        # original short deadline before the normal fill path.
+                        observer.release_wedge_entry_pin()
+                        owner = runtime.call(lambda current: current)
+                        original_arm = owner._arm_robot_entry_coverage
+                        released = []
+                        original_release = owner._release_robot_entry_coverage
+
+                        def delayed_arm(symbol):
+                            result = original_arm(symbol)
+                            clock[0] += dispatch_delay_ms
+                            return result
+
+                        def release(symbol):
+                            released.append(symbol)
+                            return original_release(symbol)
+
+                        with patch.object(owner, "_arm_robot_entry_coverage", side_effect=delayed_arm), patch.object(
+                                owner, "_release_robot_entry_coverage", side_effect=release):
+                            committed = owner._dispatch_wedge_impulse_entry(record, started.version)
+                        if dispatch_delay_ms:
+                            self.assertIsNone(committed)
+                            self.assertEqual(released, [symbol.value])
+                            self.assertIsNone(observer.get_pinned_wedge_recent(record))
+                            self.assertEqual(runtime.call(lambda current:
+                                current.store.get_robot_candidate(record.candidate_id)), record)
+                            self.assertEqual(runtime.call(lambda current:
+                                current.store.load_active_paper_limits(account, symbol)), ())
+                            self.assertIsNone(runtime.call(lambda current:
+                                current.store.get_open_robot_trade_for_symbol(account, symbol)))
+                            return
+                        self.assertEqual(released, [])
+                    else:
+                        committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native fixed-direction first-reservation entry refused")
                     intent = committed.robot_state["execution"][intent_key]
                     self.assertEqual(committed.robot_state["phase"],
