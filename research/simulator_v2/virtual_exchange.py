@@ -1128,6 +1128,25 @@ class VirtualExchange:
         )
         return None if plan is None else plan[0]
 
+    def native_l2_residual_for_book(
+        self, book: BookState,
+    ) -> dict[str, tuple[tuple[Decimal, Decimal], ...]]:
+        """Read-only remaining execution depth for the exact committed book.
+
+        This does not authorize another fill: the quote owner must separately
+        reconcile native receipts, pending orders, and protection obligations.
+        """
+        evidence = self._native_l2_residual
+        if (not isinstance(book, BookState) or evidence is None
+                or book != evidence[0] or book != self._l2_book
+                or self._l2_event_kind != "BOOK"
+                or self._l2_event_at_ms != book.available_at_ms):
+            raise ValueError("native residual depth is not current book evidence")
+        return {
+            "BUY": tuple(evidence[1]["BUY"]),
+            "SELL": tuple(evidence[1]["SELL"]),
+        }
+
     @staticmethod
     def _l2_remaining_levels(
         levels: tuple[tuple[Decimal, Decimal], ...],
