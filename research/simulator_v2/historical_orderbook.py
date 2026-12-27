@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import BinaryIO, Iterator
 from zipfile import ZipFile, BadZipFile, ZIP_DEFLATED, ZIP_STORED
 
+from research.simulator_v2.causal_timeline import MarketEvent
+
 
 MAX_SOURCE_BYTES = 512_000_000
 MAX_EVENT_BYTES = 1_000_000
@@ -236,16 +238,25 @@ def iter_pinned_orderbook(
         yield state
 
 
+@dataclass(frozen=True)
+class _PinnedL2MarketEvent(MarketEvent):
+    """Identity of the locally hash-verified input, not capture completeness."""
+    source_sha256: str
+
+
+def pinned_l2_source_sha256(event: MarketEvent) -> str | None:
+    """Only the pinned original-orderbook loader supplies this provenance."""
+    return event.source_sha256 if type(event) is _PinnedL2MarketEvent else None
+
+
 def iter_pinned_orderbook_events(
     path: Path, *, symbol: str, depth: int, sha256: str,
     end_exclusive_ms: int,
 ):
     """Original frames including initial snapshot; no fabricated receipt."""
-    from research.simulator_v2.causal_timeline import MarketEvent
-
     for frame, state in _iter_pinned_orderbook_records(
         path, symbol=symbol, depth=depth, sha256=sha256,
         start_ms=0, end_exclusive_ms=end_exclusive_ms,
         include_warmup=True,
     ):
-        yield MarketEvent(state.available_at_ms * 10, "L2", frame)
+        yield _PinnedL2MarketEvent(state.available_at_ms * 10, "L2", frame, sha256)

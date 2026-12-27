@@ -307,6 +307,77 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             finally:
                 replay.close()
 
+    def test_pinned_l2_owner_coverage_gates_isolated_auto_without_external_callback(self):
+        import hashlib
+        import json
+        from research.simulator_v2.historical_orderbook import iter_pinned_orderbook_events
+        from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+
+        session = VirtualReplaySession(
+            simulation_run_id="pinned_pre_admission", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   return_value=None):
+            for index in range(31):
+                session.step(candle(index))
+        close = 32 * 60_000
+        session.exchange.enable_account_quote_protection()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.data"
+            frames = [
+                {"topic": "orderbook.200.BTCUSDT",
+                 "type": "snapshot" if uid == 1 else "delta",
+                 "ts": stamp, "cts": stamp - 1,
+                 "data": {"s": "BTCUSDT", "u": uid, "seq": uid,
+                          "b": [["99", "5"]], "a": [["100", "7"]]}}
+                for stamp, uid in ((close - 2, 1), (close - 1, 2))
+            ]
+            raw = ("\n".join(json.dumps(frame) for frame in frames) + "\n").encode()
+            path.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+            replay = HistoricalExecutionFlowReplay(
+                iter_pinned_orderbook_events(
+                    path, symbol="BTCUSDT", depth=200, sha256=sha,
+                    end_exclusive_ms=close,
+                ), end_ms=close + 60_000,
+            )
+            with ConnectedSimulationRobot(session, tick_size=D("0.01"), terms=terms()) as robot:
+                robot.arm_historical_paper_auto()
+                self.assertIsNone(robot.historical_simulation_protection_health())
+                self.assertFalse(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                replay.begin_before_admission(robot)
+                try:
+                    replay.advance_before(close - 1)
+                    self.assertIsNone(robot.historical_simulation_protection_health())
+                    replay.advance_before(close)
+                    self.assertIs(robot.historical_simulation_protection_health(), True)
+                    self.assertTrue(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                    self.assertFalse(robot._simulation_entry_coverage_ready("ETHUSDT"))
+
+                    with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                               return_value=formation()):
+                        session.step(candle(31))
+                    observation = session.ikigai_scanner.observations[-1]
+                    robot.prepare_candidate(observation, source_only=True)
+                    decision = robot.decide_staged_box_paper_auto()
+                    self.assertIsNotNone(decision)
+                    # The other native Admission/risk checks remain authoritative.
+                    self.assertNotEqual(decision.result.reason_code, "PROTECTION_HEALTH_UNKNOWN")
+                    self.assertFalse(session.exchange.events)
+                    self.assertFalse(session.account.fills)
+
+                    with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                               return_value=None):
+                        session.step(candle(32))
+                    self.assertIs(robot.historical_simulation_protection_health(), False)
+                    self.assertFalse(robot._simulation_entry_coverage_ready("BTCUSDT"))
+                finally:
+                    replay.close()
+
     def test_historical_l2_precedes_closed_scanner_m1_and_native_book_is_original(self):
         session = VirtualReplaySession(
             simulation_run_id="causal_native_book", symbol="BTCUSDT",

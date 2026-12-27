@@ -47,6 +47,9 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         robot._historical_protection_ingress = HistoricalProtectionIngress(
             robot.virtual_clock_ms, ordered_quotes=True,
         )
+        robot._historical_owner_book = None
+        robot._historical_owner_generation = None
+        robot._historical_owner_contiguous = False
         sequence = []
         robot.after_historical_events = MagicMock(
             side_effect=lambda fills, events, drive: sequence.append(
@@ -112,6 +115,9 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         robot._historical_protection_ingress = HistoricalProtectionIngress(
             robot.virtual_clock_ms, ordered_quotes=True,
         )
+        robot._historical_owner_book = None
+        robot._historical_owner_generation = None
+        robot._historical_owner_contiguous = False
         robot.order_ownership = MagicMock(
             return_value={"entry": ("candidate", "ENTRY")},
         )

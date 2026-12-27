@@ -4,7 +4,9 @@ from collections import deque
 
 from terminal.market_data.impulse_observation import PublicTradeObservation
 from research.simulator_v2.causal_timeline import MarketEvent
-from research.simulator_v2.historical_orderbook import HistoricalBybitOrderBook
+from research.simulator_v2.historical_orderbook import (
+    HistoricalBybitOrderBook, pinned_l2_source_sha256,
+)
 
 
 class CausalIngress:
@@ -20,6 +22,7 @@ class CausalIngress:
         self._epoch = 0
         self._reconstructor = HistoricalBybitOrderBook(symbol=symbol, depth=200)
         self._state = None
+        self._book_source_sha256 = None
         self._failed = False
         self._lease = None
         self._acks = {}
@@ -42,6 +45,18 @@ class CausalIngress:
     def current_book_generation(self) -> int:
         """Modeled subscription generation of the current reconstructed state."""
         return self._epoch
+
+    @property
+    def continuity_failed(self) -> bool:
+        return self._failed
+
+    @property
+    def current_pinned_book_sha256(self) -> str | None:
+        """All reconstructed frames in this generation came from one pinned file.
+
+        This does not certify exchange capture completeness or live receipt time.
+        """
+        return None if self._failed else self._book_source_sha256
 
     def advance_decision_cut(self, cut_ms: int) -> None:
         """Advance to the first provable integer cut after one complete ms bucket."""
@@ -69,11 +84,17 @@ class CausalIngress:
                 if len(state.bids) > 200 or len(state.asks) > 200:
                     raise ValueError("historical L200 depth exceeded")
                 self._state = state
+                source = pinned_l2_source_sha256(event)
                 if row["type"] == "snapshot":
                     self._book.clear()
                     self._epoch += 1
+                    self._book_source_sha256 = source
                 elif row["type"] != "delta" or not self._book:
                     raise ValueError("missing book baseline")
+                elif source != self._book_source_sha256:
+                    # An unpinned or foreign delta invalidates provenance until
+                    # the next actual pinned snapshot, not just the next delta.
+                    self._book_source_sha256 = None
                 self._book.append((event.available_ms, row))
                 if self._lease is not None and self._lease_book:
                     if row["type"] == "snapshot":

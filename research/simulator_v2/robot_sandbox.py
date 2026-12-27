@@ -40,6 +40,7 @@ from terminal.application.box_protection_finalizer import (
 )
 from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
 from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
+from terminal.application.robot_protection_health import make_autopilot_protection_health
 from terminal.application.robot_protection_owner import (
     evaluate_account_protection_crossing, dispatch_account_protection_obligation,
     attest_account_wedge_partial_for_protection, finalize_account_protection_obligation,
@@ -53,6 +54,9 @@ from terminal.domain.models import (
 from terminal.exchange.events import InstrumentSnapshot
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
 from terminal.persistence.sqlite_store import ImmutableExecutionConflict, PositionProjectionUpdate, SQLiteStore
+
+
+SIMULATION_ENTRY_BOOK_MAX_AGE_MS = 2000
 
 
 class SimulationExecutionNotConnected(RuntimeError):
@@ -356,6 +360,9 @@ class ConnectedSimulationRobot:
         self._historical_event_clock_ms: int | None = None
         self._historical_cancel_event_index = 0
         self._historical_quote_owner_observed = False
+        self._historical_owner_book = None
+        self._historical_owner_generation = None
+        self._historical_owner_contiguous = False
         self._historical_protection_ingress = HistoricalProtectionIngress(
             self.virtual_clock_ms, ordered_quotes=True,
         )
@@ -387,7 +394,7 @@ class ConnectedSimulationRobot:
             get_market_book=self.market_book,
             market_preflight=self.market_preflight,
             submit_market=self.submit_market,
-            arm_entry_coverage=lambda symbol: symbol == self.session.account.symbol,
+            arm_entry_coverage=self._simulation_entry_coverage_ready,
             release_entry_coverage=lambda _symbol: None,
             incident_dir=Path(self._temporary.name) / "incidents",
         )
@@ -408,10 +415,66 @@ class ConnectedSimulationRobot:
         self._require_open()
         return self._historical_protection_ingress.protection_ingress_recent(window_s)
 
+    def _simulation_entry_coverage_ready(self, symbol: str) -> bool:
+        if symbol != self.session.account.symbol:
+            return False
+        mode = self._store.get_robot_autopilot_state(self.account_id)
+        if mode is not None and mode.mode == "PAPER_AUTO":
+            # The newly enabled historical automatic route must not use the
+            # old explicit execution-only symbol acknowledgement.
+            return self.historical_simulation_protection_health() is True
+        return True
+
+    def _historical_coverage_status(self) -> bool | None:
+        """Prove bounded modeled feed coverage for a new, flat SIMULATION arrival.
+
+        No live receipt or archive capture-completeness claim. Occupied accounts
+        require a separate continuity/recovery proof; never admit through them.
+        """
+        self._require_open()
+        source = self._causal_ingress
+        venue = self.session.exchange
+        if self._historical_protection_ingress.continuity_failed:
+            return False
+        if source is not None and source.continuity_failed:
+            return False
+        if (source is None or not venue.account_quote_protection_enabled
+                or source.current_pinned_book_sha256 is None):
+            return None
+        book = source.current_book_state
+        if (book is None or book != self._historical_owner_book
+                or book != venue._l2_book
+                or source.current_book_generation != self._historical_owner_generation
+                or not self._historical_owner_contiguous):
+            return None
+        age = self.virtual_clock_ms() - book.available_at_ms
+        if not 0 <= age <= SIMULATION_ENTRY_BOOK_MAX_AGE_MS:
+            return False
+        if (self.robot_protection_coverage_roles()
+                or venue.pending is not None or venue.active_protection is not None
+                or venue.robot_limits or venue.robot_markets or venue.robot_stop is not None):
+            return None
+        if self.session.account.snapshot(
+            as_of_ms=self.virtual_clock_ms(), mark_price=book.best_bid[0],
+        ).position_quantity != 0:
+            return None
+        return True
+
+    def historical_simulation_protection_health(self) -> bool | None:
+        """Use the PAPER health policy on the private replay source and owner."""
+        coverage = SimpleNamespace(
+            is_healthy=self._historical_coverage_status,
+            health=lambda: {
+                "covered_symbols": (self.session.account.symbol,),
+                "armed_symbols": (),
+            },
+        )
+        return make_autopilot_protection_health(coverage, self)()
+
     def observe_historical_protection_book(self, state: BookState, *, source_generation: int):
         """Native quote latch/resume; execution requires explicit venue opt-in.
 
-        Modeled replay provenance is not live coverage or Admission evidence.
+        A direct quote observation alone is not a coverage or Admission proof.
         Without the opt-in the audit retains TRIGGERED obligations only.
         """
         self._require_open()
@@ -1008,16 +1071,14 @@ class ConnectedSimulationRobot:
                 or source.status != "BOX_PLAN_ONLY"
                 or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"):
             raise SimulationExecutionNotConnected("historical Box source unproven")
-        # A caller-supplied callback has no connection to the production
-        # coverage manager or its recent owner-ingress metrics.  In particular
-        # lambda: True must never authorize a historical admission. Until an
-        # independent, verified simulation ingress/coverage adapter exists,
-        # the canonical PAPER_AUTO policy receives UNKNOWN.
+        # No caller-supplied health callback may authorize an arrival.
+        # The isolated, hash-pinned replay and actual owner-delivery proof are
+        # evaluated by the same health gate as PAPER, not by a synthetic ALLOW.
         if protection_healthy is not None:
             raise SimulationExecutionNotConnected(
                 "historical protection witness unavailable; arbitrary callback refused"
             )
-        health = lambda: None
+        health = self.historical_simulation_protection_health
         prepared = prepare_arrival_portfolio(
             self._store_path, self.account_id, source=SOURCE_BOX_PLAN,
             candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
@@ -1284,9 +1345,9 @@ class ConnectedSimulationRobot:
                 get_receipt=observer.get_pinned_box_recent,
                 get_book=self.market_book,
                 instrument=instrument,
-                coverage_ready=lambda symbol: symbol == self.session.account.symbol,
+                coverage_ready=self._simulation_entry_coverage_ready,
                 clock_ms=self.virtual_clock_ms,
-                max_book_age_ms=2000,
+                max_book_age_ms=SIMULATION_ENTRY_BOOK_MAX_AGE_MS,
                 risk_reader=self._simulation_impulse_risk,
                 rejection=reasons,
             )
@@ -1352,7 +1413,7 @@ class ConnectedSimulationRobot:
             committed = self._commit_simulation_wedge(
                 record, ready_epoch, instrument=self._instrument,
                 get_pinned_receipt=observer.get_pinned_wedge_recent,
-                coverage_ready=lambda symbol: symbol == self.session.account.symbol,
+                coverage_ready=self._simulation_entry_coverage_ready,
                 rejection=reasons,
             )
             if committed is None:
@@ -1965,6 +2026,15 @@ class ConnectedSimulationRobot:
             process_owner_boundary,
         )
         ingress.drain()
+        previous = self._historical_owner_book
+        self._historical_owner_contiguous = (
+            previous is not None
+            and self._historical_owner_generation == source_generation
+            and previous.update_id + 1 == state.update_id
+            and previous.sequence < state.sequence
+        )
+        self._historical_owner_book = state
+        self._historical_owner_generation = source_generation
         return result[0]
 
     def after_historical_events(self, fills: tuple, events: tuple, *, drive: bool = True) -> None:

@@ -36,8 +36,11 @@ def make_autopilot_protection_health(
 
     def provider():
         try:
-            if not coverage.is_healthy():
+            coverage_status = coverage.is_healthy()
+            if coverage_status is False:
                 return False
+            if coverage_status is not True:
+                return None
             read = getattr(runtime, "protection_ingress_recent", None)
             metrics = read(window_s) if callable(read) else None
             if not isinstance(metrics, Mapping):

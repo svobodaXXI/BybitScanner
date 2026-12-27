@@ -67,10 +67,10 @@ class HistoricalProtectionIngress:
             if previous is not None and (
                 event_id[0] != previous[0] or event_id[1] < previous[1]
                 or (event_id[1] == previous[1]
-                    and (event_id[2] <= previous[2] or event_id[3] <= previous[3]))
+                    and (event_id[2] <= previous[2] or event_id[3] != previous[3] + 1))
             ):
                 self._failed = True
-                raise RuntimeError("historical protection duplicate or reversed quote")
+                raise RuntimeError("historical protection duplicate or reversed quote or missing update")
             self._last_quote = event_id
         else:
             if not isinstance(event_id, str) or not event_id:

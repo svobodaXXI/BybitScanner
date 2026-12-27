@@ -92,6 +92,14 @@ class HistoricalProtectionIngressTests(unittest.TestCase):
             ingress.enqueue(("BTCUSDT", 1, 11, 9), lambda: None)
         self.assertTrue(ingress.continuity_failed)
 
+    def test_ordered_quotes_fence_missing_owner_update(self):
+        ingress = HistoricalProtectionIngress(lambda: self.now[0], ordered_quotes=True)
+        ingress.enqueue(("BTCUSDT", 1, 10, 10), lambda: None)
+        ingress.drain()
+        with self.assertRaisesRegex(RuntimeError, "missing update"):
+            ingress.enqueue(("BTCUSDT", 1, 12, 12), lambda: None)
+        self.assertTrue(ingress.continuity_failed)
+
     def test_native_gate_uses_real_ingress_metrics_but_requires_coverage(self):
         # Synthetic coverage is deliberately restricted to this policy test.
         class Coverage:
