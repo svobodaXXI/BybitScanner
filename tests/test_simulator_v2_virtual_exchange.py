@@ -434,6 +434,28 @@ class VirtualExchangeTests(unittest.TestCase):
             ), D("101"),
         )
 
+    def test_native_residual_protection_refuses_exhausted_side(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("1")),), ((D("101"), D("2")),))
+        exchange.on_historical_book(first)
+        exchange.submit_robot_market(
+            MarketRequest("native-exhausted-long", "BUY", D("2")),
+            submitted_at_ms=stamp,
+        )
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 1)
+        self.assertIsNone(exchange.preview_native_residual_protection(
+            book=current, side="SELL", quantity=D("2"),
+        ))
+        self.assertEqual(len(exchange.account.fills), 1)
+
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
             with self.subTest(side=side):
