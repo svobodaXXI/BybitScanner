@@ -23,14 +23,14 @@ class QuoteRefusalEvidenceTests(unittest.TestCase):
         self.assertEqual(len(handlers), 2)
         for handler in handlers:
             module = ast.fix_missing_locations(ast.Module(body=[
-                ast.Try(
+                ast.FunctionDef(name="invoke", args=ast.arguments(posonlyargs=[], args=[], vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[]), body=[ast.Try(
                     body=[ast.Raise(exc=ast.Call(
                         func=ast.Name(id="RobotEntryLimitError", ctx=ast.Load()),
                         args=[ast.Constant(value="fresh executable two-sided book is not proven")],
                         keywords=[],
                     ), cause=None)],
                     handlers=[handler], orelse=[], finalbody=[],
-                )
+                )], decorator_list=[])
             ], type_ignores=[]))
             rejection = []
             namespace = {
@@ -42,6 +42,7 @@ class QuoteRefusalEvidenceTests(unittest.TestCase):
             }
             with patch.object(logging.getLogger("terminal.application.robot_admission"), "info") as info:
                 exec(compile(module, str(source), "exec"), namespace)
+                namespace["invoke"]()
             self.assertEqual(rejection, ["COMMIT_RESERVATION_QUOTE_UNPROVEN"])
             info.assert_called_once()
             self.assertIn("fresh executable two-sided book is not proven", info.call_args.args)
