@@ -340,6 +340,29 @@ class VirtualExchangeTests(unittest.TestCase):
             residual, ((D("102"), D("2")),)), ())
         self.assertEqual(levels, ((D("100"), D("1")), (D("102"), D("3"))))
 
+    def test_native_book_records_residual_after_multiple_orders(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("3")),))
+        exchange.on_historical_book(first)
+        exchange.submit_robot_market(
+            MarketRequest("native-depth-a", "BUY", D("1")), submitted_at_ms=stamp)
+        exchange.submit_robot_market(
+            MarketRequest("native-depth-b", "BUY", D("1")), submitted_at_ms=stamp)
+        current = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                            first.bids, first.asks)
+        exchange.on_historical_book(current)
+        self.assertEqual(len(exchange.account.fills), 2)
+        original, residual = exchange._native_l2_residual
+        self.assertEqual(original, current)
+        self.assertEqual(residual["BUY"], ((D("101"), D("1")),))
+        self.assertEqual(residual["SELL"], first.bids)
+        self.assertEqual(current.asks, ((D("101"), D("3")),))
+
     def test_historical_market_protection_preview_both_sides(self):
         for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
             with self.subTest(side=side):
