@@ -89,6 +89,12 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_wedge_native_quote_owner_latches_and_resumes_without_execution(self):
         self._verify_wedge_lifecycle("QUOTE_OWNER_STOP")
 
+    def test_wedge_native_quote_stop_executes_after_depth_recovers(self):
+        self._verify_wedge_lifecycle("QUOTE_EXEC_STOP")
+
+    def test_wedge_native_quote_take_executes_partial_entry_lot(self):
+        self._verify_wedge_lifecycle("QUOTE_EXEC_TAKE", partial=True)
+
     def test_wedge_simulation_take_lifecycle(self):
         self._verify_wedge_lifecycle("TAKE")
 
@@ -275,6 +281,8 @@ class NativeRobotSandboxTests(unittest.TestCase):
             execution_mode="HISTORICAL_L2",
             ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
         )
+        if exit_kind.startswith("QUOTE_EXEC_"):
+            session.exchange.enable_account_quote_protection()
         instrument = _instrument(raw.symbol.value)
         risk_terms = replace_fields(
             terms(), tick_size=instrument.tick_size,
@@ -485,6 +493,73 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(trade.entry_path, "LIMIT")
             print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
             from research.simulator_v2.virtual_exchange import TakerPrint
+
+            if exit_kind.startswith("QUOTE_EXEC_"):
+                from terminal.domain.models import ExecutionDedupKey
+                leg = exit_kind.removeprefix("QUOTE_EXEC_")
+                trigger = D(intent["stop_price"] if leg == "STOP" else intent["take_price"])
+                crossed = trigger - D("0.1") if leg == "STOP" else trigger + D("0.1")
+                # A qualifying last-price print cannot own the close in quote mode.
+                self.assertIsNone(venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "external-owner-print", fill_ms + 1,
+                    "Sell" if leg == "STOP" else "Buy", crossed, fill.quantity,
+                )))
+                self.assertEqual(session.account.fills, (fill,))
+
+                def observe(stamp, uid, bid, depth, extra=False):
+                    bids = [[str(bid), str(depth)]]
+                    if extra:
+                        bids.append([str(bid - D("0.1")), str(fill.quantity * 2)])
+                    ingress.publish(MarketEvent(stamp * 10, "L2", {
+                        "topic": "orderbook.200." + raw.symbol.value,
+                        "type": "snapshot", "ts": stamp, "cts": stamp,
+                        "data": {"s": raw.symbol.value, "u": uid, "seq": uid,
+                                 "b": bids, "a": [[str(bid + D("0.1")), "1000"]]},
+                    }))
+                    state = ingress.current_book_state
+                    self.assertIsNone(venue.on_historical_book(state))
+                    return robot.observe_historical_protection_book(
+                        state, source_generation=ingress.current_book_generation,
+                    )
+
+                first = observe(fill_ms + 10, 2, crossed, fill.quantity / 2)
+                self.assertEqual(first.status, "DISPATCHING")
+                self.assertEqual(first.winning_leg, leg)
+                self.assertEqual(session.account.fills, (fill,))
+                self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
+                retreat = trigger + D("0.1") if leg == "STOP" else trigger - D("0.1")
+                resolved = observe(fill_ms + 20, 3, retreat, fill.quantity / 2, extra=True)
+                self.assertEqual(resolved.status, "RESOLVED")
+                self.assertEqual(resolved.order_id, first.order_id)
+                self.assertEqual(resolved.exec_id, first.exec_id)
+                self.assertEqual(resolved.winning_leg, leg)
+                exit_fill = session.account.fills[-1]
+                self.assertEqual(len(session.account.fills), 2)
+                self.assertEqual(exit_fill.quantity, fill.quantity)
+                self.assertEqual(exit_fill.price, retreat - D("0.05"))
+                execution = robot._store.get_execution(ExecutionDedupKey(
+                    robot.account_id, Category.LINEAR, first.exec_id,
+                ))
+                self.assertEqual(execution.order_id, first.order_id)
+                self.assertEqual(execution.price.value, exit_fill.price)
+                closed = robot._store.get_robot_trade(trade.trade_id)
+                self.assertEqual(closed.exit_reason, leg)
+                self.assertEqual(closed.fees_costs_usdt, fill.fee + exit_fill.fee)
+                self.assertEqual(robot._store.get_robot_candidate(saved.candidate_id).status, "CLOSED")
+                self.assertEqual(robot.robot_protection_coverage_roles(), {})
+                self.assertEqual(session.account.snapshot(
+                    as_of_ms=fill_ms + 20, mark_price=retreat,
+                ).position_quantity, D("0"))
+                # Re-submission under the stable identity returns the same
+                # receipt even after depth consumption, never an extra fill.
+                self.assertEqual(venue.execute_account_protection_close(
+                    order_id=first.order_id.value, exec_id=first.exec_id.value,
+                    side="SELL", quantity=fill.quantity, book=ingress.current_book_state,
+                ), exit_fill)
+                self.assertEqual(len(session.account.fills), 2)
+                self.assertIsNone(observe(fill_ms + 30, 4, retreat, fill.quantity))
+                self.assertEqual(len(session.account.fills), 2)
+                return
 
             if exit_kind == "QUOTE_OWNER_STOP":
                 stop = D(intent["stop_price"])

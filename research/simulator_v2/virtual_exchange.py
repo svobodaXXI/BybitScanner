@@ -23,6 +23,7 @@ Robot owns entry eligibility and price policy; exchange owns fill assumptions.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from decimal import Decimal
 
 from research.historical_market_replay import Candle
@@ -215,6 +216,90 @@ class VirtualExchange:
         self._robot_limits: dict[str, tuple[RobotLimitRequest, int]] = {}
         self._robot_markets: dict[str, tuple[MarketRequest, int]] = {}
         self._robot_stop: RobotStopRequest | None = None
+        self._account_quote_protection = False
+        self._account_quote_closes: dict[str, tuple[str, VirtualFill]] = {}
+
+    @property
+    def account_quote_protection_enabled(self) -> bool:
+        return self._account_quote_protection
+
+    def enable_account_quote_protection(self) -> None:
+        """Select external account-owner protection before any orders or fills."""
+        if (self.execution_mode != "HISTORICAL_L2" or self._events
+                or self.account.fills or self.pending is not None
+                or self._robot_stop is not None or self._active_protection is not None):
+            raise ValueError("quote protection mode must precede venue orders")
+        self._account_quote_protection = True
+
+    def execute_account_protection_close(
+        self, *, order_id: str, exec_id: str, side: str, quantity: Decimal,
+        book: BookState,
+    ) -> VirtualFill:
+        """Synchronous full reduce-only MARKET, authorized by the account owner.
+
+        Replay by immutable identity returns its original receipt, not another
+        sweep. This initial port refuses concurrent venue orders and same-event
+        reuse of entry depth; the owner must reconcile those first.
+        """
+        if not self._account_quote_protection:
+            raise ValueError("external quote protection mode is not enabled")
+        MarketRequest(order_id, side, quantity)
+        if not isinstance(exec_id, str) or not IDENTITY.fullmatch(exec_id):
+            raise ValueError("invalid protection execution identity")
+        prior = self._account_quote_closes.get(order_id)
+        if prior is not None:
+            if (prior[0] != exec_id or prior[1].side != side
+                    or prior[1].quantity != quantity):
+                raise ValueError("protection execution identity conflict")
+            return prior[1]
+        if (order_id in self._seen_order_ids
+                or any(identity == exec_id for identity, _ in self._account_quote_closes.values())):
+            raise ValueError("protection execution identity already used")
+        if (not isinstance(book, BookState) or book != self._l2_book
+                or book.symbol != self.account.symbol
+                or self._l2_event_kind != "BOOK" or self._l2_event_at_ms != book.available_at_ms
+                or not book.bids or not book.asks
+                or self.pending is not None or self._l2_pending_stop is not None
+                or self._l2_pending_native_stop is not None
+                or not self.account.fills
+                or self.account.fills[-1].virtual_time_ms >= book.available_at_ms):
+            raise ValueError("current unused quote and reconciled orders required")
+        position = self.account.snapshot(
+            as_of_ms=book.available_at_ms, mark_price=book.best_bid[0],
+        ).position_quantity
+        if not position or quantity != abs(position) or (
+            side != ("SELL" if position > 0 else "BUY")
+        ):
+            raise ValueError("protection close must exactly reduce current exposure")
+        plan = self._l2_sweep_plan(
+            side=side, quantity=quantity, limit_price=None, allow_unfilled_stop=True,
+        )
+        if plan is None:
+            raise ValueError("protection close has insufficient historical depth")
+        levels = book.bids if side == "SELL" else book.asks
+        residual = self._l2_remaining_levels(levels, plan[1])
+        receipt = self._l2_receipt(
+            "quote-" + hashlib.sha256(exec_id.encode()).hexdigest(),
+            event_at_ms=book.available_at_ms, side=side, quantity=quantity,
+            price=plan[0], fee_rate=self.taker_fee_rate, suffix="_fill",
+        )
+        # Full exhaustion invalidates this snapshot for further admissions.
+        remaining_book = BookState(
+            book.symbol, book.available_at_ms, book.engine_at_ms,
+            book.update_id, book.sequence,
+            residual if side == "SELL" else book.bids,
+            residual if side == "BUY" else book.asks,
+        ) if residual else None
+        self.account.append(receipt)
+        self._account_quote_closes[order_id] = (exec_id, receipt)
+        self._seen_order_ids.add(order_id)
+        self._active_protection = None
+        self._robot_stop = None
+        self._l2_book = remaining_book
+        self._events.append(OrderEvent(
+            order_id, "PROTECTION_FILLED", book.available_at_ms, order_type="MARKET",
+        ))
+        return receipt
 
     @property
     def virtual_time_ms(self) -> int | None:
@@ -878,6 +963,8 @@ class VirtualExchange:
                 or len({trade.trade_id for trade in trades}) != len(trades)):
             raise ValueError("invalid original mixed-millisecond L2/taker events")
         self._require_l2_event(stamp, kind="BOOK")
+        if self._account_quote_protection:
+            raise ValueError("quote protection requires per-book owner delivery")
         if self._l2_pending_stop is not None:
             raise ValueError(f"same-ms L2/taker deferred STOP chronology unproven at {stamp}")
         native = (self._robot_limits or self._robot_markets
@@ -1470,6 +1557,16 @@ class VirtualExchange:
         if not isinstance(book, BookState) or book.symbol != self.account.symbol:
             raise ValueError("original same-symbol L2 book state required")
         self._require_l2_event(book.available_at_ms, kind="BOOK")
+        if self._account_quote_closes and book.available_at_ms <= max(
+            receipt.virtual_time_ms for _, receipt in self._account_quote_closes.values()
+        ):
+            raise ValueError("quote close depth cannot be republished")
+        if self._account_quote_protection and (self._robot_limits or self._robot_markets):
+            position = self.account.snapshot(
+                as_of_ms=book.available_at_ms, mark_price=book.best_bid[0],
+            ).position_quantity
+            if position:
+                raise ValueError("quote protection requires ordered concurrent venue work")
         self._expire_historical_entry(book.available_at_ms)
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None
                 or self._l2_pending_native_stop is not None):
@@ -1570,6 +1667,13 @@ class VirtualExchange:
             return self.on_historical_trade(trades[0])
         self._require_l2_event(stamp, kind="TRADE", submission_trades=trades)
         self._expire_historical_entry(stamp)
+        if self._account_quote_protection and (
+            self._active_protection is not None or self._robot_stop is not None
+            or self._robot_limits or self._robot_markets
+        ):
+            self._l2_event_at_ms = stamp
+            self._l2_event_kind = "TRADE"
+            return None
         if self._l2_book is None or stamp < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None
@@ -1679,6 +1783,13 @@ class VirtualExchange:
             raise ValueError("original same-symbol taker execution required")
         self._require_l2_event(trade.event_ms, kind="TRADE", submission_trades=(trade,))
         self._expire_historical_entry(trade.event_ms)
+        if self._account_quote_protection and (
+            self._active_protection is not None or self._robot_stop is not None
+            or self._robot_limits or self._robot_markets
+        ):
+            self._l2_event_at_ms = trade.event_ms
+            self._l2_event_kind = "TRADE"
+            return None
         if self._l2_book is None or trade.event_ms < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None

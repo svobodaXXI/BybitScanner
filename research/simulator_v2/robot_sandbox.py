@@ -39,7 +39,11 @@ from terminal.application.box_protection_finalizer import (
 )
 from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
 from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
-from terminal.application.robot_protection_owner import evaluate_account_protection_crossing
+from terminal.application.robot_protection_owner import (
+    evaluate_account_protection_crossing, dispatch_account_protection_obligation,
+    attest_account_wedge_partial_for_protection, finalize_account_protection_obligation,
+)
+from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
 from terminal.domain.models import (
     Category, Execution, ExecutionDedupKey, ExecutionId, Notional, OrderId,
     OrderSide, PositionKey, PositionSide, Price, Quantity, Symbol,
@@ -396,11 +400,10 @@ class ConnectedSimulationRobot:
         return robot_protection_coverage_roles(self._store, self.account_id)
 
     def observe_historical_protection_book(self, state: BookState, *, source_generation: int):
-        """Run native quote latch/resume on the private owner, with no close port.
+        """Native quote latch/resume; execution requires explicit venue opt-in.
 
-        The generation is modeled replay provenance, not live coverage evidence.
-        This observation path never authorizes Admission or a venue execution.
-        It may retain a TRIGGERED obligation but cannot claim a resolved close.
+        Modeled replay provenance is not live coverage or Admission evidence.
+        Without the opt-in the audit retains TRIGGERED obligations only.
         """
         self._require_open()
         if (
@@ -421,8 +424,7 @@ class ConnectedSimulationRobot:
                 raise SimulationExecutionNotConnected("historical quote source mismatch")
         elif state != self.session.exchange._l2_book:
             raise SimulationExecutionNotConnected("historical quote was not delivered to venue")
-        # From now on this owner is diagnostic only; the legacy trade-trigger
-        # settlement path cannot settle a quote-owner obligation.
+        # Legacy trade-trigger receipts cannot settle a quote-owner obligation.
         self._historical_quote_owner_observed = True
         book = NormalizedOrderBook(
             symbol=Symbol(state.symbol),
@@ -438,8 +440,58 @@ class ConnectedSimulationRobot:
             source_matching_engine_cts_ms=state.engine_at_ms,
         )
 
-        def preserve_without_execution(obligation, *, now_ms, recovery_book):
-            return obligation
+        venue = self.session.exchange
+
+        def dispatch(obligation, *, now_ms, recovery_book):
+            if not venue.account_quote_protection_enabled:
+                return obligation
+            # This vertical slice supports reconciled venue orders only.
+            # Do not cancel native ledger orders before concurrent venue work
+            # has its own ordered owner-delivery contract.
+            if venue.pending is not None:
+                return obligation
+
+            def validate_book(symbol, candidate):
+                if (candidate is None or candidate != book or symbol != book.symbol
+                        or state.available_at_ms != self.virtual_clock_ms()
+                        or venue._l2_book != state):
+                    raise SimulationExecutionNotConnected("current venue quote required")
+                return state.available_at_ms
+
+            def execute(*, trading_account_id, symbol, side, quantity,
+                        order_link_id, order_id, exec_id, book):
+                validate_book(symbol, book)
+                if (trading_account_id != self.account_id
+                        or order_link_id != obligation.obligation_id
+                        or order_id != obligation.order_id or exec_id != obligation.exec_id):
+                    raise SimulationExecutionNotConnected("foreign protection execution")
+                receipt = venue.execute_account_protection_close(
+                    order_id=order_id.value, exec_id=exec_id.value, side=side.name,
+                    quantity=quantity.value, book=state,
+                )
+                self._apply_fill(receipt, order_id.value, execution_id=exec_id)
+
+            def partial_reader(trade, **kwargs):
+                return attest_account_wedge_partial_for_protection(self._store, trade, **kwargs)
+
+            def finalize(record, trade, execution, *, now_ms):
+                snapshot = self.session.account.snapshot(
+                    as_of_ms=now_ms, mark_price=state.best_bid[0],
+                )
+                if snapshot.position_quantity != 0:
+                    raise SimulationExecutionNotConnected("virtual exposure is not flat")
+                return finalize_account_protection_obligation(
+                    self._store, record, trade, execution, now_ms=now_ms,
+                    entry_fees_reader=lambda row: robot_owned_entry_fees(self._store, row),
+                    partial_reader=partial_reader,
+                )
+
+            return dispatch_account_protection_obligation(
+                self._store, self.account_id, obligation, now_ms=now_ms,
+                recovery_book=recovery_book, streamed_book=lambda _: None,
+                market_executor=SimpleNamespace(validate_book=validate_book, execute=execute),
+                partial_reader=partial_reader, finalize=finalize,
+            )
 
         return evaluate_account_protection_crossing(
             self._store, self.account_id, state.symbol, book,
@@ -448,7 +500,7 @@ class ConnectedSimulationRobot:
             position_key_for_symbol=lambda value: PositionKey(
                 self.account_id, Category.LINEAR, Symbol(value), 0,
             ),
-            dispatch=preserve_without_execution,
+            dispatch=dispatch,
         )
 
     @property
@@ -1880,8 +1932,11 @@ class ConnectedSimulationRobot:
             )
         if not fills:
             return
-        if getattr(self, "_historical_quote_owner_observed", False):
-            raise SimulationExecutionNotConnected("quote-owner close port unavailable; legacy receipts refused")
+        if getattr(self, "_historical_quote_owner_observed", False) and (
+            not self.session.exchange.account_quote_protection_enabled
+            or any(event.kind not in ("FILLED", "PARTIALLY_FILLED") for event in events)
+        ):
+            raise SimulationExecutionNotConnected("quote-owner legacy exit receipts refused")
         owners = self.order_ownership()
         for fill, event in zip(fills, events):
             owner = owners.get(event.order_id)
