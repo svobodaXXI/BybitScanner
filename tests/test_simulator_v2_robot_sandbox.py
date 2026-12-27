@@ -529,7 +529,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     dispatch_account_protection_obligation,
                 )
                 from terminal.paper.executor import PaperMarketExecutor
-                from types import SimpleNamespace
                 clock = [fill_ms + 30]
                 validator = PaperMarketExecutor(
                     None, None, max_book_age_ms=1000, clock_ms=lambda: clock[0],
