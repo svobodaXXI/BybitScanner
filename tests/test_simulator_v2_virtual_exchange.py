@@ -380,6 +380,40 @@ class VirtualExchangeTests(unittest.TestCase):
                 first.bids, first.asks,
             ))
 
+    def test_native_market_cancel_requires_exact_delivered_book_cut(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        exchange.enable_account_quote_protection()
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("3")),), ((D("101"), D("3")),))
+        exchange.on_historical_book(first)
+        exchange.submit_robot_market(
+            MarketRequest("pending-native-market", "BUY", D("1")),
+            submitted_at_ms=stamp,
+        )
+        before = exchange.events
+        with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
+            exchange.reconcile_cancelled_robot_market(
+                "pending-native-market", cancelled_at_ms=stamp,
+            )
+        self.assertEqual(exchange.events, before)
+        self.assertEqual(len(exchange.robot_markets), 1)
+        with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
+            exchange.reconcile_cancelled_robot_market(
+                "foreign-market", cancelled_at_ms=stamp + 1,
+            )
+        next_book = BookState("BTCUSDT", stamp + 1, stamp + 1, 2, 2,
+                              first.bids, first.asks)
+        exchange.on_historical_book(next_book)
+        self.assertEqual(len(exchange.account.fills), 1)
+        with self.assertRaisesRegex(ValueError, "exact current L2 evidence"):
+            exchange.reconcile_cancelled_robot_market(
+                "pending-native-market", cancelled_at_ms=stamp + 1,
+            )
+
     def test_quote_owner_rejects_competing_native_stop_without_mutation(self):
         exchange = VirtualExchange(
             account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
