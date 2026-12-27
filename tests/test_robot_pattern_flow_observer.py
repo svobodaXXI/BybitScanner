@@ -4531,9 +4531,18 @@ class ObserverTests(unittest.TestCase):
                                  {symbol.value: "ENTRY_PENDING"})
                 self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
                     account, symbol)))
+                quote_witness = None
+                if wedge and prepared_dispatch:
+                    from tests.historical_wedge_paper_preflight import NextQuoteWitness
+                    quote_witness = NextQuoteWitness(
+                        record, committed, runtime.call(lambda owner:
+                            owner.store.get_paper_limit(order_id, account)), started.version)
+
                 def event(event_id, bid, ask):
                     clock[0] += 100
                     current_book[0] = book(bid, ask)
+                    if quote_witness is not None:
+                        quote_witness.observe(current_book[0])
                     return runtime.call(lambda owner: owner.process_robot_market_event(
                         symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
                 if target_before_fill:
@@ -4559,6 +4568,13 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(trade.direction, direction)
                 self.assertEqual(trade.entry_path, "LIMIT")
                 self.assertGreater(trade.entry_quantity, 0)
+                if quote_witness is not None:
+                    report = quote_witness.report()
+                    self.assertEqual(report["quotes"], 2)
+                    self.assertEqual(report["fenced"], 1)
+                    self.assertEqual(report["result"]["status"], "CONDITIONAL_MATCH")
+                    self.assertEqual(Decimal(report["result"]["quantity"]), trade.entry_quantity)
+                    self.assertEqual(Decimal(report["result"]["vwap"]), trade.average_entry)
                 key = PositionKey(account, Category.LINEAR, symbol, 0)
                 protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
                 self.assertIsNotNone(protection)
