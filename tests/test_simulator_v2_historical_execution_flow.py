@@ -349,6 +349,67 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
                          ["SUBMITTED", "FILLED", "PROTECTION_FILLED"])
         self.assertIn(("OWNER", 60002, 1), calls)
 
+    def test_fractional_trade_before_m1_close_is_delivered_before_commit(self):
+        """Real venue retains raw chronology; exact-boundary print is deferred."""
+        from decimal import Decimal as D
+        from research.historical_market_replay import Candle
+        from research.simulator_v2.virtual_account import VirtualAccount
+        from research.simulator_v2.virtual_exchange import VirtualExchange
+
+        account = VirtualAccount(
+            simulation_run_id="fractional-m1-boundary", symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        venue = VirtualExchange(account=account, execution_mode="HISTORICAL_L2")
+        venue.enable_account_quote_protection()
+        def minute(start):
+            return Candle(start_ms=start, interval_ms=60000, open=D("100"),
+                          high=D("101"), low=D("99"), close=D("100"), volume=D("10"))
+        venue.on_closed_minute(minute(0))
+        calls = []
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 60000,
+            session=SimpleNamespace(exchange=venue, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        robot.after_historical_book_with_protection = (
+            lambda *args, **kwargs: calls.append(("OWNER",)))
+        book = MarketEvent(1199990, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 119999, "cts": 119998,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["101", "2"]]},
+        })
+        def trade(tick, trade_id):
+            return MarketEvent(tick, "TRADE", {
+                "timestamp": str(D(tick) / 10000), "symbol": "BTCUSDT",
+                "trdMatchID": trade_id, "price": "100",
+                "size": "1", "side": "Buy",
+            })
+
+        fractional = trade(1199999, "before-close")
+        exact = trade(1200000, "at-close")
+        self.assertEqual(fractional.available_ms, 120000)
+        self.assertEqual(exact.available_ms, 120000)
+        replay = HistoricalExecutionFlowReplay((book, fractional, exact), end_ms=120001)
+        replay.begin(robot, SimpleNamespace(symbol="BTCUSDT"))
+        try:
+            replay.advance_before(120000)
+            self.assertEqual(replay.processed, 2)
+            self.assertEqual(calls, [
+                ("INGEST", "L2"), ("OWNER",), ("INGEST", "TRADE"),
+                ("DECIDE", 120000),
+            ])
+            venue.on_closed_minute(minute(60000))
+            replay.advance_before(120001)
+            self.assertEqual(replay.processed, 3)
+            self.assertEqual(calls[-2:], [("INGEST", "TRADE"), ("DECIDE", 120001)])
+            self.assertEqual(account.fills, ())
+        finally:
+            replay.close()
+
     def test_rejects_non_boolean_decision_retention(self):
         with self.assertRaisesRegex(TypeError, "retain_decisions"):
             HistoricalExecutionFlowReplay((), end_ms=2000, retain_decisions=0)

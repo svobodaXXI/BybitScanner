@@ -193,7 +193,11 @@ class HistoricalExecutionFlowReplay:
                 bucket = self._next_bucket()
             if bucket is None:
                 return
-            if max(event.available_ms for event in bucket) >= boundary:
+            # A fractional event just before an M1 close has ceil availability
+            # equal to the close, not later. Deliver the entire earlier raw-ms
+            # bucket before committing that M1; its decision cut is the close.
+            # Exact-boundary market events still belong to the next interval.
+            if bucket[0].tick // 10 >= boundary:
                 self._pending_bucket = bucket
                 return
             if all(event.tick < self._start * 10 for event in bucket):

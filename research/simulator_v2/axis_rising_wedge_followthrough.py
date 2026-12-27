@@ -259,6 +259,19 @@ def main():
                             if current != previous:
                                 print("STATE", candle.end_ms, current, flush=True)
                                 previous = current
+                                if row.status == "CLOSED":
+                                    print("CLOSED_ROBOT_TRADES", tuple(
+                                        trade for trade in robot._store.load_robot_trades_with_events_since(
+                                            robot.account_id, target_ms,
+                                        ) if trade.candidate_id == candidate.candidate_id
+                                    ), flush=True)
+                                    print("CLOSED_POSITION", session.account.snapshot(
+                                        as_of_ms=session.virtual_time_ms,
+                                    ), flush=True)
+                                    print("CLOSED_FILLS", session.account.fills, flush=True)
+                                    if args.quote_owner:
+                                        print("CLOSED_COVERAGE_ROLES",
+                                              robot.robot_protection_coverage_roles(), flush=True)
                             # Small, durable progress receipt if the host stops early.
                             # Read-only diagnostics: no changes to event ordering,
                             # orders, Robot decisions, or replay lifecycle.
