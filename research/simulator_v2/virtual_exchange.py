@@ -264,8 +264,19 @@ class VirtualExchange:
                 or self.pending is not None or self._l2_pending_stop is not None
                 or self._l2_pending_native_stop is not None
                 or not self.account.fills
-                or self.account.fills[-1].virtual_time_ms >= book.available_at_ms):
+                or self.account.fills[-1].virtual_time_ms > book.available_at_ms):
             raise ValueError("current unused quote and reconciled orders required")
+        same_book_fill = (
+            self.account.fills[-1].virtual_time_ms == book.available_at_ms
+        )
+        if same_book_fill:
+            # Same-book native receipts may have consumed the visible quote.
+            # Only the exact committed residual is eligible for a full close.
+            remaining_depth = self.native_l2_residual_for_book(book)
+        else:
+            remaining_depth = {
+                "BUY": book.asks, "SELL": book.bids,
+            }
         position = self.account.snapshot(
             as_of_ms=book.available_at_ms, mark_price=book.best_bid[0],
         ).position_quantity
@@ -275,11 +286,11 @@ class VirtualExchange:
             raise ValueError("protection close must exactly reduce current exposure")
         plan = self._l2_sweep_plan(
             side=side, quantity=quantity, limit_price=None, allow_unfilled_stop=True,
+            remaining_levels=remaining_depth[side],
         )
         if plan is None:
             raise ValueError("protection close has insufficient historical depth")
-        levels = book.bids if side == "SELL" else book.asks
-        residual = self._l2_remaining_levels(levels, plan[1])
+        residual = self._l2_remaining_levels(remaining_depth[side], plan[1])
         receipt = self._l2_receipt(
             "quote-" + hashlib.sha256(exec_id.encode()).hexdigest(),
             event_at_ms=book.available_at_ms, side=side, quantity=quantity,
