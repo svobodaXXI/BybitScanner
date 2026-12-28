@@ -1,0 +1,26 @@
+# CR-HISTORICAL-PAPER-ENTRY-PARITY-001
+
+Status: PROPOSED — owner approval required for changes to historical execution semantics. Audit-only regression is in scope of the owner request on 2026-12-28. No runtime, merge, release, LIVE, VPS or MIRROR authority.
+
+## Defect and evidence
+
+Baseline e76ec0ef. Prior systemic source audit and archive receipts:
+- [Shared and divergent paths](https://github.com/svobodaXXI/BybitScanner/pull/1848#issuecomment-8136427353).
+- [Original Falling archive](https://github.com/svobodaXXI/BybitScanner/pull/1848#issuecomment-8136664082) and [independent quote-matcher check](https://github.com/svobodaXXI/BybitScanner/pull/1848#issuecomment-8136748973).
+- Rising AXIS 2026-10-24 21:50 UTC: SIMULATION 38/179 SELL @0.2793 at decision; 49 following eligible quote checks, no conditional PAPER liquidity before original expiry. Historical positive is not a PAPER positive.
+- Falling AXIS 2026-10-28 08:15 UTC: conditional 224 BUY @0.2232 +498ms; strict crossing passed; real owner, source continuity and independent REST not established.
+
+## Proposed repair, ordered
+
+1. Retain the current trading contract as authority. Supersede the SIMULATION-only relaxed first-print chronology in CR-WEDGE-SIMULATION-CROSSING-001 for parity runs: use strict confirming book after last outside print. Existing research-only results are not acceptance evidence.
+2. Native Wedge/BOX historical entry must use the existing PAPER event/clock fences and canonical terminal.paper.matching.match_limit_order. Queue eligible received L2 events after the durable order decision/arm; no same-decision snapshot execution, no print-through inferred entry, no full-quantity-only fallback. Match the first eligible quote, partial remainder cancel through native ownership, retain exact original expiry and no synthetic liquidity. Reuse rather than write an alternative matcher. Keep risk, protection, price/geometry and source checks unchanged. Confirm BOX 1000ms freshness parity; no loosening of PAPER.
+3. Drive the existing serialized PAPER owner on an isolated temporary database, through canonical Admission, dispatch, order and protection, with the same bounded archived market facts and explicit modeled external inputs and command timing. Never grant live source authority to an archive. Audit source selection, continuity, independent REST and multi-instrument portfolio separately; missing evidence remains unproven.
+4. Acceptance: compare single exact order, timestamps, requested/filled quantity, price, cancellation/expiry, protection and terminal position across both paths; reproducible positive and negative cases, partial/cancel, delayed arm, stale source, STOP and TAKE, no unowned exposure. No trade if conditions cannot be met. Run addressed regression tests and full acceptance CI; original PC archives required for historical gate. No staged rollout until separate owner authorization and evidence.
+
+## Reuse First
+
+NautilusTrader LGPL-3.0, reference only (no copied source/dependencies): exchange.rs blob 6df3aefa26601d1ba7fca7d7e1eacdb91b1e249b generate_inflight_command / test_inflight_command_matches_settlement_scope; execution matching tests blob ebb2215dd88ce8d5a934518959c59dd331fa9717 test_l2_historical_book_order_lifecycle and test_l2_custom_book_limit_waits_for_replenishment. Reuse the timestamped command + common execution engine pattern, not upstream same-time execution/resting-remainder policies where they conflict with local PAPER.
+
+## Current audit patch
+
+Extends the existing historical Wedge preflight, not a second engine: actual immutable SIMULATION fill receipts versus first conditional canonical quote match, explicit divergence even when a historical order filled on a different quote. Modeled-only source and chronology flags unchanged. No production code change. This comparison alone is not full end-to-end parity.
