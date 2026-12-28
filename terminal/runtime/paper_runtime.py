@@ -1918,9 +1918,11 @@ class PaperRuntime:
             head_shoulders=head_shoulders, rejection=rejection,
         )
         if result is None:
-            LOGGER.info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s%s",
-                        rejection[0] if rejection else "OWNER_RESULT_NONE",
+            from terminal.market_data.pattern_flow_observer import note_boundary_owner_refusal
+            reason = rejection[0] if rejection else "OWNER_RESULT_NONE"
+            LOGGER.info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s%s", reason,
                         f" coverage_operand={rejection[1]}" if len(rejection) > 1 else "")
+            note_boundary_owner_refusal(record, reason)
         return result
 
     def _dispatch_boundary_impulse_entry_once(self, record, ready_epoch, *, wedge, l_shape=False,

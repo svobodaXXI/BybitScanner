@@ -56,6 +56,22 @@ class PersistentNativeEntryReasonTests(unittest.TestCase):
         self.assertEqual(result["evidence_limitations"], [])
         self.assertEqual(native_entry_agent_snapshot(history, now_ms=400_000)["status"], "STALE")
 
+    def test_agent_snapshot_preserves_rare_exact_boundary_reasons(self):
+        history = ((0, 60_000, tuple((f"stage_{i}", 100) for i in range(12))
+                    + (("boundary_owner_refused", 3),
+                       ("boundary_reject_commit_reservation_quote_unproven", 1),
+                       ("boundary_reject_monitor_executor_or_busy", 1))),)
+        result = native_entry_agent_snapshot(history, now_ms=60_001)
+        self.assertEqual(result["boundary_refusal_reasons"], [
+            {"reason": "commit_reservation_quote_unproven", "count": 1},
+            {"reason": "monitor_executor_or_busy", "count": 1},
+        ])
+        self.assertEqual(result["boundary_refusal_unattributed"], 1)
+        self.assertIn("boundary_refusals_without_reason", result["evidence_limitations"])
+        self.assertEqual(len(result["top_reasons"]), 10)
+        self.assertNotIn("boundary_reject_commit_reservation_quote_unproven",
+                         [row["reason"] for row in result["top_reasons"]])
+
     def test_agent_snapshot_empty_gapped_and_bounded(self):
         self.assertEqual(native_entry_agent_snapshot((), now_ms=0)["status"],
                          "NO_COMPLETED_INTERVALS")

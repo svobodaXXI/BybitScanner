@@ -45,6 +45,7 @@ def native_entry_agent_snapshot(history, *, now_ms):
         return {"schema": "NATIVE_ENTRY_AGENT_SNAPSHOT_V1",
                 "status": "NO_COMPLETED_INTERVALS", "window": None,
                 "top_reasons": [], "persistent_reasons": [],
+                "boundary_refusal_reasons": [], "boundary_refusal_unattributed": 0,
                 "evidence_limitations": ["no_completed_intervals"]}
     totals = {}
     valid = []
@@ -62,6 +63,7 @@ def native_entry_agent_snapshot(history, *, now_ms):
         return {"schema": "NATIVE_ENTRY_AGENT_SNAPSHOT_V1",
                 "status": "NO_VALID_INTERVALS", "window": None,
                 "top_reasons": [], "persistent_reasons": [],
+                "boundary_refusal_reasons": [], "boundary_refusal_unattributed": 0,
                 "evidence_limitations": ["no_valid_intervals"]}
     first, last = valid[0], valid[-1]
     stale = type(now_ms) is not int or now_ms < last[1] or now_ms - last[1] > 120_000
@@ -73,6 +75,17 @@ def native_entry_agent_snapshot(history, *, now_ms):
         limitations.append("interval_gaps")
     if len(valid) != len(recent):
         limitations.append("invalid_intervals_excluded")
+    boundary_reasons = sorted(
+        ((reason.removeprefix("boundary_reject_"), count)
+         for reason, count in totals.items() if reason.startswith("boundary_reject_")),
+        key=lambda item: (-item[1], item[0]),
+    )
+    unattributed = max(0, totals.get("boundary_owner_refused", 0)
+                       - sum(count for _, count in boundary_reasons))
+    if unattributed:
+        limitations.append("boundary_refusals_without_reason")
+    if len(boundary_reasons) > 64:
+        limitations.append("boundary_refusal_reasons_truncated")
     return {
         "schema": "NATIVE_ENTRY_AGENT_SNAPSHOT_V1",
         "status": "STALE" if stale else "OBSERVED",
@@ -84,5 +97,9 @@ def native_entry_agent_snapshot(history, *, now_ms):
             for reason, count in sorted(totals.items(), key=lambda x: (-x[1], x[0]))[:10]
         ],
         "persistent_reasons": persistent_native_entry_reasons(valid),
+        "boundary_refusal_reasons": [
+            {"reason": reason, "count": count} for reason, count in boundary_reasons[:64]
+        ],
+        "boundary_refusal_unattributed": unattributed,
         "evidence_limitations": limitations,
     }

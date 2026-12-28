@@ -3779,6 +3779,57 @@ class ObserverTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 write_bounded_entry_witness(output, capture, [])
 
+    def test_boundary_owner_refusal_preserves_exact_reason_and_scope(self):
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.domain.models import TradingAccountId
+        from terminal.market_data.pattern_flow_observer import note_boundary_owner_refusal
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        observer = object.__new__(PatternFlowObserver)
+        observer._native_monitor_selector = lambda *_: ()
+        observer._native_stage_counts = {}
+        original, unrelated = object(), object()
+
+        def dispatch_once(record, ready_epoch, *, rejection, **kwargs):
+            note_boundary_owner_refusal(unrelated, "DISPATCH_WRONG_CANDIDATE")
+            rejection.append("COMMIT_RESERVATION_QUOTE_UNPROVEN")
+            return None
+
+        runtime = SimpleNamespace(_dispatch_boundary_impulse_entry_once=dispatch_once)
+        def dispatch(record, epoch):
+            return PaperRuntime._dispatch_boundary_impulse_entry(
+                runtime, record, epoch, wedge=True) is not None
+
+        observer._notify_boundary_owner(dispatch, original, 1)
+        self.assertEqual(observer._native_stage_counts, {
+            "boundary_owner_notified": 1,
+            "boundary_owner_refused": 1,
+            "boundary_reject_commit_reservation_quote_unproven": 1,
+        })
+
+        monitor = SimpleNamespace(_account_id=TradingAccountId("paper"), _started=False)
+        observer._notify_boundary_owner(
+            lambda host, epoch: RobotBreakoutMonitor._on_boundary_impulse_observation(
+                monitor, host, epoch, wedge=True),
+            original, 1)
+        self.assertEqual(
+            observer._native_stage_counts["boundary_reject_monitor_scope_or_stopped"], 1)
+
+        # No previous reason, unrelated candidate, or successful callback
+        # can fabricate a refusal for the next exact attempt.
+        note_boundary_owner_refusal(original, "DISPATCH_OUTSIDE_CALLBACK")
+        def successful(host, epoch):
+            note_boundary_owner_refusal(host, "DISPATCH_STALE_REPORT")
+            return True
+        observer._notify_boundary_owner(successful, original, 1)
+        observer._notify_boundary_owner(lambda *_: False, original, 1)
+        self.assertEqual(observer._native_stage_counts["boundary_owner_committed"], 1)
+        self.assertEqual(observer._native_stage_counts["boundary_reject_unproven"], 1)
+        self.assertEqual(observer._native_stage_counts["boundary_owner_refused"], 3)
+        self.assertNotIn("boundary_reject_dispatch_stale_report", observer._native_stage_counts)
+        self.assertNotIn("boundary_reject_dispatch_wrong_candidate", observer._native_stage_counts)
+        self.assertNotIn("boundary_reject_dispatch_outside_callback", observer._native_stage_counts)
+
     def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
 
@@ -4393,10 +4444,21 @@ class ObserverTests(unittest.TestCase):
                             released.append(symbol)
                             return original_release(symbol)
 
+                        stages = []
+                        committed = None
+                        def dispatch(host, epoch):
+                            nonlocal committed
+                            committed = owner._dispatch_wedge_impulse_entry(host, epoch)
+                            return committed is not None
                         with patch.object(owner, "_arm_robot_entry_coverage", side_effect=delayed_arm), patch.object(
-                                owner, "_release_robot_entry_coverage", side_effect=release):
-                            committed = owner._dispatch_wedge_impulse_entry(record, started.version)
+                                owner, "_release_robot_entry_coverage", side_effect=release), patch.object(
+                                observer, "_native_stage", side_effect=stages.append):
+                            observer._notify_boundary_owner(dispatch, record, started.version)
                         if dispatch_expect_refusal:
+                            self.assertEqual(stages[:2], ["boundary_owner_notified", "boundary_owner_refused"])
+                            self.assertEqual(len(stages), 3)
+                            self.assertTrue(stages[2].startswith("boundary_reject_"))
+                            self.assertNotEqual(stages[2], "boundary_reject_unproven")
                             self.assertIsNone(committed)
                             self.assertEqual(released, [symbol.value])
                             self.assertIsNone(observer.get_pinned_wedge_recent(record))
