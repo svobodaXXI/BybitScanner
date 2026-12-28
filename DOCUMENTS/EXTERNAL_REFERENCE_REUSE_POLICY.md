@@ -32,6 +32,39 @@ This principle is especially useful when building:
 - alerts and attention workflows;
 - developer workflow/harness improvements.
 
+## Reference continuity — owner decision 2026-12-28
+
+[Owner direction / coordination record #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-8130363652).
+
+For each coherent development direction or component, choose one primary
+mature architectural reference for the current implementation stage. Where
+an owning spec or BACKLOG already names that reference, keep it; do not
+rediscover or replace it for each patch.
+
+- Study the primary project's concrete implementation, tests, invariants
+  and license; adapt compatible concepts to existing BybitScanner mechanisms.
+- Other mature projects may independently corroborate facts, invariants or
+  test cases, but do not switch or mix competing architectural models within
+  the same direction/stage. A missing equivalent reference feature is not
+  by itself a reason to migrate the architectural model.
+- Record the primary reference, relevant source/test locations and adaptation
+  boundary in the existing owning record; no duplicate reference register.
+- Change the primary reference only when a concrete incompatibility or blocker
+  is demonstrated and the owner explicitly agrees to the new direction.
+  Document the evidence, reason and affected scope before implementation.
+- This is not a request to refactor existing compatible mechanisms or migrate
+  completed work merely to resemble the reference. Prefer reuse and minimal
+  scoped changes. Independent directions may have different primary references.
+
+**Trading core / P0 «Возвращение к жизни»: NautilusTrader** remains the primary
+architectural model, as established in BACKLOG on 2026-12-25. LEAN, HftBacktest
+and other projects are auxiliary verification sources, not alternative
+architectural donors for that same stage. Preserve the existing native
+BybitScanner architecture and trading contracts; do not copy source code,
+import an external engine or introduce its dependencies. All licensing,
+Admission, protection, causal evidence, risk, PAPER/LIVE and separate
+merge/release/runtime approvals remain unchanged.
+
 ## Reference-record format
 
 When an external reference materially informs a design, record at least:
