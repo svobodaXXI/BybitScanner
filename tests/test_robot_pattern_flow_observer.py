@@ -4608,8 +4608,14 @@ class ObserverTests(unittest.TestCase):
                     self.assertFalse(event_valid(
                         committed, current_book[0], ready_version=started.version,
                         now_ms=clock[0]))
-                    self.assertTrue(runtime.call(lambda owner:
-                        owner._robot_breakout_monitor._advance_one(committed)))
+                    # The normal monitor lives off the serialized owner and
+                    # submits its cancel through RobotPaperActionExecutor.
+                    # Calling it *inside* runtime.call would queue onto itself.
+                    monitor = runtime.call(lambda owner: owner._robot_breakout_monitor)
+                    try:
+                        self.assertIn(record.candidate_id, monitor.tick())
+                    finally:
+                        monitor._close_local_store()
                     retired = runtime.call(lambda owner: owner.store.get_robot_candidate(record.candidate_id))
                     self.assertEqual(retired.status, "INVALIDATED")
                     self.assertEqual(retired.robot_state["execution"]["stopped_without_entry_reason"],
