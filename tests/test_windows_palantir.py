@@ -1,0 +1,225 @@
+"""Offline Windows adapter contract; no real Github requests or trading access."""
+import json
+import os
+import subprocess
+from pathlib import Path
+import tempfile
+import unittest
+
+from Crypto.PublicKey import ECC
+
+from tools import github_diagnostic_protocol as protocol
+from tools import github_diagnostic_issuer as issuer_module
+from tools.windows_palantir import (
+    HEALTH, NATIVE, OPERATION, VPS_AUDIENCE, WindowsJournal, read_native, run_once, check_private,
+)
+
+NOW = 1_798_438_200
+BUILD = "a" * 40
+DATABASE = "d" * 64
+AUDIENCE = "b" * 32
+
+
+def health():
+    return dict(ok=True, component="paper_backend", mode="paper", paper_live_safe=True,
+                build_sha=BUILD, database_identity=DATABASE, process_instance_id="private-process")
+
+
+def snapshot():
+    return dict(ok=True, schema="NATIVE_ENTRY_AGENT_SNAPSHOT_V1", status="OBSERVED",
+                window=dict(start_ms=NOW*1000-180_000, end_ms=NOW*1000-1000,
+                            completed_intervals=3, gaps=0),
+                top_reasons=[dict(reason="window_unproven", count=10),
+                             dict(reason="SECRET_IDENTIFIER", count=3)],
+                boundary_refusal_reasons=[dict(reason="commit_quote_book_unavailable", count=2),
+                                          dict(reason="SECRET_RAW_REASON", count=1)],
+                boundary_refusal_unattributed=1, evidence_limitations=[])
+
+
+class WindowsPalantirTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.private_calls = []
+        self.issuer = ECC.generate(curve="Ed25519")
+        self.responder = ECC.generate(curve="Ed25519")
+        self.payload = dict(version=1, operation=OPERATION, audience=AUDIENCE,
+                            request_id="c"*32, issued_at=NOW-1, expires_at=NOW+60)
+        self.wire = protocol.sign_request(self.payload, issuer_key=self.issuer,
+                                          audience=AUDIENCE, now=NOW)
+
+    def private(self, path, directory):
+        self.private_calls.append((path, directory))
+
+    def journal(self):
+        return WindowsJournal(self.directory, private=self.private)
+
+    def read(self, fetch=None):
+        return read_native(build_sha=BUILD, database_identity=DATABASE,
+                           fetch=fetch or {HEALTH: health(), NATIVE: snapshot()}.__getitem__,
+                           clock=lambda: NOW)
+
+    def args(self):
+        return dict(issuer_public=self.issuer.public_key(), responder_key=self.responder,
+                    audience=AUDIENCE, clock=lambda: NOW, fetch=lambda _: self.fail("unexpected fetch"),
+                    native_entry=self.read)
+
+    def verify(self, response):
+        return protocol.verify_response(response, expected_request=self.wire,
+                issuer_public=self.issuer.public_key(), responder_public=self.responder.public_key(),
+                audience=AUDIENCE, now=NOW)
+
+    def test_exact_quote_reason_and_redaction(self):
+        out = self.read()
+        self.assertEqual(out["boundary_counts"], {"commit_quote_book_unavailable": 2})
+        self.assertEqual(out["top_counts"], {"window_unproven": 10})
+        self.assertEqual(out["other_top_count"], 3)
+        self.assertEqual(out["other_boundary_count"], 1)
+        self.assertEqual(out["unattributed"], 1)
+        self.assertNotIn("SECRET", json.dumps(out))
+        self.assertNotIn(DATABASE, json.dumps(out))
+        self.assertNotIn("private-process", json.dumps(out))
+
+    def test_wrong_identity_restart_staleness_and_no_intervals_are_unknown(self):
+        for change in ({"mode": "live"}, {"build_sha": "f"*40},
+                       {"database_identity": "f"*64}, {"paper_live_safe": False}):
+            self.assertEqual(self.read({HEALTH: health() | change, NATIVE: snapshot()}.__getitem__),
+                             {"state": "UNKNOWN"})
+        values = iter([health(), health() | {"process_instance_id": "changed"}])
+        self.assertEqual(self.read(lambda url: next(values) if url == HEALTH else snapshot()),
+                         {"state": "UNKNOWN"})
+        old = snapshot()
+        old["window"]["end_ms"] = NOW*1000-301_000
+        old["window"]["start_ms"] = NOW*1000-400_000
+        self.assertEqual(self.read({HEALTH: health(), NATIVE: old}.__getitem__), {"state": "UNKNOWN"})
+        self.assertEqual(self.read({HEALTH: health(), NATIVE: snapshot() | {"status":"NO_COMPLETED_INTERVALS"}}.__getitem__),
+                         {"state": "UNKNOWN"})
+
+    def test_signed_receipt_survives_reopen_and_failed_delivery(self):
+        j = self.journal()
+        j.initialize()
+        response = j.process(self.wire, **self.args())
+        self.assertEqual(self.verify(response), self.read())
+        restarted = self.journal()
+        with self.assertRaises(ValueError):
+            restarted.process(self.wire, **self.args())
+        delivery = dict(issuer_public=self.issuer.public_key(), responder_public=self.responder.public_key(),
+                        audience=AUDIENCE, clock=lambda: NOW)
+        with self.assertRaises(ValueError):
+            restarted.deliver_pending(**delivery, post=lambda req, reply: False)
+        seen = []
+        self.assertEqual(self.journal().deliver_pending(**delivery,
+                         post=lambda req, reply: seen.append((req, reply)) or True), 1)
+        self.assertEqual(seen, [(self.wire, response)])
+        self.assertEqual(self.journal().deliver_pending(**delivery, post=lambda *_: False), 0)
+
+    def test_no_auto_initialize_and_no_read_on_failed_reservation(self):
+        class ReadCrash:
+            def __call__(self):
+                raise AssertionError("observation without durable journal")
+        with self.assertRaises(Exception) as ctx:
+            self.journal().process(self.wire, **(self.args() | {"native_entry": ReadCrash()}))
+        self.assertNotIsInstance(ctx.exception, AssertionError)
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.journal().initialize()
+        with self.assertRaises(ValueError):
+            self.journal().initialize()
+
+    def test_invalid_reason_cannot_escape_signed_protocol(self):
+        out = self.read()
+        out["boundary_counts"]["private_payload"] = 1
+        self.journal().initialize()
+        with self.assertRaises(ValueError):
+            self.journal().process(self.wire, **(self.args() | {"native_entry": lambda: out}))
+
+    def test_operation_filter_and_wrong_audience(self):
+        j = self.journal()
+        j.initialize()
+        wrong = protocol.sign_request(self.payload | {"audience":"e"*32},
+                                      issuer_key=self.issuer, audience="e"*32, now=NOW)
+        observe = protocol.sign_request(self.payload | {"operation":"observe", "request_id":"f"*32},
+                                        issuer_key=self.issuer, audience=AUDIENCE, now=NOW)
+        class Transport:
+            def requests(inner, now):
+                return [wrong, observe, self.wire]
+            def post(inner, req, reply):
+                self.assertEqual(req, self.wire)
+                self.verify(reply)
+                return True
+        stats = j.run_once(enabled=True, transport=Transport(), operations={OPERATION}, **self.args())
+        self.assertEqual(stats, {"enabled":True, "observed":1, "delivered":1})
+        self.assertEqual(j.run_once(enabled=True, transport=Transport(), operations={OPERATION},
+                                    **self.args())["observed"], 0)
+
+    def test_issuer_can_sign_new_operation_without_other_authority(self):
+        seed = self.issuer.seed.hex()
+        public = dict(audience=AUDIENCE, issuer_public=self.issuer.public_key().export_key(format="raw").hex(),
+                      responder_public=self.responder.public_key().export_key(format="raw").hex())
+        request = {k:v for k,v in self.payload.items() if k not in ("version","audience")}
+        self.assertEqual(issuer_module.make_request(public, request, seed, NOW), self.wire)
+        with self.assertRaises(ValueError):
+            issuer_module.make_request(public, request | {"operation":"start"}, seed, NOW)
+        with self.assertRaises(ValueError):
+            issuer_module.make_request(public | {"audience": VPS_AUDIENCE}, request, seed, NOW)
+
+    def test_disabled_and_vps_audience_do_not_access_anything(self):
+        def forbidden(*args, **kwargs):
+            self.fail("disabled or wrong target accessed host")
+        self.assertEqual(run_once(directory=self.directory, settings={}, session_factory=forbidden),
+                         {"enabled":False,"observed":0,"delivered":0})
+        with self.assertRaises(ValueError):
+            run_once(directory=self.directory, settings={
+                "BYBITSCANNER_PALANTIR_ENABLED":"1","BYBITSCANNER_PALANTIR_AUDIENCE":VPS_AUDIENCE},
+                session_factory=forbidden)
+
+# This covers the platform boundary, not just a mocked ACL check. It changes
+# only the ACL of a temporary directory created by this test.
+@unittest.skipUnless(os.name == "nt", "requires actual Windows NTFS and ACLs")
+class RealWindowsAclTests(unittest.TestCase):
+    def set_acl(self, directory, *, public=False):
+        script = """
+$ErrorActionPreference='Stop'
+$p=$env:PALANTIR_TEST_PATH
+$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$a=[System.Security.AccessControl.DirectorySecurity]::new()
+$a.SetOwner($sid)
+$a.SetAccessRuleProtection($true,$false)
+$r=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+$a.AddAccessRule($r)
+if ($env:PALANTIR_TEST_PUBLIC -eq '1') {
+  $everyone=[System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+  $a.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone,'ReadAndExecute','Allow'))
+}
+Set-Acl -LiteralPath $p -AclObject $a
+"""
+        root = os.environ["SystemRoot"]
+        result = subprocess.run(
+            [str(Path(root)/"System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "PALANTIR_TEST_PATH": str(directory),
+                 "PALANTIR_TEST_PUBLIC": "1" if public else "0"},
+            capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+    def test_owner_private_ntfs_receipt_and_public_acl_refused(self):
+        with tempfile.TemporaryDirectory() as name:
+            parent = Path(name)
+            self.set_acl(parent)
+            path = parent / "journal"
+            path.mkdir()
+            self.set_acl(path)
+            check_private(path, True)
+            journal = WindowsJournal(path)
+            journal.initialize()
+            with journal._lock():
+                self.assertEqual(journal._conn.execute("PRAGMA synchronous").fetchone(), (3,))
+                self.assertEqual(journal._load()["entries"], {})
+            self.set_acl(path, public=True)
+            with self.assertRaises(ValueError):
+                with journal._lock():
+                    self.fail("public directory opened")
+
+
+if __name__ == "__main__":
+    unittest.main()

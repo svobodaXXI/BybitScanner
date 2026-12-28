@@ -5,10 +5,11 @@ filesystem supporting flock, atomic rename and fsync. Never auto-initialize
 an absent journal during processing. Expired, settled receipts are retained for seven days before bounded pruning.
 """
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
+if os.name != "nt":
+    import fcntl
 from pathlib import Path
 import stat
 
@@ -70,15 +71,20 @@ class DiagnosticJournal:
         with self._lock():
             if any(self.directory.iterdir()):
                 raise ValueError("journal directory not empty")
-            _save(self.path, {"version": 1, "last_now": 0, "entries": {}})
+            self._save_state({"version": 1, "last_now": 0, "entries": {}})
 
-    def _load(self):
+    def _save_state(self, state):
+        _save(self.path, state)
+
+    def _read_state(self):
         info = self.path.lstat()  # missing/corrupt is a hard failure
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or info.st_size > MAX_STATE):
             raise ValueError("unprotected journal state")
-        state = json.loads(self.path.read_text(encoding="utf-8"),
-                           object_pairs_hook=protocol._unique_pairs)
+        return self.path.read_text(encoding="utf-8")
+
+    def _load(self):
+        state = json.loads(self._read_state(), object_pairs_hook=protocol._unique_pairs)
         if (type(state) is not dict or set(state) != {"version", "last_now", "entries"}
                 or type(state["version"]) is not int or state["version"] != 1
                 or type(state["last_now"]) is not int or state["last_now"] < 0
@@ -100,7 +106,7 @@ class DiagnosticJournal:
 
     def process(self, wire, *, issuer_public, responder_key, audience, clock, fetch,
                 owner_status=None, paper_activity=None, palantir_box_summary=None,
-                 palantir_pin_status=None):
+                 palantir_pin_status=None, native_entry=None):
         """Consume before observation; save signed receipt before returning it."""
         def reserve(rid, digest):
             with self._lock():
@@ -128,7 +134,7 @@ class DiagnosticJournal:
                     "response": None, "delivered": False,
                     "expires_at": request["expires_at"],
                 }
-                _save(self.path, state)
+                self._save_state(state)
                 return True
 
         reply = protocol.process_request(
@@ -136,7 +142,7 @@ class DiagnosticJournal:
             audience=audience, clock=clock, reserve=reserve, fetch=fetch,
             owner_status=owner_status, paper_activity=paper_activity,
             palantir_box_summary=palantir_box_summary,
-            palantir_pin_status=palantir_pin_status)
+            palantir_pin_status=palantir_pin_status, native_entry=native_entry)
         verify_historical_response(
             reply, expected_request=wire, issuer_public=issuer_public,
             responder_public=responder_key.public_key(), audience=audience, now=clock())
@@ -147,7 +153,7 @@ class DiagnosticJournal:
             if entry["digest"] != _digest(wire) or entry["response"] is not None:
                 raise ValueError("reservation changed")
             entry["response"] = reply.hex()
-            _save(self.path, state)
+            self._save_state(state)
         return reply
 
     def deliver_pending(self, *, issuer_public, responder_public, audience, clock, post):
@@ -177,14 +183,15 @@ class DiagnosticJournal:
                 if entry["request"] != request.hex() or entry["response"] != response.hex():
                     raise ValueError("receipt changed before ACK")
                 entry["delivered"] = True
-                _save(self.path, state)
+                self._save_state(state)
             count += 1
         return count
 
 
     def run_once(self, *, enabled, issuer_public, responder_key, audience,
                  clock, fetch, transport, owner_status=None, paper_activity=None,
-                 palantir_box_summary=None, palantir_pin_status=None):
+                 palantir_box_summary=None, palantir_pin_status=None, native_entry=None,
+                 operations=None):
         """Drain pending replies first, then consume at most one new request.
 
         The caller provides the trusted local enable decision and pinned keys.
@@ -213,6 +220,8 @@ class DiagnosticJournal:
                 protocol._request(request, audience, clock())
             except ValueError:
                 continue
+            if operations is not None and request["operation"] not in operations:
+                continue
             if request["request_id"] in consumed:
                 continue
             self.process(wire, issuer_public=issuer_public,
@@ -220,7 +229,7 @@ class DiagnosticJournal:
                          clock=clock, fetch=fetch, owner_status=owner_status,
                          paper_activity=paper_activity,
                          palantir_box_summary=palantir_box_summary,
-                          palantir_pin_status=palantir_pin_status)
+                          palantir_pin_status=palantir_pin_status, native_entry=native_entry)
             return {"enabled": True, "observed": 1,
                     "delivered": delivered + self.deliver_pending(**delivery)}
         return {"enabled": True, "observed": 0, "delivered": delivered}
