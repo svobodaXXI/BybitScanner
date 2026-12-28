@@ -13,6 +13,8 @@ from tools.github_diagnostic_transport import ISSUE_URL, REQUEST_MARKER
 
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
+PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
+PC_OPERATION = "palantir_native_entry"
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -24,26 +26,62 @@ def _object(path):
     return json.loads(raw, object_pairs_hook=protocol._unique_pairs)
 
 
-def make_request(public, request, seed, now):
+def _validate_public(public):
     if (type(public) is not dict
             or set(public) != {"audience", "issuer_public", "responder_public"}
             or any(type(public[k]) is not str or not HEX64.fullmatch(public[k])
                    for k in ("issuer_public", "responder_public"))
             or public["issuer_public"] == public["responder_public"]
-            or type(seed) is not str or not HEX64.fullmatch(seed)
+            or type(public["audience"]) is not str
+            or not protocol._HEX32.fullmatch(public["audience"])):
+        raise ValueError("invalid issuer configuration")
+    return public
+
+
+def _pc_target(public, pc_public):
+    # The existing pin is the VPS route. Only the single new PC operation
+    # may select another recipient; its signing key stays the same.
+    original = _validate_public(public)
+    pc = _validate_public(pc_public)
+    if (pc["issuer_public"] != original["issuer_public"]
+            or pc["audience"] in (original["audience"], protocol.VPS_DIAGNOSTIC_AUDIENCE)
+            or pc["responder_public"] == original["responder_public"]):
+        raise ValueError("separate PC recipient unproven")
+    # Reject an invalid encoded responder key before signing or publication.
+    protocol._key(eddsa.import_public_key(bytes.fromhex(pc["responder_public"])), False)
+    return pc
+
+
+def make_request(public, request, seed, now, *, pc_public=None):
+    _validate_public(public)
+    if (type(seed) is not str or not HEX64.fullmatch(seed)
             or type(request) is not dict
             or set(request) not in ({"request_id", "issued_at", "expires_at"},
                                     {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
                                     {"request_id", "issued_at", "expires_at", "operation"})):
         raise ValueError("invalid issuer configuration")
-    if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary", "palantir_pin_status"):
+    if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary", "palantir_pin_status", PC_OPERATION):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
         raise ValueError("issuer key pin mismatch")
     operation = request.get("operation", "owner_status" if protocol.OWNER_STATUS_FIELDS <= set(request) else "observe")
-    payload = dict(request, version=1, operation=operation, audience=public["audience"])
-    return protocol.sign_request(payload, issuer_key=key, audience=public["audience"], now=now)
+    target = _pc_target(public, pc_public) if operation == PC_OPERATION else public
+    payload = dict(request, version=1, operation=operation, audience=target["audience"])
+    return protocol.sign_request(payload, issuer_key=key, audience=target["audience"], now=now)
+
+
+def verify_pc_reply(public, pc_public, *, expected_request, wire, now):
+    """Verify only the fixed PC operation against its distinct public pin."""
+    target = _pc_target(public, pc_public)
+    issuer = eddsa.import_public_key(bytes.fromhex(target["issuer_public"]))
+    responder = eddsa.import_public_key(bytes.fromhex(target["responder_public"]))
+    request = protocol._verify("request", expected_request, issuer)
+    if request.get("operation") != PC_OPERATION:
+        raise ValueError("unexpected PC operation")
+    return protocol.verify_response(
+        wire, expected_request=expected_request, issuer_public=issuer,
+        responder_public=responder, audience=target["audience"], now=now)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -93,7 +131,12 @@ def main():
         if key.public_key().export_key(format="raw").hex() != public.get("issuer_public"):
             raise ValueError("issuer key mismatch")
         stage = "REQUEST_VALIDATION"
-        wire = make_request(public, request, seed, int(time.time()))
+        pc_public = None
+        if type(request) is dict and request.get("operation") == PC_OPERATION:
+            stage = "PC_PIN"
+            pc_public = _object(PC_PUBLIC)
+            stage = "REQUEST_VALIDATION"
+        wire = make_request(public, request, seed, int(time.time()), pc_public=pc_public)
         stage = "PUBLISH"
         publish(wire, os.environ["DIAGNOSTIC_GITHUB_TOKEN"])
         print("SIGNED_OBSERVATION_REQUEST_PUBLISHED")
