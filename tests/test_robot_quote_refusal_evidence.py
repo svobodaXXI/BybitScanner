@@ -45,6 +45,16 @@ class QuoteRefusalEvidenceTests(unittest.TestCase):
                 namespace["invoke"]()
             self.assertEqual(rejection, ["COMMIT_RESERVATION_QUOTE_UNPROVEN"])
             info.assert_called_once()
+
+            rejection.clear()
+            class TypedError(RobotEntryLimitError):
+                def __init__(self, *args):
+                    super().__init__(*args, code="COMMIT_QUOTE_BOOK_UNAVAILABLE")
+
+            namespace["RobotEntryLimitError"] = TypedError
+            with patch.object(logging.getLogger("terminal.application.robot_admission"), "info"):
+                namespace["invoke"]()
+            self.assertEqual(rejection, ["COMMIT_QUOTE_BOOK_UNAVAILABLE"])
             self.assertIn("fresh executable two-sided book is not proven", info.call_args.args)
 
 

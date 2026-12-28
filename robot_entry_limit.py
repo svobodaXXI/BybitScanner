@@ -33,6 +33,10 @@ from terminal.domain.models import OrderSide
 class RobotEntryLimitError(RuntimeError):
     """Raised when an initial retest LIMIT cannot be built safely."""
 
+    def __init__(self, *args, code=None):
+        super().__init__(*args)
+        self.code = code
+
 
 class PaperLimitSubmitter(Protocol):
     def create_limit(self, request: LimitCommandRequest): ...
@@ -693,7 +697,7 @@ def _build_boundary_impulse_limit_research(
         or not account.removeprefix("simulation:")
         or getattr(record.trading_account_id, "value", None) != account
     ):
-        raise RobotEntryLimitError("Boundary account unavailable")
+        raise RobotEntryLimitError("Boundary account unavailable", code="COMMIT_QUOTE_ACCOUNT")
     account_kwargs = {"account": account} if wedge else {}
 
     try:
@@ -702,7 +706,7 @@ def _build_boundary_impulse_limit_research(
                 or not isinstance(tick_size, Decimal)
                 or not tick_size.is_finite() or tick_size <= 0
                 or not isinstance(flow_receipt, PatternRecentPrintJoin)):
-            raise RobotEntryLimitError(f"{family} impulse receipt or quote clock unavailable")
+            raise RobotEntryLimitError(f"{family} impulse receipt or quote clock unavailable", code="COMMIT_QUOTE_RECEIPT_CLOCK")
         receipt = flow_receipt
         direction = receipt.absorption.direction
         crossing = receipt.boundary_crossing
@@ -737,14 +741,14 @@ def _build_boundary_impulse_limit_research(
                 or any(c not in "0123456789abcdef" for c in receipt.print_facts_sha256)
                 or (crossing is not None if fixed else
                     not isinstance(crossing, BoundaryCrossingObservation))):
-            raise RobotEntryLimitError(f"{family} exact fresh impulse receipt unavailable")
+            raise RobotEntryLimitError(f"{family} exact fresh impulse receipt unavailable", code="COMMIT_QUOTE_FRESH_RECEIPT")
         long = direction == DIRECTION_LONG
         if fixed:
             terms = robot_l_shape.frozen_terms(record.signal_snapshot)
             if (terms.direction != direction
                     or (receipt.print_transition.buy_wave_accelerating if long
                         else receipt.print_transition.sell_wave_accelerating) is not True):
-                raise RobotEntryLimitError(f"{family} native direction or impulse unproven")
+                raise RobotEntryLimitError(f"{family} native direction or impulse unproven", code="COMMIT_QUOTE_DIRECTION")
             earliest_book_ms = earliest_source_ms = receipt.end_ms
         else:
             if (crossing.wave_accelerating is not True
@@ -761,7 +765,7 @@ def _build_boundary_impulse_limit_research(
                         < crossing.book_event_at_ms < receipt.end_ms
                     )
                     or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
-                raise RobotEntryLimitError(f"{family} directional impulse not confirmed")
+                raise RobotEntryLimitError(f"{family} directional impulse not confirmed", code="COMMIT_QUOTE_IMPULSE")
             if head_shoulders:
                 query = scope[2]
                 at_end = query(receipt.end_ms)
@@ -770,19 +774,19 @@ def _build_boundary_impulse_limit_research(
                 if (at_end is None or current is None or at_book is None
                         or not (crossing.best_bid > at_book.price if long
                                 else crossing.best_ask < at_book.price)):
-                    raise RobotEntryLimitError("H&S frozen neckline or crossing book unavailable")
+                    raise RobotEntryLimitError("H&S frozen neckline or crossing book unavailable", code="COMMIT_QUOTE_NECKLINE")
                 boundary_end = at_end.price
             else:
                 at_end = bounds(record, receipt.end_ms, **account_kwargs)
                 current = bounds(record, now_ms, **account_kwargs)
                 if at_end is None or current is None:
-                    raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
+                    raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable", code="COMMIT_QUOTE_GEOMETRY")
                 boundary_end = at_end[1] if long else at_end[0]
             if (crossing.boundary_at_end != boundary_end
                     or not 0 < crossing.best_bid < crossing.best_ask
                     or not (crossing.best_bid > boundary_end if long
                             else crossing.best_ask < boundary_end)):
-                raise RobotEntryLimitError(f"{family} receipt geometry differs from frozen boundary")
+                raise RobotEntryLimitError(f"{family} receipt geometry differs from frozen boundary", code="COMMIT_QUOTE_GEOMETRY_MISMATCH")
             earliest_book_ms = crossing.book_event_at_ms
             earliest_source_ms = crossing.last_outside_print_at_ms
         if (not isinstance(book, NormalizedOrderBook)
@@ -791,11 +795,11 @@ def _build_boundary_impulse_limit_research(
                 or not earliest_book_ms <= book.received_at_ms <= now_ms
                 or now_ms - book.received_at_ms > max_book_age_ms
                 or not book.bids or not book.asks):
-            raise RobotEntryLimitError(f"{family} executable READY book unavailable")
+            raise RobotEntryLimitError(f"{family} executable READY book unavailable", code="COMMIT_QUOTE_BOOK_UNAVAILABLE")
         for source_ms in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
             if source_ms is not None and (type(source_ms) is not int
                     or not earliest_source_ms <= source_ms <= now_ms):
-                raise RobotEntryLimitError(f"{family} executable book source clock invalid")
+                raise RobotEntryLimitError(f"{family} executable book source clock invalid", code="COMMIT_QUOTE_BOOK_CLOCK")
         bid, ask = book.bids[0].price.value, book.asks[0].price.value
         if fixed:
             valid_price = (terms.reference < bid < ask < terms.target if long
@@ -805,11 +809,11 @@ def _build_boundary_impulse_limit_research(
         else:
             valid_price = bid > current[1] if long else ask < current[0]
         if not (0 < bid < ask and valid_price):
-            raise RobotEntryLimitError(f"{family} executable book returned inside pattern or reached target")
+            raise RobotEntryLimitError(f"{family} executable book returned inside pattern or reached target", code="COMMIT_QUOTE_BOOK_BOUNDARY")
         side = OrderSide.BUY if long else OrderSide.SELL
         price = ask if long else bid
         if normalize_limit_price(price, tick_size, side) != price:
-            raise RobotEntryLimitError(f"{family} quote is not executable at tick")
+            raise RobotEntryLimitError(f"{family} quote is not executable at tick", code="COMMIT_QUOTE_TICK")
         fee = Decimal("0.0006")
         args = dict(proposed_entry=price, quantity=Decimal(1),
                     tick_size=tick_size, estimated_entry_fee=price*fee)
@@ -817,13 +821,13 @@ def _build_boundary_impulse_limit_research(
             record, direction, price, tick_size, wedge=wedge, l_shape=l_shape, mirror=mirror,
             head_shoulders=head_shoulders, receipt=receipt)
         if net_rr < min_rr:
-            raise RobotEntryLimitError(f"{family} after-fee RR below native floor")
+            raise RobotEntryLimitError(f"{family} after-fee RR below native floor", code="COMMIT_QUOTE_RR")
         risk = position_worst_case_loss_usdt(
             direction=direction, quantity=Decimal(1), entry_price=price,
             stop_price=protection.stop_price, fee_rate=fee,
         )
         if risk is None or risk <= 0:
-            raise RobotEntryLimitError(f"{family} protective loss unavailable")
+            raise RobotEntryLimitError(f"{family} protective loss unavailable", code="COMMIT_QUOTE_PROTECTIVE_LOSS")
         # One initial attempt identity, even if a later quote changes direction.
         tag = ("headshoulders" if head_shoulders else "mirror" if mirror else
                "lshape" if l_shape else "wedge" if wedge else "triangle")
@@ -846,7 +850,7 @@ def _build_boundary_impulse_limit_research(
     except RobotEntryLimitError:
         raise
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError) as error:
-        raise RobotEntryLimitError(f"{family} impulse quote or protection unproven") from error
+        raise RobotEntryLimitError(f"{family} impulse quote or protection unproven", code="COMMIT_QUOTE_PROTECTION_UNPROVEN") from error
 
 
 TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"
@@ -907,7 +911,7 @@ def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
     from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
 
     if type(ready_version) is not int or ready_version < 0:
-        raise RobotEntryLimitError("Boundary READY epoch unavailable")
+        raise RobotEntryLimitError("Boundary READY epoch unavailable", code="COMMIT_QUOTE_READY_EPOCH")
     builder = (build_head_shoulders_impulse_limit_research if head_shoulders else
                build_mirror_impulse_limit_research if mirror else
                build_l_shape_impulse_limit_research if l_shape else
