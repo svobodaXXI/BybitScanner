@@ -6,9 +6,11 @@ The historical source and owner remain SIMULATION; this is deliberately not
 proof of independent REST, live coverage, queue latency or source continuity.
 """
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
 import json
 import os
+from pathlib import Path
 import sys
 from unittest.mock import patch
 
@@ -149,6 +151,59 @@ class NextQuoteWitness:
         }
 
 
+class _BoundedEntryComplete(Exception):
+    """Stop only the isolated archive runner after the original entry deadline."""
+
+
+def archive_quote_payload(book):
+    """Preserve received L2 levels and identity, never synthesize depth."""
+    return {
+        "symbol": book.symbol.value,
+        "health": book.health.value,
+        "received_at_ms": book.received_at_ms,
+        "source_generation": book.source_generation,
+        "source_sequence": book.source_sequence,
+        "source_update_id": book.source_update_id,
+        "source_event_at_ms": book.source_event_at_ms,
+        "source_matching_engine_cts_ms": book.source_matching_engine_cts_ms,
+        "available_depth": book.available_depth,
+        "bids": [[str(level.price.value), str(level.quantity.value)] for level in book.bids],
+        "asks": [[str(level.price.value), str(level.quantity.value)] for level in book.asks],
+    }
+
+
+def append_bounded_quote(capture, book):
+    """Keep immutable post-commit books up to the original expiry. No fresh TTL."""
+    now = book.received_at_ms
+    intent = capture["intent"]
+    if now > intent["expires_at_ms"]:
+        return False
+    if now < intent["decision_ms"]:
+        raise RuntimeError("archive quote predates original decision")
+    if len(capture["quotes"]) >= 1024:
+        raise RuntimeError("bounded entry witness capacity exceeded")
+    if capture["quotes"] and now < capture["quotes"][-1]["received_at_ms"]:
+        raise RuntimeError("archive book clock moved backwards")
+    capture["quotes"].append(archive_quote_payload(book))
+    return True
+
+
+def write_bounded_entry_witness(path, capture, reports):
+    """Exclusive file creation; incomplete attempts never masquerade as proof."""
+    payload = {
+        **capture,
+        "schema": "HISTORICAL_WEDGE_BOUNDED_ENTRY_V1",
+        "source": "MODELED_ARCHIVE_NOT_PAPER_AUTHORITY",
+        "reports": reports,
+        "exit_lifecycle": "NOT_REPLAYED_TO_CLOSE",
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    with Path(path).open("xb") as file:
+        file.write(encoded)
+    print("BOUNDED_ENTRY_WITNESS", str(path), hashlib.sha256(encoded).hexdigest(),
+          len(capture["quotes"]), flush=True)
+
+
 def run_archive_with_native_reservation(archive_main):
     """Select the native first-attempt campaign in this isolated test only.
 
@@ -165,11 +220,24 @@ def main():
     from research.simulator_v2.axis_rising_wedge_followthrough import main as archive_main
     from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 
-    if "--help" in sys.argv or "-h" in sys.argv:
-        return archive_main()
-    if not {"--paper-auto", "--quote-owner"}.issubset(sys.argv):
+    argv = list(sys.argv)
+    output = None
+    if "--entry-witness-out" in argv:
+        i = argv.index("--entry-witness-out")
+        if argv.count("--entry-witness-out") != 1 or i + 1 >= len(argv):
+            raise SystemExit("--entry-witness-out requires exactly one new output path")
+        output = Path(argv[i + 1])
+        if output.exists():
+            raise SystemExit("entry witness output already exists")
+        del argv[i:i + 2]
+    if "--help" in argv or "-h" in argv:
+        print("preflight option --entry-witness-out PATH: capture to original expiry only")
+        with patch.object(sys, "argv", argv):
+            return archive_main()
+    if not {"--paper-auto", "--quote-owner"}.issubset(argv):
         raise SystemExit("preflight requires --paper-auto and --quote-owner")
     witnesses = []
+    captures = []
     commit = ConnectedSimulationRobot._commit_simulation_wedge
     deliver = ConnectedSimulationRobot.after_historical_book_with_protection
     arrive = ConnectedSimulationRobot.observe_closed_wedge_paper_auto
@@ -193,6 +261,7 @@ def main():
     def capture(robot, original, ready_epoch, **kwargs):
         receipt = kwargs["get_pinned_receipt"](original)
         strict_crossing = strict_paper_crossing_witness(receipt)
+        initial_book = robot.market_book(original.symbol.value) if output is not None else None
         committed = commit(robot, original, ready_epoch, **kwargs)
         if committed is not None:
             if not robot.account_id.value.startswith("simulation:"):
@@ -202,6 +271,23 @@ def main():
             if not wedge_owned_order_identity_valid(
                     committed, order, account=robot.account_id):
                 raise RuntimeError("archive durable Wedge order is unproven")
+            if output is not None:
+                if captures or initial_book is None or receipt is None:
+                    raise RuntimeError("single original archive entry context required")
+                captures.append({
+                    "candidate_id": original.candidate_id,
+                    "snapshot_sha256": original.snapshot_sha256,
+                    "candidate_revision": original.state_revision,
+                    "candidate_updated_at_ms": original.updated_at_ms,
+                    "signal_snapshot": original.signal_snapshot,
+                    "pre_entry_robot_state": original.robot_state,
+                    "intent": intent,
+                    "entry_order": asdict(order),
+                    "instrument": asdict(kwargs["instrument"]),
+                    "original_receipt": asdict(receipt),
+                    "decision_book": archive_quote_payload(initial_book),
+                    "quotes": [],
+                })
             # Keep the canonical intent and expiry frozen. This only tests
             # how much later the original quote stream could still match an
             # already committed order, not whether a delayed commit is valid.
@@ -215,19 +301,36 @@ def main():
         # Original L2 has already arrived through CausalIngress. Evaluate the
         # counterfactual resting LIMIT before normal historical owner handling;
         # never consume depth, create fills or change simulated state.
-        if any(w.result is None for w in witnesses):
+        if captures or any(w.result is None for w in witnesses):
             book = robot.market_book(state.symbol)
             if book is None or book.received_at_ms != state.available_at_ms:
                 raise RuntimeError("next archive quote identity is unproven")
+            complete = bool(captures) and not append_bounded_quote(captures[0], book)
             for witness in witnesses:
                 witness.observe(book)
+            if complete:
+                # The normal isolated owner still sees this next event;
+                # stop only *after* delivery, never during a transaction.
+                deliver(robot, state, **kwargs)
+                raise _BoundedEntryComplete()
         return deliver(robot, state, **kwargs)
 
     with patch.object(ConnectedSimulationRobot, "_commit_simulation_wedge", capture), patch.object(
             ConnectedSimulationRobot, "after_historical_book_with_protection", observe), patch.object(
             ConnectedSimulationRobot, "observe_closed_wedge_paper_auto", verify_arrival):
-        run_archive_with_native_reservation(archive_main)
+        with patch.object(sys, "argv", argv):
+            try:
+                run_archive_with_native_reservation(archive_main)
+            except _BoundedEntryComplete:
+                if output is None or len(captures) != 1:
+                    raise
+                print("BOUNDED_ENTRY_DEADLINE_REACHED (ISOLATED_SIMULATION)", flush=True)
+            else:
+                if output is not None:
+                    raise SystemExit("original entry deadline not observed; no witness written")
     reports = [w.report() for w in witnesses]
+    if output is not None:
+        write_bounded_entry_witness(output, captures[0], reports)
     print("PAPER_NEXT_QUOTE_PREFLIGHT", json.dumps(reports, sort_keys=True), flush=True)
     baseline = [r for r in reports if r["additional_wait_ms"] == 0]
     if not baseline or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in baseline):
