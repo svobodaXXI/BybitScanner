@@ -41,9 +41,13 @@ $ErrorActionPreference = 'Stop'
 $p = $env:PALANTIR_ACL_TARGET
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $paths = @($p)
-if ($env:PALANTIR_ACL_DIR -eq '1') { $paths += (Split-Path -Parent $p) }
+if ($env:PALANTIR_ACL_DIR -eq '1') { $paths += ([System.IO.Path]::GetDirectoryName($p)) }
 foreach ($path in $paths) {
-$a = Get-Acl -LiteralPath $path
+if ([System.IO.Directory]::Exists($path)) {
+    $a = [System.IO.DirectoryInfo]::new($path).GetAccessControl()
+} else {
+    $a = [System.IO.FileInfo]::new($path).GetAccessControl()
+}
 if ($a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid) { exit 2 }
 if ($env:PALANTIR_ACL_DIR -eq '1' -and -not $a.AreAccessRulesProtected) { exit 2 }
 $allowed = @($sid,'S-1-5-18','S-1-5-32-544')

@@ -191,7 +191,7 @@ if ($env:PALANTIR_TEST_PUBLIC -eq '1') {
   $everyone=[System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
   $a.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone,'ReadAndExecute','Allow'))
 }
-Set-Acl -LiteralPath $p -AclObject $a
+[System.IO.DirectoryInfo]::new($p).SetAccessControl($a)
 """
         root = os.environ["SystemRoot"]
         result = subprocess.run(
