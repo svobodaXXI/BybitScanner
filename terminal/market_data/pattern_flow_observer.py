@@ -1091,11 +1091,11 @@ class PatternFlowObserver:
                                      if symbol in eligible}
             # Only a positively active, unwatched peer can take an early
             # sparse slot. Unknown peers retain the ordinary rotation rule.
-            fresh_unwatched = any(
-                symbol not in self._native_pool
+            fresh_unwatched = {
+                symbol for symbol, hint in self._native_activity.items()
+                if symbol not in self._native_pool
                 and hint[1] is True and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS
-                for symbol, hint in self._native_activity.items()
-            )
+            }
             early_sparse = set()
 
             # CR revision 1.1: BOX_ENTRY_READY alone must not monopolize all
@@ -1147,11 +1147,38 @@ class PatternFlowObserver:
                     tier = 0
                 elif same and (0 <= age < NATIVE_PROBE_TURN_MS or missed_warm_turn):
                     tier = 1
-                    if (fresh_unwatched and active is False
-                            and age >= RECENT_BOX_WINDOW_MS and prior[2] is not None):
+                else:
+                    # Fresh peers get a fair turn after warm-up.
+                    tier = 2
+                # Ordinary rotating peers retain monotonic fairness.
+                activity_rank = (0 if active is True and prior is None else
+                                 3 if active is False else 2)
+                return (tier, self._native_pool_turn.get(record.candidate_id, -1),
+                        activity_rank)
+
+            ranks = {symbol: rank((symbol, pair)) for symbol, pair in eligible.items()}
+            ranked = sorted(eligible, key=ranks.__getitem__)
+            cohort = ranked[:max(0, capacity - len(selected))]
+            # Apply the early-sparse exception as one paired replacement,
+            # outside the ordinary fairness queue. Never demote all sparse
+            # incumbents merely because one active peer is waiting. If a
+            # positive peer already has an ordinary seat, no extra seat is
+            # needed. Keep exact actionable/near-entry and open hosts intact.
+            if fresh_unwatched and fresh_unwatched.isdisjoint(cohort):
+                peer = next((symbol for symbol in ranked if symbol in fresh_unwatched), None)
+                if peer is not None:
+                    for symbol in reversed(cohort):
+                        if ranks[symbol][0] != 1:
+                            continue
+                        prior = self._native_pool[symbol]
+                        hint = self._native_activity.get(symbol)
+                        if (hint is None or hint[1] is not False
+                                or not 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS
+                                or now - self._native_pool_started.get(symbol, now) < RECENT_BOX_WINDOW_MS
+                                or prior[2] is None):
+                            continue
                         # A previous sparse hint alone cannot evict a warm
-                        # host. Recheck the exact lease's current WS tape;
-                        # recovered activity or unknown evidence keeps it.
+                        # host. Recheck this exact lease's current WS tape.
                         try:
                             detached = self._hub.private_passive_wedge_snapshot(prior[1])
                             live = self._native_live_activity(
@@ -1159,28 +1186,12 @@ class PatternFlowObserver:
                         except Exception:
                             live = None
                         if live is False:
-                            tier = 2
+                            cohort.remove(symbol)
+                            cohort.append(peer)
                             early_sparse.add(symbol)
-                else:
-                    # Fresh peers get a fair turn after warm-up.
-                    tier = 2
-                # A watched incumbent's own tape activity no longer retains its
-                # source past the warm-up turn. Within the rotating tier the
-                # fairness queue strictly precedes activity: the monotonic
-                # turn stamp cannot tie, so activity_rank remains only as the
-                # documented early-sparse tiebreak/expression and can never
-                # reorder waiting peers. A warm sparse host still yields only
-                # to one positively active unwatched peer via the tier-1
-                # live recheck, never to an unknown/sparse peer before the
-                # ordinary turn ends.
-                activity_rank = (0 if active is True and prior is None else
-                                 1 if symbol in early_sparse else
-                                 3 if active is False else 2)
-                return (tier, self._native_pool_turn.get(record.candidate_id, -1),
-                        activity_rank)
-            for symbol, pair in sorted(eligible.items(), key=rank):
-                if len(selected) >= capacity:
-                    break
+                            break
+            for symbol in cohort:
+                pair = eligible[symbol]
                 selected[symbol] = pair
                 self._native_pool_served[pair[0].candidate_id] = now
                 self._native_pool_turn[pair[0].candidate_id] = \

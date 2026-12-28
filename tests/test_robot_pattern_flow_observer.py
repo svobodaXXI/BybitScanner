@@ -1413,6 +1413,63 @@ class ObserverTests(unittest.TestCase):
                   return_value=None))
         return records, clock, contexts, released, observer, rest, patches
 
+    def test_native_pool_early_sparse_rotation_pairs_one_peer_with_one_lease(self):
+        from terminal.market_data.pattern_flow_observer import RECENT_BOX_WINDOW_MS
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT",
+                   "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT",
+                   "NEARUSDT")
+        for capacity in (2, 8):
+            for positive_count in (1, 2):
+                with self.subTest(capacity=capacity, positive_count=positive_count):
+                    records, clock, contexts, released, observer, rest, patches = \
+                        self._native_pool_fixture(symbols[:capacity + 3], capacity=capacity)
+                    try:
+                        with patches[0], patches[1], patches[2], patches[3], patch.object(
+                                observer, "_native_live_activity", return_value=False):
+                            observer._sync_native_pool(tuple(records), clock[0])
+                            original = contexts.copy()
+                            clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                            observer._sync_native_pool(tuple(records), clock[0])
+                            self.assertEqual(released, [])
+                            # Older unknown peer must not take an early seat.
+                            positives = symbols[capacity + 1:capacity + 1 + positive_count]
+                            for symbol in positives:
+                                observer._native_activity[symbol] = (clock[0], True)
+                            clock[0] += 1
+                            observer._sync_native_pool(tuple(records), clock[0])
+                            self.assertEqual(len(released), 1)
+                            self.assertEqual(len(contexts), capacity)
+                            self.assertEqual(set(contexts) - set(original), {positives[0]})
+                            for symbol in set(original) - set(released):
+                                self.assertIs(contexts[symbol], original[symbol])
+                            self.assertEqual(rest.requests, [])
+                    finally:
+                        observer.close()
+
+    def test_native_pool_early_sparse_does_not_evict_for_peer_with_ordinary_seat(self):
+        from terminal.market_data.pattern_flow_observer import (
+            NATIVE_PROBE_TURN_MS, RECENT_BOX_WINDOW_MS,
+        )
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT"),
+                                      capacity=2)
+        try:
+            with patches[0], patches[1], patches[2], patches[3], patch.object(
+                    observer, "_native_live_activity", return_value=False):
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts.copy()
+                clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                observer._sync_native_pool(tuple(records), clock[0])
+                observer._native_pool_started["BTCUSDT"] = clock[0] - NATIVE_PROBE_TURN_MS
+                observer._native_activity["XRPUSDT"] = (clock[0], True)
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(set(contexts), {"ETHUSDT", "XRPUSDT"})
+                self.assertIs(contexts["ETHUSDT"], original["ETHUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_pool_rotates_mere_activity_incumbent_after_warmup(self):
         # Owner CR 2026-12-22: tape activity alone must not retain a native
         # source past the warm-up turn; the fresh peer gets the slot. The
