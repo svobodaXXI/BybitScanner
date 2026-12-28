@@ -6,7 +6,11 @@ The historical source and owner remain SIMULATION; this is deliberately not
 proof of independent REST, live coverage, queue latency or source continuity.
 """
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, is_dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -188,6 +192,16 @@ def append_bounded_quote(capture, book):
     return True
 
 
+def _archive_json_value(value):
+    if is_dataclass(value):
+        return asdict(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (Decimal, Fraction)):
+        return str(value)
+    raise TypeError(f"unserializable original archive fact: {type(value).__name__}")
+
+
 def write_bounded_entry_witness(path, capture, reports):
     """Exclusive file creation; incomplete attempts never masquerade as proof."""
     payload = {
@@ -197,7 +211,7 @@ def write_bounded_entry_witness(path, capture, reports):
         "reports": reports,
         "exit_lifecycle": "NOT_REPLAYED_TO_CLOSE",
     }
-    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, default=_archive_json_value).encode("utf-8")
     with Path(path).open("xb") as file:
         file.write(encoded)
     print("BOUNDED_ENTRY_WITNESS", str(path), hashlib.sha256(encoded).hexdigest(),
@@ -219,6 +233,7 @@ def run_archive_with_native_reservation(archive_main):
 def main():
     from research.simulator_v2.axis_rising_wedge_followthrough import main as archive_main
     from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+    from terminal.market_data import pattern_flow_observer as observer_module
 
     argv = list(sys.argv)
     output = None
@@ -238,9 +253,26 @@ def main():
         raise SystemExit("preflight requires --paper-auto and --quote-owner")
     witnesses = []
     captures = []
+    original_join = []
+    join = observer_module.join_wedge_recent_prints
     commit = ConnectedSimulationRobot._commit_simulation_wedge
     deliver = ConnectedSimulationRobot.after_historical_book_with_protection
     arrive = ConnectedSimulationRobot.observe_closed_wedge_paper_auto
+
+    def capture_join(record, snapshot, cursor, recent_response, **kwargs):
+        result = join(record, snapshot, cursor, recent_response, **kwargs)
+        if output is not None and result is not None and result.boundary_crossing is not None:
+            # Keep the exact original *inputs*, not a new REST request or
+            # reconstructed tape. A later successful join replaces this slot.
+            original_join[:] = [(result, {
+                "namespace": "SIMULATION",
+                "source": "MODELED_ARCHIVE_NOT_PAPER_AUTHORITY",
+                "detached": deepcopy(snapshot),
+                "recent_response": deepcopy(recent_response),
+                "window": list(kwargs["window"]),
+                "decision_ms": kwargs["decision_ms"],
+            })]
+        return result
 
     def verify_arrival(robot):
         if not robot.account_id.value.startswith("simulation:"):
@@ -272,8 +304,9 @@ def main():
                     committed, order, account=robot.account_id):
                 raise RuntimeError("archive durable Wedge order is unproven")
             if output is not None:
-                if captures or initial_book is None or receipt is None:
-                    raise RuntimeError("single original archive entry context required")
+                if (captures or initial_book is None or receipt is None or not original_join
+                        or original_join[0][0] != receipt):
+                    raise RuntimeError("single original archive entry and exact joined source required")
                 captures.append({
                     "candidate_id": original.candidate_id,
                     "snapshot_sha256": original.snapshot_sha256,
@@ -285,6 +318,7 @@ def main():
                     "entry_order": asdict(order),
                     "instrument": asdict(kwargs["instrument"]),
                     "original_receipt": asdict(receipt),
+                    "original_join": original_join[0][1],
                     "decision_book": archive_quote_payload(initial_book),
                     "quotes": [],
                 })
@@ -315,7 +349,8 @@ def main():
                 raise _BoundedEntryComplete()
         return deliver(robot, state, **kwargs)
 
-    with patch.object(ConnectedSimulationRobot, "_commit_simulation_wedge", capture), patch.object(
+    with patch.object(observer_module, "join_wedge_recent_prints", capture_join), patch.object(
+            ConnectedSimulationRobot, "_commit_simulation_wedge", capture), patch.object(
             ConnectedSimulationRobot, "after_historical_book_with_protection", observe), patch.object(
             ConnectedSimulationRobot, "observe_closed_wedge_paper_auto", verify_arrival):
         with patch.object(sys, "argv", argv):
