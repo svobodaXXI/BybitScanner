@@ -286,6 +286,94 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.pending, request.entry)
         self.assertEqual(exchange._l2_book, first)
 
+    def _armed_wedge_quote(self, *, eligible=lambda _: True, side="SELL"):
+        from research.simulator_v2.virtual_exchange import LimitRequest, ProtectedLimitRequest
+        exchange = VirtualExchange(account=self.setup_exchange().account,
+                                   execution_mode="HISTORICAL_L2")
+        exchange.enable_account_quote_protection()
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        first = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                          ((D("99"), D("38")), (D("98"), D("200"))),
+                          ((D("100"), D("38")), (D("102"), D("200"))))
+        exchange.on_historical_book(first)
+        request = ProtectedLimitRequest(
+            LimitRequest("wedge-quote", side, D("179"),
+                         D("99") if side == "SELL" else D("100")),
+            D("105") if side == "SELL" else D("95"),
+            D("90") if side == "SELL" else D("110"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        exchange.arm_historical_wedge_quote_entry(
+            request.entry.order_id, expires_at_ms=stamp + 10, quote_eligible=eligible)
+        return exchange, first, stamp
+
+    def test_wedge_quote_only_matches_new_book_partial_then_native_cancel(self):
+        from dataclasses import replace
+        from research.simulator_v2.virtual_exchange import TakerPrint
+        for side in ("SELL", "BUY"):
+            with self.subTest(side=side):
+                exchange, first, stamp = self._armed_wedge_quote(side=side)
+                self.assertEqual(exchange.account.fills, ())
+                with self.assertRaises(ValueError):
+                    exchange.match_historical_wedge_submission("wedge-quote")
+                same = replace(first, available_at_ms=stamp + 1, engine_at_ms=stamp + 1,
+                               update_id=2, sequence=2)
+                self.assertIsNone(exchange.on_historical_book(same))
+                through = TakerPrint("BTCUSDT", "through", stamp + 2,
+                                     "Buy" if side == "SELL" else "Sell",
+                                     D("100") if side == "SELL" else D("99"), D("1000"))
+                self.assertIsNone(exchange.on_historical_trade(through))
+                self.assertEqual(exchange.account.fills, ())
+                book = replace(first, available_at_ms=stamp + 3, engine_at_ms=stamp + 3,
+                               update_id=3, sequence=3)
+                fill = exchange.on_historical_book(book)
+                self.assertEqual(fill.virtual_time_ms, stamp + 3)
+                self.assertEqual(fill.quantity, D("38"))
+                self.assertEqual(fill.price, D("99") if side == "SELL" else D("100"))
+                self.assertEqual(exchange.pending.quantity, D("141"))
+                self.assertEqual(exchange.active_protection.entry.quantity, D("38"))
+                self.assertEqual(exchange._l2_book, book)
+                residual = exchange.native_l2_residual_for_book(book)
+                self.assertEqual(residual[side], ((D("98") if side == "SELL" else D("102"), D("200")),))
+                exchange.cancel_historical_wedge_remainder("wedge-quote", cancelled_at_ms=stamp + 3)
+                self.assertIsNone(exchange.pending)
+                self.assertEqual([e.kind for e in exchange.events],
+                                 ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"])
+
+    def test_wedge_quote_only_owner_refusal_no_liquidity_and_original_expiry(self):
+        from dataclasses import replace
+        approved = [False]
+        exchange, first, stamp = self._armed_wedge_quote(eligible=lambda _: approved[0])
+        def quote(at, uid, **kwargs):
+            return replace(first, available_at_ms=at, engine_at_ms=at,
+                           update_id=uid, sequence=uid, **kwargs)
+        self.assertIsNone(exchange.on_historical_book(quote(stamp + 2, 2)))
+        approved[0] = True
+        self.assertIsNone(exchange.on_historical_book(quote(
+            stamp + 10, 3, bids=((D("98"), D("200")),))))
+        self.assertIsNotNone(exchange.pending)
+        self.assertIsNone(exchange.on_historical_book(quote(stamp + 11, 4)))
+        self.assertIsNone(exchange.pending)
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED", "CANCELLED"])
+
+    def test_wedge_quote_only_mixed_bucket_full_fill_at_deadline(self):
+        from dataclasses import replace
+        from research.simulator_v2.virtual_exchange import TakerPrint
+        exchange, first, stamp = self._armed_wedge_quote()
+        at = stamp + 10
+        book = replace(first, available_at_ms=at, engine_at_ms=at,
+                       update_id=2, sequence=2, bids=((D("99"), D("179")),))
+        trade = TakerPrint("BTCUSDT", "mixed", at, "Buy", D("100"), D("1000"))
+        exchange.on_historical_same_ms_inert_bucket(books=(book,), trades=(trade,))
+        self.assertIsNone(exchange.pending)
+        self.assertEqual(len(exchange.account.fills), 1)
+        self.assertEqual(exchange.account.fills[0].quantity, D("179"))
+        self.assertEqual(exchange.account.fills[0].virtual_time_ms, at)
+        self.assertEqual(exchange.native_l2_residual_for_book(book)["SELL"], ())
+        self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
+
     def test_historical_wedge_partial_submission_and_cancel(self):
         from research.simulator_v2.virtual_exchange import (
             LimitRequest, ProtectedLimitRequest,

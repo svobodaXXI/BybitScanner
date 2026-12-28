@@ -600,9 +600,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
                 release_box_flow_handoff=lambda _: None,
             )
+            observer_clock = [now]
             observer = PatternFlowObserver(
                 hub, _REST(recent, None, None), robot._store_path,
-                clock_ms=lambda: now,
+                clock_ms=lambda: observer_clock[0],
                 get_candidates=lambda: (saved,),
                 simulation_account=robot.account_id,
             )
@@ -650,6 +651,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 ((D("101.5"), D("1000")),),
                 ((D("102"), depth), (D("103"), D("1000"))),
             ))
+            if session.exchange.account_quote_protection_enabled:
+                robot.after_historical_book_with_protection(
+                    ingress.current_book_state, source_generation=ingress.current_book_generation,
+                    fills=(), events=())
             ingress.advance_decision_cut(now)
             if exit_kind == "UNFILLED":
                 venue = session.exchange
@@ -674,6 +679,25 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertTrue(robot._dispatch_simulation_wedge(
                 observer, saved, runtime.version,
             ))
+            fill_ms = now
+            if session.exchange.account_quote_protection_enabled:
+                self.assertEqual(session.account.fills, ())
+                self.assertIsNotNone(session.exchange.pending)
+                fill_ms = now + 1
+                observer_clock[0] = fill_ms
+                ingress.publish(MarketEvent(fill_ms * 10, "L2", {
+                    "topic": "orderbook.200." + raw.symbol.value,
+                    "type": "delta", "ts": fill_ms, "cts": fill_ms,
+                    "data": {"s": raw.symbol.value, "u": 2, "seq": 2,
+                             "b": [["101.5", "1000"]], "a": [["102", str(depth)]]},
+                }))
+                book = ingress.current_book_state
+                next_fill = session.exchange.on_historical_book(book)
+                self.assertIsNotNone(next_fill)
+                robot.after_historical_book_with_protection(
+                    book, source_generation=ingress.current_book_generation,
+                    fills=(next_fill,), events=(session.exchange.events[-1],))
+                self.assertIsNone(robot._historical_wedge_entry_observer)
             self.assertFalse(robot._store.load_active_paper_limits_for_account(
                 robot.account_id))
             committed = robot._store.get_robot_candidate(saved.candidate_id)
@@ -682,8 +706,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             venue = session.exchange
             self.assertEqual(len(session.account.fills), 1)
             fill = session.account.fills[0]
-            fill_ms = now
-            self.assertEqual(fill.virtual_time_ms, now)
+            self.assertEqual(fill.virtual_time_ms, fill_ms)
             expected = depth if partial else D(intent["quantity"])
             self.assertEqual(fill.quantity, expected)
             self.assertEqual(fill.price, D(intent["price"]))
@@ -739,13 +762,13 @@ class NativeRobotSandboxTests(unittest.TestCase):
                         fills=(), events=(),
                     )
 
-                first = observe(fill_ms + 10, 2, crossed, fill.quantity / 2)
+                first = observe(fill_ms + 10, 3, crossed, fill.quantity / 2)
                 self.assertEqual(first.status, "DISPATCHING")
                 self.assertEqual(first.winning_leg, leg)
                 self.assertEqual(session.account.fills, (fill,))
                 self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
                 retreat = trigger + D("0.1") if leg == "STOP" else trigger - D("0.1")
-                resolved = observe(fill_ms + 20, 3, retreat, fill.quantity / 2, extra=True)
+                resolved = observe(fill_ms + 20, 4, retreat, fill.quantity / 2, extra=True)
                 self.assertEqual(resolved.status, "RESOLVED")
                 self.assertEqual(resolved.order_id, first.order_id)
                 self.assertEqual(resolved.exec_id, first.exec_id)
@@ -774,10 +797,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     side="SELL", quantity=fill.quantity, book=ingress.current_book_state,
                 ), exit_fill)
                 self.assertEqual(len(session.account.fills), 2)
-                self.assertIsNone(observe(fill_ms + 30, 4, retreat, fill.quantity))
+                self.assertIsNone(observe(fill_ms + 30, 5, retreat, fill.quantity))
                 self.assertEqual(len(session.account.fills), 2)
                 metrics = robot.protection_ingress_recent(1)
-                self.assertEqual(metrics["recent_samples"], 3)
+                self.assertEqual(metrics["recent_samples"], 5)
                 self.assertEqual(metrics["current_pending"], 0)
                 return
 

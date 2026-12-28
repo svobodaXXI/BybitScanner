@@ -359,6 +359,7 @@ class ConnectedSimulationRobot:
         self._completed_market_ids: set[str] = set()
         self._historical_event_clock_ms: int | None = None
         self._historical_cancel_event_index = 0
+        self._historical_wedge_entry_observer = None
         self._historical_quote_owner_observed = False
         self._historical_owner_book = None
         self._historical_owner_generation = None
@@ -1381,7 +1382,8 @@ class ConnectedSimulationRobot:
             daily_gate=self._simulation_impulse_daily_gate(now_ms),
         )
 
-    def _submit_simulation_impulse_intent(self, committed, *, intent_key="box_impulse_intent") -> None:
+    def _submit_simulation_impulse_intent(self, committed, *, intent_key="box_impulse_intent",
+                                          quote_eligible=None) -> None:
         """Project one durable native intent into the isolated virtual venue."""
         try:
             intent = committed.robot_state["execution"][intent_key]
@@ -1407,8 +1409,15 @@ class ConnectedSimulationRobot:
                 "durable SIMULATION Box intent clock is invalid"
             )
         venue = self.session.exchange
+        if (intent_key == "wedge_impulse_intent" and venue.account_quote_protection_enabled
+                and quote_eligible is None):
+            raise SimulationExecutionNotConnected("quote-owner Wedge requires original source gate")
         venue.submit_protected_limit(request, submitted_at_ms=decision)
         if intent_key == "wedge_impulse_intent":
+            if quote_eligible is not None:
+                venue.arm_historical_wedge_quote_entry(
+                    request.entry.order_id, expires_at_ms=expires, quote_eligible=quote_eligible)
+                return
             receipt = venue.match_historical_wedge_submission(
                 request.entry.order_id)
             if receipt is not None:
@@ -1513,11 +1522,52 @@ class ConnectedSimulationRobot:
             rejection=rejection,
         )
 
+    def _historical_wedge_quote_eligible(self, observer, candidate_id, ready_epoch, state):
+        """Modeled source/owner eligibility, never live transport authority."""
+        from terminal.application.triangle_impulse_entry import wedge_owned_order_identity_valid
+
+        source = self._causal_ingress
+        previous = self._historical_owner_book
+        venue = self.session.exchange
+        if (source is None or source.continuity_failed
+                or self._historical_protection_ingress.continuity_failed
+                or state != source.current_book_state
+                or previous is None or previous != venue._l2_book
+                or self._historical_owner_generation != source.current_book_generation
+                or state.update_id != previous.update_id + 1
+                or state.sequence <= previous.sequence
+                or state.available_at_ms != self.virtual_clock_ms()):
+            return False
+        mode = self._store.get_robot_autopilot_state(self.account_id)
+        if mode is not None and mode.mode == "PAPER_AUTO" and source.current_pinned_book_sha256 is None:
+            return False
+        runtime = self._store.get_robot_runtime_state(self.account_id)
+        record = self._store.get_robot_candidate(candidate_id)
+        if (runtime is None or runtime.version != ready_epoch
+                or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY"
+                or record is None or record.trading_account_id != self.account_id
+                or record.status != "APPROVED" or venue.pending is None):
+            return False
+        order = self._store.get_paper_limit(venue.pending.order_id, self.account_id)
+        if (not wedge_owned_order_identity_valid(record, order, account=self.account_id)
+                or order.status != "open" or order.filled_quantity != 0):
+            return False
+        return observer.wedge_impulse_event_valid(
+            record, self.market_book(state.symbol), ready_version=ready_epoch,
+            now_ms=self.virtual_clock_ms())
+
+    def _release_retired_historical_wedge_pin(self):
+        observer = self._historical_wedge_entry_observer
+        if observer is not None and self.session.exchange.pending is None:
+            self._historical_wedge_entry_observer = None
+            observer.release_wedge_entry_pin()
+
     def _dispatch_simulation_wedge(self, observer, record, ready_epoch):
         if self._instrument is None or record.trading_account_id != self.account_id:
             return False
         if not observer.pin_wedge_recent_for_entry(record):
             return False
+        retained = False
         try:
             reasons = []
             committed = self._commit_simulation_wedge(
@@ -1532,12 +1582,20 @@ class ConnectedSimulationRobot:
             self._source_candidate_id = committed.candidate_id
             if committed.candidate_id not in self._source_candidate_ids:
                 self._source_candidate_ids.append(committed.candidate_id)
-            self._submit_simulation_impulse_intent(
-                committed, intent_key="wedge_impulse_intent",
-            )
+            if self.session.exchange.account_quote_protection_enabled:
+                self._submit_simulation_impulse_intent(
+                    committed, intent_key="wedge_impulse_intent",
+                    quote_eligible=lambda state: self._historical_wedge_quote_eligible(
+                        observer, committed.candidate_id, ready_epoch, state))
+                self._historical_wedge_entry_observer = observer
+                retained = True
+            else:
+                self._submit_simulation_impulse_intent(
+                    committed, intent_key="wedge_impulse_intent")
             return True
         finally:
-            observer.release_wedge_entry_pin()
+            if not retained:
+                observer.release_wedge_entry_pin()
 
     def create_passive_flow_driver(self, ingress, *, history=None):
         """Bind the native observer to the isolated protected execution port."""
@@ -2145,6 +2203,7 @@ class ConnectedSimulationRobot:
         )
         self._historical_owner_book = state
         self._historical_owner_generation = source_generation
+        self._release_retired_historical_wedge_pin()
         return result[0]
 
     def after_historical_events(self, fills: tuple, events: tuple, *, drive: bool = True) -> None:
@@ -2205,6 +2264,7 @@ class ConnectedSimulationRobot:
                 self._apply_fill(fill, event.order_id)
         if any(event.kind in ("FILLED", "PARTIALLY_FILLED") for event in events):
             self._monitor.process_authoritative_fill(self.session.account.symbol)
+        self._release_retired_historical_wedge_pin()
         if drive:
             self._drive_robot()
 
@@ -2281,6 +2341,7 @@ class ConnectedSimulationRobot:
                     updated_at_ms=event.virtual_time_ms,
                 )
             self._historical_cancel_event_index = len(events)
+            self._release_retired_historical_wedge_pin()
         plan = venue._active_protection
         if venue.execution_mode == "HISTORICAL_L2" and plan is not None:
             candidate = self._store.get_robot_candidate(self._source_candidate_id)
