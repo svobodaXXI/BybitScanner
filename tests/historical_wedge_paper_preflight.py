@@ -60,6 +60,7 @@ class NextQuoteWitness:
     committed: object
     order: object
     ready_version: int
+    additional_wait_ms: int = 0
     quotes: int = 0
     fenced: int = 0
     no_liquidity: int = 0
@@ -78,6 +79,8 @@ class NextQuoteWitness:
             return
         if now > self.intent["expires_at_ms"]:
             self.result = {"status": "NO_MATCH_WITHIN_DEADLINE"}
+            return
+        if now < self.intent["decision_ms"] + self.additional_wait_ms:
             return
         if self.first_quote_ms is None:
             self.first_quote_ms = now
@@ -104,13 +107,14 @@ class NextQuoteWitness:
             "decision_ms": self.intent["decision_ms"],
             "expires_at_ms": self.intent["expires_at_ms"],
             "first_quote_ms": self.first_quote_ms,
+            "additional_wait_ms": self.additional_wait_ms,
             "quotes": self.quotes, "fenced": self.fenced,
             "no_liquidity": self.no_liquidity,
             "result": self.result or {"status": "NO_MATCH_OBSERVED"},
             "source": "MODELED_ARCHIVE_NOT_PAPER_AUTHORITY",
             "limitations": [
                 "source_current_assumed_for_quote_check_only",
-                "zero_additional_dispatch_and_owner_latency",
+                "post_commit_wait_sensitivity_only_not_dispatch_or_owner_latency",
                 "no_live_coverage_or_portfolio_witness",
                 "no_counterfactual_STOP_TAKE_settlement",
             ],
@@ -168,7 +172,12 @@ def main():
             if not wedge_owned_order_identity_valid(
                     committed, order, account=robot.account_id):
                 raise RuntimeError("archive durable Wedge order is unproven")
-            witnesses.append(NextQuoteWitness(original, committed, order, ready_epoch))
+            # Keep the canonical intent and expiry frozen. This only tests
+            # how much later the original quote stream could still match an
+            # already committed order, not whether a delayed commit is valid.
+            for wait_ms in (0, 500, 1000, 2000, 4000, 4421):
+                witnesses.append(NextQuoteWitness(
+                    original, committed, order, ready_epoch, additional_wait_ms=wait_ms))
         return committed
 
     def observe(robot, state, **kwargs):
@@ -189,7 +198,8 @@ def main():
         run_archive_with_native_reservation(archive_main)
     reports = [w.report() for w in witnesses]
     print("PAPER_NEXT_QUOTE_PREFLIGHT", json.dumps(reports, sort_keys=True), flush=True)
-    if not reports or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in reports):
+    baseline = [r for r in reports if r["additional_wait_ms"] == 0]
+    if not baseline or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in baseline):
         raise SystemExit("no conditional PAPER next-quote match; do not infer readiness")
 
 

@@ -3728,9 +3728,17 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
 
+    def test_wedge_prepared_dispatch_with_half_second_arm_and_fresh_quote(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_delay_ms=500)
+
+    def test_wedge_prepared_dispatch_refuses_stale_book_after_arm(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_delay_ms=1001, dispatch_expect_refusal=True)
+
     def test_wedge_prepared_dispatch_refuses_after_coverage_delay(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
-                                    dispatch_delay_ms=5001)
+                                    dispatch_delay_ms=5001, dispatch_expect_refusal=True)
 
     def test_mirror_native_paper_entry_reuses_campaign_and_structural_stop(self):
         self._native_boundary_entry(wedge=False, mirror=True)
@@ -3770,7 +3778,7 @@ class ObserverTests(unittest.TestCase):
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
                                hs_retire=False, prepared_dispatch=False, stale_portfolio=False,
-                               dispatch_delay_ms=0):
+                               dispatch_delay_ms=0, dispatch_expect_refusal=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -4310,6 +4318,8 @@ class ObserverTests(unittest.TestCase):
                         def delayed_arm(symbol):
                             result = original_arm(symbol)
                             clock[0] += dispatch_delay_ms
+                            if dispatch_delay_ms and not dispatch_expect_refusal:
+                                current_book[0] = book("101.5", "102")
                             return result
 
                         def release(symbol):
@@ -4319,7 +4329,7 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(owner, "_arm_robot_entry_coverage", side_effect=delayed_arm), patch.object(
                                 owner, "_release_robot_entry_coverage", side_effect=release):
                             committed = owner._dispatch_wedge_impulse_entry(record, started.version)
-                        if dispatch_delay_ms:
+                        if dispatch_expect_refusal:
                             self.assertIsNone(committed)
                             self.assertEqual(released, [symbol.value])
                             self.assertIsNone(observer.get_pinned_wedge_recent(record))
@@ -4545,18 +4555,21 @@ class ObserverTests(unittest.TestCase):
                                  {symbol.value: "ENTRY_PENDING"})
                 self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
                     account, symbol)))
-                quote_witness = None
+                quote_witness = delayed_quote_witness = None
                 if wedge and prepared_dispatch:
                     from tests.historical_wedge_paper_preflight import NextQuoteWitness
-                    quote_witness = NextQuoteWitness(
-                        record, committed, runtime.call(lambda owner:
-                            owner.store.get_paper_limit(order_id, account)), started.version)
+                    original_order = runtime.call(lambda owner:
+                        owner.store.get_paper_limit(order_id, account))
+                    quote_witness = NextQuoteWitness(record, committed, original_order, started.version)
+                    delayed_quote_witness = NextQuoteWitness(
+                        record, committed, original_order, started.version, additional_wait_ms=200)
 
                 def event(event_id, bid, ask):
                     clock[0] += 100
                     current_book[0] = book(bid, ask)
                     if quote_witness is not None:
                         quote_witness.observe(current_book[0])
+                        delayed_quote_witness.observe(current_book[0])
                     return runtime.call(lambda owner: owner.process_robot_market_event(
                         symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
                 if target_before_fill:
@@ -4589,6 +4602,10 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(report["result"]["status"], "CONDITIONAL_MATCH")
                     self.assertEqual(Decimal(report["result"]["quantity"]), trade.entry_quantity)
                     self.assertEqual(Decimal(report["result"]["vwap"]), trade.average_entry)
+                    delayed = delayed_quote_witness.report()
+                    self.assertEqual(delayed["quotes"], 1)
+                    self.assertEqual(delayed["fenced"], 0)
+                    self.assertEqual(delayed["result"], report["result"])
                 key = PositionKey(account, Category.LINEAR, symbol, 0)
                 protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
                 self.assertIsNotNone(protection)
