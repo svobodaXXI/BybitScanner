@@ -15,6 +15,7 @@ from unittest.mock import patch
 from robot_state_machine import wedge_flow_bounds
 from terminal.application.triangle_impulse_entry import wedge_owned_order_identity_valid
 from terminal.domain.models import Price, Quantity
+from terminal.market_data.passive_box_replay import BoundaryCrossingObservation
 from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 from terminal.paper.matching import match_limit_order
 
@@ -54,6 +55,31 @@ def conditional_quote_match(original, committed, order, book, *, ready_version, 
     return ("CONDITIONAL_MATCH" if match is not None else "NO_LIQUIDITY"), match
 
 
+def strict_paper_crossing_witness(receipt):
+    """Report one necessary PAPER chronology predicate, never source authority.
+
+    The SIMULATION-only CR allows the confirming book after the first outside
+    print; PAPER's _observe_boundary_crossing requires it strictly after the
+    LAST outside print. Do not treat the archive's relaxed join as PAPER.
+    """
+    crossing = getattr(receipt, "boundary_crossing", None)
+    if not isinstance(crossing, BoundaryCrossingObservation):
+        return {"status": "UNPROVEN"}
+    first = crossing.outside_print_at_ms
+    last = crossing.last_outside_print_at_ms
+    book = crossing.book_event_at_ms
+    if (any(type(stamp) is not int for stamp in (first, last, book))
+            or not 0 <= first <= last or book <= first):
+        return {"status": "UNPROVEN"}
+    return {
+        "status": "STRICT_BOOK_AFTER_LAST_PRINT" if book > last else "SIMULATION_ONLY_CHRONOLOGY",
+        "first_outside_print_ms": first,
+        "last_outside_print_ms": last,
+        "confirming_book_event_ms": book,
+        "book_minus_last_print_ms": book - last,
+    }
+
+
 @dataclass
 class NextQuoteWitness:
     original: object
@@ -61,6 +87,7 @@ class NextQuoteWitness:
     order: object
     ready_version: int
     additional_wait_ms: int = 0
+    strict_crossing: dict | None = None
     quotes: int = 0
     fenced: int = 0
     no_liquidity: int = 0
@@ -112,6 +139,7 @@ class NextQuoteWitness:
             "no_liquidity": self.no_liquidity,
             "result": self.result or {"status": "NO_MATCH_OBSERVED"},
             "source": "MODELED_ARCHIVE_NOT_PAPER_AUTHORITY",
+            "paper_crossing_chronology": self.strict_crossing or {"status": "UNPROVEN"},
             "limitations": [
                 "source_current_assumed_for_quote_check_only",
                 "post_commit_wait_sensitivity_only_not_dispatch_or_owner_latency",
@@ -163,6 +191,8 @@ def main():
         return results
 
     def capture(robot, original, ready_epoch, **kwargs):
+        receipt = kwargs["get_pinned_receipt"](original)
+        strict_crossing = strict_paper_crossing_witness(receipt)
         committed = commit(robot, original, ready_epoch, **kwargs)
         if committed is not None:
             if not robot.account_id.value.startswith("simulation:"):
@@ -177,7 +207,8 @@ def main():
             # already committed order, not whether a delayed commit is valid.
             for wait_ms in (0, 500, 1000, 2000, 4000, 4421):
                 witnesses.append(NextQuoteWitness(
-                    original, committed, order, ready_epoch, additional_wait_ms=wait_ms))
+                    original, committed, order, ready_epoch, additional_wait_ms=wait_ms,
+                    strict_crossing=strict_crossing))
         return committed
 
     def observe(robot, state, **kwargs):
@@ -201,6 +232,9 @@ def main():
     baseline = [r for r in reports if r["additional_wait_ms"] == 0]
     if not baseline or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in baseline):
         raise SystemExit("no conditional PAPER next-quote match; do not infer readiness")
+    if any(r["paper_crossing_chronology"]["status"] != "STRICT_BOOK_AFTER_LAST_PRINT"
+           for r in baseline):
+        raise SystemExit("strict PAPER crossing chronology unproven; do not infer readiness")
 
 
 if __name__ == "__main__":
