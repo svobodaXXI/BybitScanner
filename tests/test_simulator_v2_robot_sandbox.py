@@ -41,6 +41,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ((D("99"), D("2")),), ((D("101"), D("2")),),
         )
         robot = object.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
@@ -99,6 +100,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ((D("99"), D("2")),), ((D("101"), D("2")),),
         )
         robot = object.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._require_open = MagicMock()
         robot._source_candidate_id = "candidate"
         robot._historical_quote_owner_observed = False
@@ -1046,6 +1048,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         applied = []
         processed = []
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
@@ -1119,6 +1122,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         store.get_execution.return_value = object()
 
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
@@ -1231,6 +1235,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         store.get_execution.return_value = object()
 
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
