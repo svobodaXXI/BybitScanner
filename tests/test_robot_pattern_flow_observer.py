@@ -3740,6 +3740,18 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     dispatch_delay_ms=5001, dispatch_expect_refusal=True)
 
+    def test_wedge_prepared_dispatch_unfilled_order_expires_without_late_fill(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    no_liquidity_expiry=True)
+
+    def test_wedge_prepared_dispatch_partial_entry_then_native_take(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    partial_exit="TAKE")
+
+    def test_wedge_prepared_dispatch_partial_entry_then_native_stop(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    partial_exit="STOP")
+
     def test_mirror_native_paper_entry_reuses_campaign_and_structural_stop(self):
         self._native_boundary_entry(wedge=False, mirror=True)
 
@@ -3778,7 +3790,8 @@ class ObserverTests(unittest.TestCase):
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
                                hs_retire=False, prepared_dispatch=False, stale_portfolio=False,
-                               dispatch_delay_ms=0, dispatch_expect_refusal=False):
+                               dispatch_delay_ms=0, dispatch_expect_refusal=False,
+                               no_liquidity_expiry=False, partial_exit=None):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -4012,13 +4025,13 @@ class ObserverTests(unittest.TestCase):
             release_box_flow_handoff=lambda _: None,
         )
         clock = [offset - 4 * 3_600_000]
-        def book(bid, ask):
+        def book(bid, ask, depth="1000"):
             if descending:
                 bid, ask = reflected_price(ask), reflected_price(bid)
             return NormalizedOrderBook(
                 symbol=symbol, health=BookHealth.READY, received_at_ms=clock[0],
-                bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal("1000"))),),
-                asks=(PriceLevel(Price(Decimal(ask)), Quantity(Decimal("1000"))),),
+                bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal(depth))),),
+                asks=(PriceLevel(Price(Decimal(ask)), Quantity(Decimal(depth))),),
                 available_depth=1, source_generation=1,
                 source_sequence=clock[0], source_update_id=clock[0],
                 source_event_at_ms=clock[0],
@@ -4564,14 +4577,55 @@ class ObserverTests(unittest.TestCase):
                     delayed_quote_witness = NextQuoteWitness(
                         record, committed, original_order, started.version, additional_wait_ms=200)
 
-                def event(event_id, bid, ask):
+                def event(event_id, bid, ask, depth="1000"):
                     clock[0] += 100
-                    current_book[0] = book(bid, ask)
+                    current_book[0] = book(bid, ask, depth)
                     if quote_witness is not None:
                         quote_witness.observe(current_book[0])
                         delayed_quote_witness.observe(current_book[0])
                     return runtime.call(lambda owner: owner.process_robot_market_event(
                         symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
+                if no_liquidity_expiry:
+                    # Reproduce the *class* of the Rising archive refusal with
+                    # synthetic quotes, through the real serialized PAPER owner.
+                    # Never fabricate an archived quote or extend the frozen TTL.
+                    intent = committed.robot_state["execution"][intent_key]
+                    price = original_order.price
+                    tick = instrument.tick_size
+                    self.assertLess(price + tick, Decimal(intent["take_price"]))
+                    event("wedge-no-liquidity", str(price), str(price + tick))
+                    self.assertEqual(quote_witness.report()["no_liquidity"], 1)
+                    self.assertTrue(event_valid(
+                        committed, current_book[0], ready_version=started.version,
+                        now_ms=clock[0]))
+                    pending = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                    self.assertEqual(pending.status, "open")
+                    self.assertEqual(pending.filled_quantity, 0)
+                    # A formerly executable quote arriving after expiry cannot
+                    # resurrect the order. The existing monitor owns retirement.
+                    clock[0] = intent["expires_at_ms"]
+                    event("wedge-marketable-after-deadline", "101.5", "102")
+                    self.assertFalse(event_valid(
+                        committed, current_book[0], ready_version=started.version,
+                        now_ms=clock[0]))
+                    self.assertTrue(runtime.call(lambda owner:
+                        owner._robot_breakout_monitor._advance_one(committed)))
+                    retired = runtime.call(lambda owner: owner.store.get_robot_candidate(record.candidate_id))
+                    self.assertEqual(retired.status, "INVALIDATED")
+                    self.assertEqual(retired.robot_state["execution"]["stopped_without_entry_reason"],
+                                     "WEDGE_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+                    order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                    self.assertEqual(order.status, "cancelled")
+                    self.assertEqual(order.filled_quantity, 0)
+                    self.assertFalse(runtime.call(lambda owner:
+                        owner.store.load_executions_for_order(account, order.order_id)))
+                    self.assertEqual(runtime.call(lambda owner:
+                        owner.store.load_active_paper_limits(account, symbol)), ())
+                    self.assertIsNone(runtime.call(lambda owner:
+                        owner.store.get_open_robot_trade_for_symbol(account, symbol)))
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_runtime_state(
+                        account)).recovery_status, "READY")
+                    return
                 if target_before_fill:
                     event("mirror-target-before-fill", "109", "109.1")
                     event("mirror-return-after-target", "101.5", "102")
@@ -4588,13 +4642,27 @@ class ObserverTests(unittest.TestCase):
                 event("triangle-inside", "99.9", "100")
                 order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
                 self.assertEqual(order.filled_quantity, 0)
-                event("triangle-fill", "101.5", "102")
+                if partial_exit is not None:
+                    step = instrument.quantity_step
+                    partial_quantity = (original_order.quantity / 2 // step) * step
+                    self.assertGreaterEqual(partial_quantity, instrument.min_order_quantity)
+                    self.assertLess(partial_quantity, original_order.quantity)
+                    event("wedge-partial-fill", "101.5", "102", str(partial_quantity))
+                else:
+                    event("triangle-fill", "101.5", "102")
                 trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
                 self.assertIsNotNone(trade, "native ordered event did not finalize the Triangle fill")
                 self.assertEqual(trade.candidate_id, record.candidate_id)
                 self.assertEqual(trade.direction, direction)
                 self.assertEqual(trade.entry_path, "LIMIT")
                 self.assertGreater(trade.entry_quantity, 0)
+                if partial_exit is not None:
+                    order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                    self.assertEqual(order.status, "cancelled")
+                    self.assertEqual(order.filled_quantity, partial_quantity)
+                    self.assertEqual(trade.entry_quantity, partial_quantity)
+                    self.assertEqual(runtime.call(lambda owner:
+                        owner.store.load_active_paper_limits(account, symbol)), ())
                 if quote_witness is not None:
                     report = quote_witness.report()
                     self.assertEqual(report["quotes"], 2)
@@ -4829,10 +4897,14 @@ class ObserverTests(unittest.TestCase):
                 # the actual SHORT TAKE back before constructing the book.
                 take = (Decimal(reflected_price(protection.take_profit))
                         if descending else protection.take_profit)
-                event("triangle-take", str(take + instrument.tick_size),
-                      str(take + 2 * instrument.tick_size))
+                if partial_exit == "STOP":
+                    stop = protection.stop_loss
+                    event("wedge-partial-stop", str(stop - instrument.tick_size), str(stop))
+                else:
+                    event("triangle-take", str(take + instrument.tick_size),
+                          str(take + 2 * instrument.tick_size))
                 closed = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
-                self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertEqual(closed.exit_reason, "STOP" if partial_exit == "STOP" else "TAKE")
                 self.assertIsNotNone(closed.exit_time_ms)
                 position = runtime.call(lambda owner: owner.store.get_position_projection(key))
                 self.assertEqual(position.side.value, "Flat")
