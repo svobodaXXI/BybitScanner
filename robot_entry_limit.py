@@ -758,12 +758,7 @@ def _build_boundary_impulse_limit_research(
                     or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
                     or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
                            <= crossing.last_outside_print_at_ms < receipt.end_ms
-                    or not (
-                        (crossing.outside_print_at_ms
-                         if wedge and account != "paper"
-                         else crossing.last_outside_print_at_ms)
-                        < crossing.book_event_at_ms < receipt.end_ms
-                    )
+                    or not crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
                     or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
                 raise RobotEntryLimitError(f"{family} directional impulse not confirmed", code="COMMIT_QUOTE_IMPULSE")
             if head_shoulders:

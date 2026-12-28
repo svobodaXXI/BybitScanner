@@ -1,6 +1,6 @@
 # CR-HISTORICAL-PAPER-ENTRY-PARITY-001
 
-Status: PROPOSED — owner approval required for changes to historical execution semantics. Audit-only regression is in scope of the owner request on 2026-12-28. No runtime, merge, release, LIVE, VPS or MIRROR authority.
+Status: OWNER AUTHORIZED for implementation in the draft PR on 2026-12-28 (owner continuation «э» following the parity-contract proposal). No runtime, merge, release, LIVE, VPS or MIRROR authority.
 
 ## Defect and evidence
 
@@ -24,3 +24,7 @@ NautilusTrader LGPL-3.0, reference only (no copied source/dependencies): exchang
 ## Current audit patch
 
 Extends the existing historical Wedge preflight, not a second engine: actual immutable SIMULATION fill receipts versus first conditional canonical quote match, explicit divergence even when a historical order filled on a different quote. Modeled-only source and chronology flags unchanged. No production code change. This comparison alone is not full end-to-end parity.
+
+## First implementation slice
+
+Remove the SIMULATION-only relaxed chronology from the shared native precheck, exact Wedge receipt join and quote construction. Existing PAPER conditions are unchanged; both namespaces now require a confirming book strictly later than the last outside print. Existing two-direction regression now verifies same-millisecond rejection in both namespaces and keeps the valid receipt/source-clock negative cases. Full archive and integrated acceptance remain pending; this is not execution or end-to-end parity.

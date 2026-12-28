@@ -1015,7 +1015,7 @@ class L200WindowTests(unittest.TestCase):
             build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
         )
         from terminal.market_data.passive_box_replay import (
-            recent_wedge_window, join_wedge_recent_prints,
+            recent_wedge_window, join_wedge_recent_prints, native_boundary_window_actionable,
         )
         record, snapshot, _, recent, window, now = self.recent_fixture()
         frames = deepcopy(snapshot["book_frames"])
@@ -1128,17 +1128,24 @@ class L200WindowTests(unittest.TestCase):
                         window=window, decision_ms=now,
                         account="simulation:wedge-test")
                     self.assertIsNotNone(continued)
-                    self.assertIsNotNone(continued.boundary_crossing)
-                    self.assertEqual(
-                        continued.boundary_crossing.last_outside_print_at_ms, stamp)
-                    self.assertEqual(
-                        continued.boundary_crossing.book_event_at_ms, stamp)
+                    self.assertIsNone(continued.boundary_crossing)
+                    bounds = lambda at: wedge_flow_bounds(
+                        record, at, account=record.trading_account_id.value)
+                    self.assertTrue(native_boundary_window_actionable(
+                        record, data, cursor, directions=(direction,), window=window,
+                        decision_ms=now, bounds_at_ms=bounds))
+                    self.assertFalse(native_boundary_window_actionable(
+                        record, continued_data, cursor, directions=(direction,), window=window,
+                        decision_ms=now, bounds_at_ms=bounds))
                     record.trading_account_id = paper_account
                     strict = join_wedge_recent_prints(
                         record, continued_data, cursor, continued_response,
                         window=window, decision_ms=now)
                     self.assertIsNotNone(strict)
                     self.assertIsNone(strict.boundary_crossing)
+                    self.assertFalse(native_boundary_window_actionable(
+                        record, continued_data, cursor, directions=(direction,), window=window,
+                        decision_ms=now, bounds_at_ms=bounds))
                     record.trading_account_id = SimpleNamespace(
                         value="simulation:wedge-test")
 
@@ -1189,24 +1196,28 @@ class L200WindowTests(unittest.TestCase):
                         record, continued, book, tick_size=D("0.01"), now_ms=now)
                 try:
                     record.trading_account_id = SimpleNamespace(value="simulation:wedge-test")
+                    with self.assertRaises(RobotEntryLimitError):
+                        build_wedge_impulse_limit_research(
+                            record, continued, book, tick_size=D("0.01"), now_ms=now,
+                            account="simulation:wedge-test")
                     accepted = build_wedge_impulse_limit_research(
-                        record, continued, book, tick_size=D("0.01"), now_ms=now,
+                        record, receipt, book, tick_size=D("0.01"), now_ms=now,
                         account="simulation:wedge-test")
                     self.assertEqual(accepted.request.side, quote.request.side)
-                    last_print = continued.boundary_crossing.last_outside_print_at_ms
+                    last_print = crossing.last_outside_print_at_ms
                     fresh_book = replace(
                         book, source_event_at_ms=last_print,
                         source_matching_engine_cts_ms=last_print)
                     self.assertEqual(
                         build_wedge_impulse_limit_research(
-                            record, continued, fresh_book, tick_size=D("0.01"),
+                            record, receipt, fresh_book, tick_size=D("0.01"),
                             now_ms=now, account="simulation:wedge-test").request.side,
                         quote.request.side)
                     for clock in ("source_event_at_ms", "source_matching_engine_cts_ms"):
                         with self.subTest(stale_clock=clock):
                             with self.assertRaises(RobotEntryLimitError):
                                 build_wedge_impulse_limit_research(
-                                    record, continued,
+                                    record, receipt,
                                     replace(fresh_book, **{clock: last_print - 1}),
                                     tick_size=D("0.01"), now_ms=now,
                                     account="simulation:wedge-test")
