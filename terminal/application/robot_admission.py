@@ -246,7 +246,7 @@ def _reserve_direction_bound_first_impulse(
             "ROBOT_BOUNDARY_ENTRY_QUOTE_REFUSED reason=COMMIT_RESERVATION_QUOTE_UNPROVEN detail=%s",
             str(exc),
         )
-        return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
+        return _box_reject(rejection, exc.code or "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
     if head_shoulders and proposal.previous_stop_exec_id is not None:
@@ -413,7 +413,7 @@ def _read_fixed_direction_impulse_reservation(
             "ROBOT_BOUNDARY_ENTRY_QUOTE_REFUSED reason=COMMIT_RESERVATION_QUOTE_UNPROVEN detail=%s",
             str(exc),
         )
-        return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
+        return _box_reject(rejection, exc.code or "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
 
