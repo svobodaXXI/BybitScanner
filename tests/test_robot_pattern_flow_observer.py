@@ -3725,6 +3725,22 @@ class ObserverTests(unittest.TestCase):
                 run_archive_with_native_reservation(refuse)
             self.assertEqual(os.environ[key], "0")
 
+    def test_archive_preflight_distinguishes_strict_paper_crossing_from_simulation(self):
+        from tests.historical_wedge_paper_preflight import strict_paper_crossing_witness
+        from terminal.market_data.passive_box_replay import BoundaryCrossingObservation
+
+        for book_ms, expected in ((102, "SIMULATION_ONLY_CHRONOLOGY"),
+                                  (103, "SIMULATION_ONLY_CHRONOLOGY"),
+                                  (104, "STRICT_BOOK_AFTER_LAST_PRINT")):
+            crossing = BoundaryCrossingObservation(
+                99, 101, 103, 2, book_ms, 105, Decimal("100"),
+                Decimal("101"), Decimal("102"), True,
+            )
+            observed = strict_paper_crossing_witness(SimpleNamespace(boundary_crossing=crossing))
+            self.assertEqual(observed["status"], expected)
+            self.assertEqual(observed["book_minus_last_print_ms"], book_ms - 103)
+        self.assertEqual(strict_paper_crossing_witness(None)["status"], "UNPROVEN")
+
     def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
 
