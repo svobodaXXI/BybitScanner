@@ -18,6 +18,8 @@ from tools.github_status_reporter import _safe_snapshot, observe
 
 MAX_WIRE = 4096
 MAX_AGE = 300
+# Existing VPS recipient is not authorized for the Windows-only operation.
+VPS_DIAGNOSTIC_AUDIENCE = "a8d0642430be4f578f86824885f8e370"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _SIGNATURE = re.compile(r"[0-9a-f]{128}")
 _REQUEST_FIELDS = {"version", "operation", "audience", "request_id", "issued_at", "expires_at"}
@@ -99,7 +101,9 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status"):
+    if operation == "palantir_native_entry" and audience == VPS_DIAGNOSTIC_AUDIENCE:
+        raise ValueError("separate PC audience required")
+    if operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
@@ -239,6 +243,58 @@ def _safe_pin_status(raw):
     return raw
 
 
+_NATIVE_ENTRY_STAGE_COUNTS = frozenset((
+    "pool_pass", "selector_exception", "eligible", "selected",
+    "context_unavailable", "host_or_promotion_unproven", "cursor_ready",
+    "window_ready", "window_unproven", "window_ack_warmup", "window_stale",
+    "window_empty_tape", "boundary_trigger_absent", "fixed_trigger_absent",
+    "boundary_trigger_input_unproven", "boundary_trigger_book_unproven",
+    "boundary_trigger_crossing_absent", "boundary_trigger_acceleration_absent",
+    "actionable", "pool_exception", "boundary_rest_attempt",
+    "boundary_join_unproven", "boundary_owner_notified",
+    "boundary_owner_committed", "boundary_owner_refused",
+    "boundary_owner_outcome_unproven", "boundary_owner_exception",
+))
+
+# Fixed public counters only; unknown reason codes are aggregated, never published.
+NATIVE_ENTRY_REASONS = _NATIVE_ENTRY_STAGE_COUNTS | frozenset((
+    "selector_ids", "activity_live_sparse", "activity_live_fresh", "activity_probe",
+    "activity_sparse", "cursor_frames_or_tape_unproven", "detail_window_stale_tape",
+    "event_wakeup",
+))
+NATIVE_QUOTE_REASONS = frozenset("commit_quote_" + suffix for suffix in (
+    "account", "receipt_clock", "fresh_receipt", "direction", "impulse", "neckline",
+    "geometry", "geometry_mismatch", "book_unavailable", "book_clock", "book_boundary",
+    "tick", "rr", "protective_loss", "protection_unproven", "ready_epoch",
+)) | {"commit_reservation_quote_unproven"}
+
+
+def _safe_native_entry(raw, observed_at):
+    if type(raw) is dict and raw == {"state": "UNKNOWN"}:
+        return raw
+    fields = {"state", "build_sha", "start_ms", "end_ms", "completed_intervals",
+              "gaps", "top_counts", "boundary_counts", "other_top_count",
+              "other_boundary_count", "unattributed", "limited"}
+    if (type(raw) is not dict or set(raw) != fields or raw["state"] != "OBSERVED"
+            or type(raw["build_sha"]) is not str or not _OWNER_SHA.fullmatch(raw["build_sha"])
+            or type(observed_at) is not int
+            or type(raw["start_ms"]) is not int or type(raw["end_ms"]) is not int
+            or not 0 <= raw["start_ms"] < raw["end_ms"] <= observed_at * 1000 + 999
+            or observed_at * 1000 - raw["end_ms"] > 300_000
+            or type(raw["completed_intervals"]) is not int or not 1 <= raw["completed_intervals"] <= 100_000
+            or type(raw["limited"]) is not bool):
+        raise ValueError("unsafe native entry snapshot")
+    for key in ("gaps", "other_top_count", "other_boundary_count", "unattributed"):
+        if type(raw[key]) is not int or not 0 <= raw[key] <= 10_000_000:
+            raise ValueError("unsafe native entry count")
+    for field, allowed in (("top_counts", NATIVE_ENTRY_REASONS), ("boundary_counts", NATIVE_QUOTE_REASONS)):
+        counts = raw[field]
+        if (type(counts) is not dict or not set(counts) <= allowed
+                or any(type(n) is not int or not 1 <= n <= 10_000_000 for n in counts.values())):
+            raise ValueError("unsafe native entry reasons")
+    return raw
+
+
 def _safe_reply(snapshot, request, observed_at=None):
     if request["operation"] == "observe":
         return _safe_snapshot(snapshot)
@@ -248,6 +304,8 @@ def _safe_reply(snapshot, request, observed_at=None):
         return _safe_palantir_box_summary(snapshot)
     if request["operation"] == "palantir_pin_status":
         return _safe_pin_status(snapshot)
+    if request["operation"] == "palantir_native_entry":
+        return _safe_native_entry(snapshot, observed_at)
     return _safe_owner_snapshot(snapshot, request)
 
 
@@ -261,7 +319,7 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                     audience: str, clock: Callable[[], int],
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
                     owner_status=None, paper_activity=None, palantir_box_summary=None,
-                    palantir_pin_status=None) -> bytes:
+                    palantir_pin_status=None, native_entry=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -292,6 +350,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         if palantir_pin_status is None:
             raise ValueError("diagnostic pin reader unavailable")
         snapshot = _safe_pin_status(palantir_pin_status())
+    elif request["operation"] == "palantir_native_entry":
+        if native_entry is None:
+            raise ValueError("native entry reader unavailable")
+        snapshot = native_entry()
     else:
         if owner_status is None:
             raise ValueError("owner status reader unavailable")
@@ -301,6 +363,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
     _request(request, audience, observed_at)
     if request["operation"] == "paper_activity":
         snapshot = _safe_paper_activity(snapshot, request, observed_at)
+    if request["operation"] == "palantir_native_entry":
+        snapshot = _safe_native_entry(snapshot, observed_at)
     payload = {
         "version": 1, "operation": request["operation"], "audience": audience,
         "request_id": request["request_id"], "request_digest": digest,
