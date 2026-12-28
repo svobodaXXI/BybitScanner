@@ -14,6 +14,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -52,6 +53,27 @@ from terminal.persistence.sqlite_store import SQLiteStore
 
 
 LOGGER = logging.getLogger(__name__)
+
+# Diagnostic only: a synchronous observer callback owns one refusal slot.
+# The serialized owner already returns its reason to the off-owner dispatcher;
+# do not add another owner callback, queue, database write or pin.
+_BOUNDARY_REFUSAL_CONTEXT: ContextVar[tuple | None] = ContextVar(
+    "native_boundary_refusal_context", default=None,
+)
+
+
+def note_boundary_owner_refusal(record, reason: str) -> None:
+    """Retain the first canonical reason for the exact in-flight observer call."""
+    context = _BOUNDARY_REFUSAL_CONTEXT.get()
+    if (context is None or context[0] is not record or context[1]
+            or type(reason) is not str or not 0 < len(reason) <= 64
+            or not reason.startswith(("MONITOR_", "DISPATCH_", "OWNER_", "COMMIT_"))
+            or not reason.isascii()
+            or any(not (ch.isupper() or ch.isdigit() or ch == "_") for ch in reason)):
+        return
+    context[1].append(reason)
+
+
 BASE_URL = "https://api.bybit.com"
 _PAPER = TradingAccountId("paper")
 MAX_CANDIDATES_PER_PASS = 1
@@ -2002,20 +2024,31 @@ class PatternFlowObserver:
                     pattern, start, end, decision, json.dumps(failures, separators=(",", ":")),
                 )
                 return False
-            try:
-                self._native_stage("boundary_owner_notified")
-                outcome = callback(host, ready_epoch)
-                self._native_stage("boundary_owner_committed" if outcome is True else
-                                   "boundary_owner_refused" if outcome is False else
-                                   "boundary_owner_outcome_unproven")
-            except Exception as error:
-                self._native_stage("boundary_owner_exception")
-                LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
+            self._notify_boundary_owner(callback, host, ready_epoch)
             return True
         except Exception as error:
             self._native_stage("boundary_attempt_exception")
             LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
             return False
+
+    def _notify_boundary_owner(self, callback, host, ready_epoch) -> None:
+        """Observe the existing boolean outcome and its exact refusal, if supplied."""
+        reasons: list[str] = []
+        token = _BOUNDARY_REFUSAL_CONTEXT.set((host, reasons))
+        try:
+            self._native_stage("boundary_owner_notified")
+            outcome = callback(host, ready_epoch)
+            self._native_stage("boundary_owner_committed" if outcome is True else
+                               "boundary_owner_refused" if outcome is False else
+                               "boundary_owner_outcome_unproven")
+            if outcome is False:
+                self._native_stage(
+                    "boundary_reject_" + (reasons[0].lower() if reasons else "unproven"))
+        except Exception as error:
+            self._native_stage("boundary_owner_exception")
+            LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
+        finally:
+            _BOUNDARY_REFUSAL_CONTEXT.reset(token)
 
     def _boundary_receipts_current(self, record, cached, *, on_failure=None) -> tuple:
         """Check original host and native live tail on one retained lease."""

@@ -1868,6 +1868,13 @@ class RobotBreakoutMonitor:
             triangle_recent_directions, wedge_recent_directions, l_shape_recent_directions, mirror_recent_directions,
             head_shoulders_recent_directions,
         )
+        from terminal.market_data.pattern_flow_observer import note_boundary_owner_refusal
+
+        def refused(reason):
+            logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s", reason)
+            note_boundary_owner_refusal(record, reason)
+            return False
+
         directions = (head_shoulders_recent_directions if head_shoulders else
                       mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                       wedge_recent_directions if wedge else triangle_recent_directions)
@@ -1875,19 +1882,16 @@ class RobotBreakoutMonitor:
                 or record.trading_account_id != self._account_id
                 or type(ready_epoch) is not int
                 or not directions(record, decision_ms=self._now_ms())):
-            logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_SCOPE_OR_STOPPED")
-            return False
+            return refused("MONITOR_SCOPE_OR_STOPPED")
         step = getattr(self._action_executor,
                        "head_shoulders_impulse_entry" if head_shoulders else
                        "mirror_impulse_entry" if mirror else "l_shape_impulse_entry" if l_shape else
                        "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
-            logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_EXECUTOR_OR_BUSY")
-            return False
+            return refused("MONITOR_EXECUTOR_OR_BUSY")
         try:
             if self._stop.is_set():
-                logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_STOP_REQUESTED")
-                return False
+                return refused("MONITOR_STOP_REQUESTED")
             return step(record, ready_epoch) is not None
         finally:
             self._tick_lock.release()
