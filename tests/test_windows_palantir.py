@@ -1,5 +1,6 @@
 """Offline Windows adapter contract; no real Github requests or trading access."""
 import json
+import multiprocessing
 import os
 import subprocess
 from pathlib import Path
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 
 from Crypto.PublicKey import ECC
+from Crypto.Signature import eddsa
 
 from tools import github_diagnostic_protocol as protocol
 from tools import github_diagnostic_issuer as issuer_module
@@ -34,6 +36,15 @@ def snapshot():
                 boundary_refusal_reasons=[dict(reason="commit_quote_book_unavailable", count=2),
                                           dict(reason="SECRET_RAW_REASON", count=1)],
                 boundary_refusal_unattributed=1, evidence_limitations=[])
+
+
+def _crash_after_reservation(directory, wire, issuer_public, responder_seed):
+    # A separate OS process dies after the durable reservation and before
+    # constructing a response. No in-memory journal state survives.
+    WindowsJournal(Path(directory), private=lambda *_: None).process(
+        wire, issuer_public=eddsa.import_public_key(issuer_public),
+        responder_key=eddsa.import_private_key(responder_seed), audience=AUDIENCE,
+        clock=lambda: NOW, fetch=lambda _: None, native_entry=lambda: os._exit(41))
 
 
 class WindowsPalantirTests(unittest.TestCase):
@@ -113,6 +124,29 @@ class WindowsPalantirTests(unittest.TestCase):
                          post=lambda req, reply: seen.append((req, reply)) or True), 1)
         self.assertEqual(seen, [(self.wire, response)])
         self.assertEqual(self.journal().deliver_pending(**delivery, post=lambda *_: False), 0)
+
+    def test_real_process_crash_after_reservation_never_reobserves(self):
+        self.journal().initialize()
+        child = multiprocessing.get_context("spawn").Process(
+            target=_crash_after_reservation,
+            args=(str(self.directory), self.wire,
+                  self.issuer.public_key().export_key(format="raw"), self.responder.seed))
+        child.start()
+        try:
+            child.join(15)
+            self.assertEqual(child.exitcode, 41)
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+            child.close()
+        restarted = self.journal()
+        with self.assertRaisesRegex(ValueError, "already consumed"):
+            restarted.process(self.wire, **(self.args() | {
+                "native_entry": lambda: self.fail("consumed request re-observed")}))
+        self.assertEqual(restarted.deliver_pending(
+            issuer_public=self.issuer.public_key(), responder_public=self.responder.public_key(),
+            audience=AUDIENCE, clock=lambda: NOW, post=lambda *_: self.fail("fabricated response")), 0)
 
     def test_no_auto_initialize_and_no_read_on_failed_reservation(self):
         class ReadCrash:

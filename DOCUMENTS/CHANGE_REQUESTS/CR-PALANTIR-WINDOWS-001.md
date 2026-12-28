@@ -54,3 +54,20 @@ Acceptance requires actual Windows ACL/receipt tests in CI, existing signed
 protocol compatibility and a separate authorized local setup and correlated
 fresh signed reply from the intended running PC. No claim of operational
 Palantir readiness or XP before that evidence.
+
+## Reuse-first source review
+
+- PowerShell OpenSSH portable, `contrib/win32/win32compat/w32-sshfileperm.c`,
+  `check_secure_file_permission` (BSD-style two-clause notice in source):
+  https://github.com/PowerShell/openssh-portable/blob/latestw_all/contrib/win32/win32compat/w32-sshfileperm.c
+  and https://github.com/PowerShell/openssh-portable/blob/latestw_all/LICENCE .
+  It recognizes current user, SYSTEM and Administrators as trusted owner/ACL
+  principals. Our directory and allow-ACE policy is stricter; no code copied.
+- OpenTelemetry Collector (Apache-2.0), `persistent_queue.go` and
+  `persistent_queue_test.go`, specifically
+  `TestPersistentQueueStartWithNonDispatched` and
+  `TestPersistentQueue_ItemDispatchingFinish_ErrorHandling`:
+  https://github.com/open-telemetry/opentelemetry-collector/tree/main/exporter/exporterhelper/internal/queue .
+  Retain the existing BybitScanner receipt/ack logic; additionally exercise a
+  real child-process exit after durable reservation and prove no re-observation
+  and no fabricated delivery. No external collector or queue implementation added.
