@@ -38,7 +38,9 @@ from terminal.application.box_protection_finalizer import (
     cancel_box_aggregate_close_limits,
     finalize_box_protection_obligation,
 )
-from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+from terminal.application.robot_breakout_monitor import (
+    DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS, RobotBreakoutMonitor,
+)
 from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
 from terminal.application.robot_protection_health import make_autopilot_protection_health
 from terminal.application.robot_protection_owner import (
@@ -56,6 +58,7 @@ from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLe
 from terminal.persistence.sqlite_store import ImmutableExecutionConflict, PositionProjectionUpdate, SQLiteStore
 
 
+# Modeled archive coverage only; native BOX admission uses the PAPER freshness policy.
 SIMULATION_ENTRY_BOOK_MAX_AGE_MS = 2000
 
 
@@ -1466,7 +1469,7 @@ class ConnectedSimulationRobot:
                 instrument=instrument,
                 coverage_ready=self._simulation_entry_coverage_ready,
                 clock_ms=self.virtual_clock_ms,
-                max_book_age_ms=SIMULATION_ENTRY_BOOK_MAX_AGE_MS,
+                max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
                 risk_reader=self._simulation_impulse_risk,
                 rejection=reasons,
             )

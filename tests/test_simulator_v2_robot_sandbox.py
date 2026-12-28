@@ -1552,6 +1552,37 @@ class NativeRobotSandboxTests(unittest.TestCase):
         self.assertEqual(
             len(store.load_executions_for_symbol(account_id, symbol)), 2,
         )
+    def test_box_commit_uses_paper_quote_age_policy_and_releases_pin_on_refusal(self):
+        from terminal.application.robot_breakout_monitor import (
+            DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+        )
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot.account_id = TradingAccountId("simulation:box-age")
+        robot._store = MagicMock()
+        robot._store.get_robot_runtime_state.return_value = SimpleNamespace(
+            version=3, mode="ROBOT_RUNNING", recovery_status="READY",
+        )
+        record = SimpleNamespace(
+            trading_account_id=robot.account_id, candidate_id="box",
+            state_revision=1,
+        )
+        robot._simulation_impulse_instrument = MagicMock(return_value=object())
+        robot._submit_simulation_impulse_intent = MagicMock()
+        observer = MagicMock()
+        observer.pin_box_recent_for_entry.return_value = True
+        with patch(
+            "terminal.application.ikigai_box_first_grid.commit_simulation_box_impulse_entry",
+            return_value=None,
+        ) as commit:
+            self.assertFalse(robot._commit_simulation_impulse(observer, record, 3))
+
+        self.assertEqual(commit.call_count, 1)
+        self.assertEqual(commit.call_args.kwargs["max_book_age_ms"],
+                         DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS)
+        robot._submit_simulation_impulse_intent.assert_not_called()
+        observer.release_box_entry_pin.assert_called_once_with()
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
