@@ -216,7 +216,7 @@ if ($env:PALANTIR_TEST_PUBLIC -eq '1') {
                 self.assertEqual(journal._conn.execute("PRAGMA synchronous").fetchone(), (3,))
                 self.assertEqual(journal._load()["entries"], {})
             self.set_acl(path, public=True)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "stage 25"):
                 with journal._lock():
                     self.fail("public directory opened")
 

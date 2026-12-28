@@ -42,21 +42,26 @@ $p = $env:PALANTIR_ACL_TARGET
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $paths = @($p)
 if ($env:PALANTIR_ACL_DIR -eq '1') { $paths += ([System.IO.Path]::GetDirectoryName($p)) }
-foreach ($path in $paths) {
-if ([System.IO.Directory]::Exists($path)) {
-    $a = [System.IO.DirectoryInfo]::new($path).GetAccessControl()
-} else {
-    $a = [System.IO.FileInfo]::new($path).GetAccessControl()
-}
-if ($a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid) { exit 2 }
-if ($env:PALANTIR_ACL_DIR -eq '1' -and -not $a.AreAccessRulesProtected) { exit 2 }
 $allowed = @($sid,'S-1-5-18','S-1-5-32-544')
-$raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($a.GetSecurityDescriptorBinaryForm(),0)
-if ($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0) { exit 2 }
-foreach ($ace in $raw.DiscretionaryAcl) {
-    if ($ace.AceType.ToString() -notin @('AccessAllowed','AccessDenied')) { exit 2 }
-    if ($ace.AceType.ToString() -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $allowed) { exit 2 }
-}
+foreach ($path in $paths) {
+    $isDir = [System.IO.Directory]::Exists($path)
+    if ($isDir) {
+        $a = [System.IO.DirectoryInfo]::new($path).GetAccessControl()
+    } else {
+        $a = [System.IO.FileInfo]::new($path).GetAccessControl()
+    }
+    $owner = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    # Elevated Windows tokens can create files owned by Administrators.
+    # This principal is already privileged and allowed by our explicit ACL.
+    # Directories remain owned by the exact current user.
+    if (($isDir -and $owner -ne $sid) -or (-not $isDir -and $owner -notin $allowed)) { exit 21 }
+    if ($isDir -and -not $a.AreAccessRulesProtected) { exit 22 }
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($a.GetSecurityDescriptorBinaryForm(),0)
+    if ($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0) { exit 23 }
+    foreach ($ace in $raw.DiscretionaryAcl) {
+        if ($ace.AceType.ToString() -notin @('AccessAllowed','AccessDenied')) { exit 24 }
+        if ($ace.AceType.ToString() -eq 'AccessAllowed' -and $ace.SecurityIdentifier.Value -notin $allowed) { exit 25 }
+    }
 }
 exit 0
 """
@@ -99,7 +104,7 @@ def check_private(path, directory=False):
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     if result.returncode:
-        raise ValueError("private ACL unproven")
+        raise ValueError("private ACL unproven (stage %d)" % result.returncode)
 
 
 class WindowsJournal(DiagnosticJournal):

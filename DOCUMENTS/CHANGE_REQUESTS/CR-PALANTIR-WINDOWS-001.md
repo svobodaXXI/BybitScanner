@@ -47,7 +47,7 @@ by this code. The current trusted `diagnostic-issuer` branch is untouched.
 A future reviewed update must select the PC audience and new operation without
 altering the VPS target. The Python entrypoint is one-shot and defaults off;
 a future separate owner-approved scheduler can invoke it. The state directory
-and parent must be explicitly private and owner-protected on local NTFS.
+and parent must be explicitly private and owned by the current user on local NTFS. Files may also be owned by SYSTEM or Administrators (already privileged and explicitly trusted); no other allowed ACL principals.
 Initialization is explicit; missing/corrupt state never auto-initializes.
 
 Acceptance requires actual Windows ACL/receipt tests in CI, existing signed
