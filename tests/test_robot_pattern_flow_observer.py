@@ -3741,6 +3741,44 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(observed["book_minus_last_print_ms"], book_ms - 103)
         self.assertEqual(strict_paper_crossing_witness(None)["status"], "UNPROVEN")
 
+    def test_archive_bounded_entry_witness_preserves_original_depth_and_expiry(self):
+        from tests.historical_wedge_paper_preflight import (
+            append_bounded_quote, write_bounded_entry_witness,
+        )
+        from terminal.domain.models import Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+
+        def book(stamp):
+            return NormalizedOrderBook(
+                symbol=Symbol("AXISUSDT"), health=BookHealth.READY, received_at_ms=stamp,
+                bids=(PriceLevel(Price(Decimal("0.2793")), Quantity(Decimal("38"))),),
+                asks=(PriceLevel(Price(Decimal("0.2794")), Quantity(Decimal("123"))),),
+                available_depth=1, source_generation=1, source_sequence=stamp,
+                source_update_id=stamp, source_event_at_ms=stamp,
+            )
+        capture = {"intent": {"decision_ms": 100, "expires_at_ms": 110}, "quotes": []}
+        with self.assertRaisesRegex(RuntimeError, "predates"):
+            append_bounded_quote(capture, book(99))
+        self.assertTrue(append_bounded_quote(capture, book(101)))
+        self.assertTrue(append_bounded_quote(capture, book(110)))
+        self.assertFalse(append_bounded_quote(capture, book(111)))
+        with self.assertRaisesRegex(RuntimeError, "backwards"):
+            append_bounded_quote(capture, book(109))
+        self.assertEqual(len(capture["quotes"]), 2)
+        self.assertEqual(capture["quotes"][0]["bids"], [["0.2793", "38"]])
+        self.assertEqual(capture["quotes"][0]["asks"], [["0.2794", "123"]])
+        self.assertEqual(capture["quotes"][0]["source_update_id"], 101)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "witness.json"
+            write_bounded_entry_witness(output, capture, [])
+            decoded = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(decoded["intent"], capture["intent"])
+            self.assertEqual(decoded["quotes"], capture["quotes"])
+            self.assertEqual(decoded["source"], "MODELED_ARCHIVE_NOT_PAPER_AUTHORITY")
+            self.assertEqual(decoded["exit_lifecycle"], "NOT_REPLAYED_TO_CLOSE")
+            with self.assertRaises(FileExistsError):
+                write_bounded_entry_witness(output, capture, [])
+
     def test_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True)
 
