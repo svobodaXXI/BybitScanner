@@ -1131,6 +1131,37 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         return reject("boundary_trigger_input_unproven")
 
 
+def native_box_liquidity_hint(record, snapshot, cursor, *, window, decision_ms):
+    """Scheduling-only BOX observation from the identical local join facts.
+
+    No REST overlap, receipt, source completeness or entry authority. Unknown
+    measurements do not displace a peer; the final join/owner rechecks remain.
+    """
+    try:
+        scope = _box_scope(record, decision_ms)
+        if scope is None or window is None:
+            return None
+        start, end = window
+        selected = tuple(asdict(p) for p in snapshot["tape"]["prints"]
+                         if start <= p.timestamp_ms < end)
+        result = _measure_l200_window(
+            cursor, direction=scope.direction, start=start, end=end,
+            decision=decision_ms, raw_prints=selected,
+        )
+        metric = result.observation
+        if metric is None:
+            return None
+        if metric.adverse_quote_break is True:
+            return "box_liquidity_adverse_quote_break"
+        if metric.repeated_recovery_observed is False:
+            return "box_liquidity_no_repeated_recovery"
+        if metric.adverse_quote_break is False and metric.repeated_recovery_observed is True:
+            return "box_liquidity_ready"
+        return None
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
 def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_acceleration=None, simulation_account=None):
     """Cheap necessary acceleration check for selected fixed-direction hosts.
 

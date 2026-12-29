@@ -42,6 +42,7 @@ from terminal.market_data.passive_box_replay import (
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
     native_boundary_window_actionable, native_fixed_window_actionable, native_ack_bound,
+    native_box_liquidity_hint,
     native_window_failure_detail,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
@@ -1221,6 +1222,7 @@ class PatternFlowObserver:
                     self._native_pool_started.pop(symbol, None)
         self._native_stage("selected", len(selected))
         ready = []
+        deferred_boxes = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
             if pinned_context is not None and (
@@ -1390,6 +1392,18 @@ class PatternFlowObserver:
                                 window=window, reason=reason, labels=labels, directions=directions)
                     continue
                 self._native_stage("actionable")
+                if box and self._flow_account == _PAPER:
+                    hint = native_box_liquidity_hint(
+                        host, detached, cursor, window=window, decision_ms=decision)
+                    self._native_stage(hint or "box_liquidity_unproven")
+                    if hint in ("box_liquidity_adverse_quote_break",
+                                "box_liquidity_no_repeated_recovery"):
+                        # This exact local window cannot satisfy the existing
+                        # owner predicates. Prefer other ready peers; retain
+                        # the original opportunity if none exists. Reevaluate
+                        # every pass, never cache a negative scheduling hint.
+                        deferred_boxes.append((lease, checkpoint, box))
+                        continue
                 ready.append((lease, checkpoint, box))
             except Exception:
                 self._native_stage("pool_exception")
@@ -1399,6 +1413,11 @@ class PatternFlowObserver:
         self._native_pool_actionable = {
             checkpoint[0][:4] for _, checkpoint, _ in ready
         }
+        # A locally refused BOX is not actionable for lease retention. If no
+        # other peer is ready, keep its original REST opportunity and full
+        # recheck. The existing round-robin still owns ordering within a tier.
+        if not ready:
+            ready = deferred_boxes
         if not ready:
             # Probe only eligible, not currently watched symbols. An idle
             # REST slot may discover a liquid peer without evicting a warm or

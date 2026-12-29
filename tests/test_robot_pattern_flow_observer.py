@@ -1597,6 +1597,75 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+
+    def test_native_box_liquidity_defers_only_proven_refusal_with_ready_peer(self):
+        flow = "terminal.market_data.pattern_flow_observer"
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT")
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(symbols, capacity=3)
+        for record in records:
+            record.signal_snapshot = {"pattern": "IKIGAI_BOX"}
+            record.robot_state = dict(record.robot_state, phase="BOX_ENTRY_READY")
+        observer._box_capture_path = Path("unused-box.json")
+        observer.bind_box_entry_callback(lambda *args: None)
+        hints = {
+            symbols[0]: "box_liquidity_adverse_quote_break",
+            symbols[1]: "box_liquidity_ready",
+            symbols[2]: None,
+        }
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            record, epoch, context = lease
+            identity = (record.candidate_id, record.state_revision,
+                        record.snapshot_sha256, record.updated_at_ms, epoch)
+            return identity, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        try:
+            with patches[0], patches[1], patches[3], patch.object(
+                    observer, "_resolve_selected_box", side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    flow + ".recent_box_window", return_value=(220000, 240000)), patch(
+                    flow + ".native_fixed_window_actionable", return_value=True), patch(
+                    flow + ".native_box_liquidity_hint",
+                    side_effect=lambda record, *args, **kwargs: hints[record.symbol.value]):
+                picked = []
+                for _ in range(6):
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    picked.append(selected[0].symbol.value)
+                    observer._native_pool_last = selected[0].candidate_id
+                    clock[0] += 1
+                self.assertEqual(picked.count(symbols[1]), 3)
+                self.assertEqual(picked.count(symbols[2]), 3)
+                self.assertNotIn(observer._native_pool[symbols[0]][0],
+                                 observer._native_pool_actionable)
+                self.assertEqual(released, [])
+                self.assertEqual(rest.requests, [])
+                # A formerly refused source is reconsidered immediately.
+                hints[symbols[0]] = "box_liquidity_ready"
+                picked = []
+                for _ in range(6):
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    picked.append(selected[0].symbol.value)
+                    observer._native_pool_last = selected[0].candidate_id
+                    clock[0] += 1
+                self.assertEqual(set(picked), set(symbols))
+                # All-negative is not a permanent exclusion or new veto.
+                hints.update({s: "box_liquidity_no_repeated_recovery" for s in symbols})
+                selected = observer._sync_native_pool(tuple(records), clock[0])
+                self.assertIsNotNone(selected)
+                self.assertEqual(observer._native_pool_actionable, set())
+                self.assertEqual(rest.requests, [])
+                # The historical account never invokes the new PAPER hint.
+                from terminal.domain.models import TradingAccountId
+                with patch.object(observer, "_flow_account", TradingAccountId("simulation:test")), patch(
+                        flow + ".native_box_liquidity_hint") as historical_hint:
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    self.assertIsNotNone(selected)
+                    historical_hint.assert_not_called()
+                    self.assertEqual(len(observer._native_pool_actionable), 3)
+        finally:
+            observer.close()
+
     def test_native_pool_never_reserves_a_seat_over_actionable_hosts(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         records, clock, contexts, released, observer, rest, patches = \
@@ -1872,6 +1941,15 @@ class ObserverTests(unittest.TestCase):
     def test_selected_native_pool_skips_complete_nonaccelerating_box_window(self):
         self._selected_native_pool_ready_peer(competing_flat=True)
 
+    def test_native_pool_real_liquidity_discriminator_advances_qualified_join(self):
+        # Same exact two windows, one REST turn. Disable only the hint to
+        # reconstruct the previous scheduling behavior, not the owner gates.
+        for use_hint in (False, True):
+            with self.subTest(use_hint=use_hint):
+                self._selected_native_pool_ready_peer(
+                    competing_flat=False, both_ready=True, competing_adverse=True,
+                    use_liquidity_hint=use_hint)
+
     def test_selected_native_pool_turn_advances_only_after_rest_attempt(self):
         self._selected_native_pool_ready_peer(competing_flat=False, both_ready=True)
 
@@ -1888,7 +1966,8 @@ class ObserverTests(unittest.TestCase):
 
     def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False,
                                          clock_during_detach=False, witness_io_failure=False,
-                                         expect_raw_omitted=False):
+                                         expect_raw_omitted=False, competing_adverse=False,
+                                         use_liquidity_hint=True):
         from copy import deepcopy
         from dataclasses import replace
         from terminal.market_data.passive_box_replay import (
@@ -1913,6 +1992,18 @@ class ObserverTests(unittest.TestCase):
             frame["data"]["s"] = "ETHUSDT"
         for row in recent2["result"]["list"]:
             row["symbol"] = "ETHUSDT"
+        if competing_adverse:
+            # The exact adverse frozen bid-band break from the shared metric
+            # regression. Preserve trade acceleration and the independent REST
+            # tape. The final book recovers but the window remembers the break.
+            frames = list(source2["book_frames"])
+            levels = ["100", "99", "98", "97", "96"]
+            collapse = [[p, "0"] for p in levels] + [["95", "10"]]
+            recover = [["95", "0"]] + [[p, "10"] for p in levels]
+            for i, bids in ((3, collapse), (4, recover)):
+                received, frame = frames[i]
+                frames[i] = (received, {**frame, "data": {**frame["data"], "b": bids}})
+            source2["book_frames"] = tuple(frames)
         cold = {**source2, "book_frames": tuple(row for row in source2["book_frames"] if row[0] <= now),
                 "tape": {**source2["tape"], "prints": tuple(p for p in source2["tape"]["prints"]
                                                          if p.received_at_ms <= now)}}
@@ -1955,7 +2046,8 @@ class ObserverTests(unittest.TestCase):
             release_box_flow_handoff=lambda ctx: None,
             list_contexts=lambda: ())
         records = [later, first]  # colder source has first policy priority
-        rest = _REST(recent2 if both_ready else recent1, None, None)
+        rest = _REST(recent2 if both_ready and not (competing_adverse and use_liquidity_hint)
+                     else recent1, None, None)
         capture_dir = tempfile.TemporaryDirectory()
         self.addCleanup(capture_dir.cleanup)
         witness = Path(capture_dir.name) / "native-refusal.json"
@@ -1978,9 +2070,44 @@ class ObserverTests(unittest.TestCase):
         failure = (patch("terminal.market_data.pattern_flow_observer.os.replace",
                          side_effect=OSError("diagnostic disk failure"))
                    if witness_io_failure else nullcontext())
+        old_choice = (patch("terminal.market_data.pattern_flow_observer.native_box_liquidity_hint",
+                            return_value=None)
+                      if competing_adverse and not use_liquidity_hint else nullcontext())
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
-                    observer, "_save_box_capture", side_effect=legacy_archive), failure:
+                    observer, "_save_box_capture", side_effect=legacy_archive), failure, old_choice:
+                if competing_adverse:
+                    from terminal.market_data.passive_box_replay import native_box_liquidity_hint
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    chosen = first if use_liquidity_hint else later
+                    skipped = later if use_liquidity_hint else first
+                    self.assertEqual(callbacks, [(chosen.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(rest.requests[0][1]["symbol"], chosen.symbol.value)
+                    self.assertEqual(archive_turns, [(1, 1)])
+                    self.assertEqual(released, [])
+                    self.assertEqual(leases, {"BTCUSDT", "ETHUSDT"})
+                    for record, source in ((first, source1), (later, source2)):
+                        cursor = observer._native_pool[record.symbol.value][2][2]
+                        window = recent_box_window(record, source, cursor, decision_ms=now)
+                        self.assertIsNotNone(window)
+                        self.assertTrue(native_fixed_window_actionable(
+                            record, source, window=window, decision_ms=now))
+                        self.assertEqual(native_box_liquidity_hint(
+                            record, source, cursor, window=window, decision_ms=now),
+                            "box_liquidity_ready" if record is first
+                            else "box_liquidity_adverse_quote_break")
+                    receipt = observer.get_box_recent(chosen)
+                    self.assertIsNotNone(receipt)
+                    self.assertIsNone(observer.get_box_recent(skipped))
+                    self.assertIs(receipt.absorption.observation.adverse_quote_break,
+                                  not use_liquidity_hint)
+                    if use_liquidity_hint:
+                        self.assertTrue(receipt.absorption.observation.repeated_recovery_observed)
+                        self.assertTrue(receipt.print_transition.buy_wave_accelerating)
+                    self.assertFalse(receipt.source_complete)
+                    self.assertFalse(receipt.trading_authorized)
+                    return
                 if both_ready:
                     # Warming or a deferred native turn must not count as a
                     # REST attempt (for example when OPEN management wins).
