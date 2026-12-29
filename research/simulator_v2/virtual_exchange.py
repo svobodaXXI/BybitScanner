@@ -970,8 +970,9 @@ class VirtualExchange:
 
     def reconcile_cancelled_historical_box_entry(
         self, remaining: LimitRequest, *, filled_quantity: Decimal, cancelled_at_ms: int,
+        ttl_expired: bool = False,
     ) -> None:
-        """Project the native owner's cancellation before its protective sweep."""
+        """Project an attested native cancellation at a quote or original TTL."""
         if (self.execution_mode != "HISTORICAL_L2"
                 or not self.account_quote_protection_enabled
                 or self._pending is None or self._pending[0] != remaining
@@ -984,8 +985,12 @@ class VirtualExchange:
                 or self._active_protection.entry.order_id != remaining.order_id
                 or self._active_protection.entry.quantity != filled_quantity
                 or filled_quantity <= 0
-                or self._l2_event_kind != "BOOK"
-                or cancelled_at_ms != self._l2_event_at_ms
+                or (not ttl_expired and (self._l2_event_kind != "BOOK"
+                    or cancelled_at_ms != self._l2_event_at_ms))
+                or (ttl_expired and (self._historical_entry_expiry is None
+                    or cancelled_at_ms <= self._historical_entry_expiry
+                    or (self._l2_event_at_ms is not None
+                        and cancelled_at_ms < self._l2_event_at_ms)))
                 or cancelled_at_ms < self._pending[1]
                 or self._robot_limits or self._robot_markets):
             raise ValueError("historical BOX cancellation identity or chronology unproven")
