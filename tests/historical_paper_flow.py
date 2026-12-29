@@ -4,7 +4,7 @@ from terminal.runtime import paper_http_server
 from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 
 
-def create_historical_paper_observer(hub, database_path, rest, clock_ms):
+def create_historical_paper_observer(hub, database_path, rest, clock_ms, *, box_capture=False):
     database = database_path.resolve(strict=True)
     if (
         database.name != "paper.sqlite3"
@@ -29,7 +29,7 @@ def create_historical_paper_observer(hub, database_path, rest, clock_ms):
     ):
         return paper_http_server._paper_flow_observer(
             hub, database, enabled=True,
-            wedge_capture=False, box_capture=False,
+            wedge_capture=False, box_capture=box_capture,
         )
 
 

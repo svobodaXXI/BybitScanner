@@ -88,11 +88,12 @@ def transfer_axis_snapshot(robot, observation, paper_root):
 
 
 class ExactSourceCloseEvidence:
-    def __init__(self, session, observation, digest, clock_ms):
+    def __init__(self, session, observation, digest, clock_ms, *, scanner=None):
         self.session = session
         self.observation = observation
         self.digest = digest
         self.clock_ms = clock_ms
+        self.scanner = session.wedge_scanner if scanner is None else scanner
 
     def __call__(self, symbol, snapshot):
         from terminal.application.robot_admission import candidate_snapshot_sha256
@@ -106,7 +107,7 @@ class ExactSourceCloseEvidence:
             or self.session.virtual_time_ms != now
             or minute is None
             or minute.end_ms != now
-            or self.observation not in self.session.wedge_scanner.observations
+            or self.observation not in self.scanner.observations
             or candidate_snapshot_sha256(snapshot) != self.digest
         ):
             raise ValueError("Unproven historical source close")

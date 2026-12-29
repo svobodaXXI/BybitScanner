@@ -210,7 +210,7 @@ def _instrument() -> InstrumentSnapshot:
 
 def _make_runtime(
     database_path: Path, *, geometry_index_provider=None,
-    instrument=None, book_provider=None,
+    instrument=None, book_provider=None, box_impulse_paper_enabled=False,
 ) -> PaperRuntime:
     primary = instrument if instrument is not None else _instrument()
 
@@ -225,6 +225,7 @@ def _make_runtime(
         instrument_snapshot=primary,
         instrument_provider=instrument_provider,
         robot_latest_geometry_index_provider=geometry_index_provider,
+        box_impulse_paper_enabled=box_impulse_paper_enabled,
     )
 
 

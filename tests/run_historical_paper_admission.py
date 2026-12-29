@@ -19,7 +19,7 @@ from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from terminal.market_data.instrument_registry import InstrumentRegistry
 
 
-def main():
+def main(*, box=False):
     if os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() == "1":
         raise RuntimeError("Historical first-entry parity requires STOP retry opt-in OFF")
 
@@ -39,20 +39,33 @@ def main():
     from terminal.runtime.paper_http_server import (
         SerializedPaperRuntime, RobotProtectionCoverageManager,
     )
-    from research.simulator_v2.axis_falling_wedge_replay import (
-        BOOK_SHA, TRADE_SHA, REPLAY_END,
-    )
+    archive_root = Path(r"C:\BybitScanner-P0-Replay\historical-data")
+    if box:
+        from tests.historical_box_source import (
+            SYMBOL, BOOK_SHA, TRADE_SHA, REPLAY_END, recover_box_source,
+            stage_box_source, transfer_box_plan, iter_box_market_events,
+        )
+        source_kind = "BOX_PLAN"
+        recover_source, iter_market_events = recover_box_source, iter_box_market_events
+    else:
+        from research.simulator_v2.axis_falling_wedge_replay import (
+            SYMBOL, BOOK_SHA, TRADE_SHA, REPLAY_END, iter_axis_market_events,
+        )
+        source_kind = "SCANNER"
+        recover_source, iter_market_events = recover_axis_source, iter_axis_market_events
 
     registry = InstrumentRegistry(requests.Session())
     registry.refresh()
-    instrument = registry.get("AXISUSDT")
+    instrument = registry.get(SYMBOL)
     assert instrument is not None
     print("INSTRUMENT_IDENTITY", asdict(instrument), flush=True)
 
     terms = replace(
         BoxSimulationRiskTerms(
-            D("0.0001"), D("996"), D("1"), D("1"),
-            D("300"), D("30"), D("0.0006"), D("0.0006"),
+            D("0.000001") if box else D("0.0001"),
+            D("18692") if box else D("996"), D("1"), D("1"),
+            D("1000") if box else D("300"), D("300") if box else D("30"),
+            D("0.0006"), D("0.0006"),
             D("0"), D("0"),
         ),
         tick_size=instrument.tick_size,
@@ -66,9 +79,8 @@ def main():
         (root / "historical-scanner-candidates").mkdir()
 
         with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-            session, observation, chunks = recover_axis_source(
-                r"C:\BybitScanner-P0-Replay\historical-data",
-                root / "cache",
+            session, observation, chunks = recover_source(
+                archive_root, root / "cache",
             )
 
         with ConnectedSimulationRobot(
@@ -76,17 +88,23 @@ def main():
             terms=terms, instrument=instrument,
         ) as robot:
             robot.arm_historical_paper_auto()
-            candidate_id, digest = transfer_axis_snapshot(
-                robot, observation, root,
-            )
-            assert digest == (
-                "fca854f589c5b3df7daae85444f8d279"
-                "cc54e07c8acdbe810e192bf1dafb8b3f"
-            )
+            if box:
+                source = stage_box_source(robot, observation)
+                candidate_id, digest = source.candidate_id, source.snapshot_sha256
+            else:
+                candidate_id, digest = transfer_axis_snapshot(robot, observation, root)
+                assert digest == (
+                    "fca854f589c5b3df7daae85444f8d279"
+                    "cc54e07c8acdbe810e192bf1dafb8b3f"
+                )
+            source_ref = candidate_id
+            print("FROZEN_SOURCE", SYMBOL, candidate_id, digest,
+                  observation.available_at_ms, flush=True)
 
             clock = lambda: session.virtual_time_ms
             evidence = ExactSourceCloseEvidence(
                 session, observation, digest, clock,
+                scanner=session.ikigai_scanner if box else session.wedge_scanner,
             )
 
             from terminal.application.paper_daily_equity import msk_day_start_ms
@@ -99,7 +117,7 @@ def main():
                 DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
             )
 
-            ingress = CausalIngress("AXISUSDT")
+            ingress = CausalIngress(SYMBOL)
             book_provider = _HistoricalBookProvider(
                 ingress,
                 max_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
@@ -110,6 +128,7 @@ def main():
                     lambda: _make_runtime(
                         db, instrument=instrument,
                         book_provider=book_provider,
+                        box_impulse_paper_enabled=box,
                     )
                 )
                 coverage = None
@@ -136,7 +155,7 @@ def main():
                     )
                     observer = create_historical_paper_observer(
                         flow_hub, db, historical_rest,
-                        lambda: runtime_now[0],
+                        lambda: runtime_now[0], box_capture=box,
                     )
                     bind_historical_paper_flow(owner, observer)
                     def configure(rt):
@@ -155,6 +174,9 @@ def main():
                         return started.updated_at_ms
 
                     runtime_now[0] = admission_ms
+                    if box:
+                        owner.call(lambda rt: transfer_box_plan(
+                            rt, source, database_path=db, source_close_ms=admission_ms))
                     print("CAUSAL_READY", owner.call(configure), flush=True)
                     print("REPLAY_CONFIGURATION", {
                         "initial_balance": "5000", "end_exclusive_ms": REPLAY_END,
@@ -166,7 +188,7 @@ def main():
                     ):
                         target = owner.call(
                             lambda rt: rt.autopilot_evidence_target(
-                                "SCANNER", candidate_id,
+                                source_kind, source_ref,
                             )
                         )
                         assert target is not None
@@ -178,14 +200,14 @@ def main():
                         runtime = owner.call(lambda rt: rt)
                         prepared = paper_runtime.prepare_arrival_portfolio(
                             db, runtime._paper_account_id,
-                            source="SCANNER", candidate_ref=candidate_id,
+                            source=source_kind, candidate_ref=source_ref,
                         )
                         assert prepared is not None
                         try:
                             marks = runtime._prepare_autopilot_daily_marks()
                             decision = owner.call(
                                 lambda rt: rt.observe_autopilot_candidate(
-                                    "SCANNER", candidate_id,
+                                    source_kind, source_ref,
                                     handover=True,
                                     daily_marks=marks,
                                     prepared_arrival=prepared,
@@ -194,8 +216,12 @@ def main():
                         finally:
                             prepared.close()
                         assert decision is not None, "Admission not evaluated"
+                        if box and decision.result.outcome != "ALLOW":
+                            print("BOX_ADMISSION_REFUSED", decision.result, flush=True)
+                            return
                         assert decision.result.outcome == "ALLOW", decision.result
                         assert decision.candidate_created, "Candidate not created"
+                        candidate_id = decision.candidate.candidate_id
                         attempt, reserved_risk = owner.call(lambda rt: (
                             rt.store.get_robot_reentry_attempt_index(rt._paper_account_id, candidate_id),
                             rt.store.get_robot_reentry_attempt_risk(rt._paper_account_id, candidate_id),
@@ -223,21 +249,17 @@ def main():
                         from terminal.market_data.pattern_flow_observer import read_active_pattern_candidates
                         from robot_state_machine import wedge_flow_bounds
                         for record in read_active_pattern_candidates(db):
-                            print("WEDGE_SCOPE_WITNESS", {
+                            print("BOX_SCOPE_WITNESS" if box else "WEDGE_SCOPE_WITNESS", {
                                 "status": record.status,
                                 "account": record.trading_account_id.value,
                                 "approved_at_ms": record.approved_at_ms,
                                 "updated_at_ms": record.updated_at_ms,
                                 "decision_ms": runtime_now[0],
                                 "state": record.robot_state,
-                                "bounds": wedge_flow_bounds(record, runtime_now[0]),
+                                "bounds": None if box else wedge_flow_bounds(record, runtime_now[0]),
                             })
 
-                        from research.simulator_v2.axis_falling_wedge_replay import iter_axis_market_events
-
-                        events = iter_axis_market_events(
-                            Path(r"C:\BybitScanner-P0-Replay\historical-data") / "AXISUSDT"
-                        )
+                        events = iter_market_events(archive_root / SYMBOL)
                         delivered = 0
                         passes = 0
                         from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
@@ -295,7 +317,9 @@ def main():
                                 ingress._advance_empty_interval(target)
                                 runtime_now[0] = ingress.clock_ms()
 
-                            original_dispatch = runtime._dispatch_boundary_impulse_entry_once
+                            dispatch_method = ("_dispatch_box_impulse_entry_once" if box
+                                               else "_dispatch_boundary_impulse_entry_once")
+                            original_dispatch = getattr(runtime, dispatch_method)
 
                             def causal_dispatch(*args, **kwargs):
                                 assert "wait" not in kwargs
@@ -309,7 +333,7 @@ def main():
                             started_wall = last_progress = perf_counter()
                             with patch.object(
                                 runtime,
-                                "_dispatch_boundary_impulse_entry_once",
+                                dispatch_method,
                                 causal_dispatch,
                             ):
                                 while True:
@@ -376,6 +400,9 @@ def main():
                             "end_exclusive_ms": REPLAY_END,
                             "instrument": asdict(instrument),
                             "external_rest": "MODELED_ARCHIVE",
+                            "source_kind": source_kind,
+                            "source_snapshot_sha256": digest,
+                            "source_close_ms": admission_ms,
                         }
                         report = Path.home() / (
                             "historical-paper-witness-"
@@ -416,4 +443,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--box", action="store_true")
+    main(box=parser.parse_args().box)
