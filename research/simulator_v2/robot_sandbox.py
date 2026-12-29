@@ -476,6 +476,55 @@ class ConnectedSimulationRobot:
         )
         return make_autopilot_protection_health(coverage, self)()
 
+    def _historical_box_paired_exit(self):
+        """Read the exact existing EXIT-1 and current protected lot from its owner."""
+        venue = self.session.exchange
+        plan = venue.active_protection
+        if (not venue.account_quote_protection_enabled or plan is None
+                or plan.entry.order_id != venue._historical_box_quote_order_id
+                or venue.pending is not None
+                or self._store.load_unresolved_paper_protection_obligations(self.account_id)):
+            return None
+        symbol = Symbol(self.session.account.symbol)
+        active = self._store.load_active_paper_limits_for_account(self.account_id)
+        if not active:
+            return None
+        trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
+        record = self._store.get_robot_candidate(trade.candidate_id) if trade else None
+        owners = self._store.load_box_order_ownership(self._source_candidate_id)
+        entry = self._store.get_paper_limit(plan.entry.order_id, self.account_id)
+        order = active[0]
+        if (len(active) != 1 or len(owners) != 2 or trade is None or trade.pattern != "IKIGAI_BOX"
+                or record is None or record.status != "OPEN"
+                or record.signal_snapshot.get("source_box_candidate_id") != self._source_candidate_id
+                or entry is None or entry.status not in {"filled", "cancelled"}
+                or not any(o.role == "ENTRY" and o.slot == 1 and o.order_id == entry.order_id for o in owners)
+                or not any(o.role == "EXIT" and o.slot == 1 and o.order_id == order.order_id for o in owners)
+                or order.symbol != symbol or order.side.name == plan.entry.side
+                or order.price != trade.take_price or order.price != plan.take_price
+                or order.quantity != entry.filled_quantity
+                or trade.entry_quantity != entry.filled_quantity):
+            raise SimulationExecutionNotConnected("historical BOX paired EXIT ownership mismatch")
+        proof = self._store.prove_box_owned_position(self._source_candidate_id)
+        key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
+        position = self._store.get_position_projection(key)
+        protection = self._store.get_protection_projection(key)
+        if (proof.entry_quantity != entry.filled_quantity
+                or proof.exit_quantity != order.filled_quantity
+                or proof.remaining_quantity != order.quantity - order.filled_quantity
+                or proof.remaining_quantity != plan.entry.quantity
+                or position is None or position.quantity.value != proof.remaining_quantity
+                or position.side is not (PositionSide.LONG if plan.entry.side == "BUY" else PositionSide.SHORT)
+                or protection is None or protection.status != "confirmed_active"
+                or protection.pending_command_id is not None
+                or protection.stop_loss is None or protection.stop_loss != trade.stop_price
+                or not (plan.stop_price <= protection.stop_loss < plan.take_price
+                        if plan.entry.side == "BUY"
+                        else plan.take_price < protection.stop_loss <= plan.stop_price)
+                or protection.take_profit is not None):
+            raise SimulationExecutionNotConnected("historical BOX paired EXIT exposure mismatch")
+        return order, protection.stop_loss
+
     def observe_historical_protection_book(self, state: BookState, *, source_generation: int):
         """Native quote latch/resume; execution requires explicit venue opt-in.
 
@@ -518,6 +567,19 @@ class ConnectedSimulationRobot:
         )
 
         venue = self.session.exchange
+        # PAPER processes the existing paired limit before quote protection.
+        # Apply its receipt using the original EXIT-1 identity, never EXIT-0.
+        paired_exit = self._historical_box_paired_exit()
+        if paired_exit is not None:
+            paired, stop_price = paired_exit
+            fill = venue.execute_historical_box_paired_take(
+                LimitRequest(paired.order_id.value, paired.side.name,
+                             paired.quantity - paired.filled_quantity, paired.price),
+                created_at_ms=paired.created_at_ms, stop_price=stop_price, book=state,
+            )
+            if fill is not None:
+                self._apply_fill(fill, paired.order_id.value)
+                self._monitor.process_authoritative_fill(state.symbol)
 
         def dispatch(obligation, *, now_ms, recovery_book):
             if not venue.account_quote_protection_enabled:
@@ -2501,15 +2563,19 @@ class ConnectedSimulationRobot:
             trade = self._store.get_open_robot_trade_for_symbol(
                 self.account_id, Symbol(self.session.account.symbol))
             obligations = self._store.load_unresolved_paper_protection_obligations(self.account_id)
-            if (order is not None and order.status == "cancelled"
-                    and order.filled_quantity == plan.entry.quantity
+            if (order is not None and order.status in {"cancelled", "filled"}
                     and self.order_ownership().get(plan.entry.order_id) == (self._source_candidate_id, "ENTRY")
                     and trade is not None and trade.pattern == "IKIGAI_BOX"
                     and len(obligations) == 1 and obligations[0].trade_id == trade.trade_id
                     and obligations[0].winning_leg == "STOP"
                     and obligations[0].status == "DISPATCHING"
                     and not self._store.load_active_paper_limits_for_account(self.account_id)):
-                return  # native STOP is latched; retry on the next original quote
+                proof = self._store.prove_box_owned_position(self._source_candidate_id)
+                if (proof.entry_quantity == order.filled_quantity == trade.entry_quantity
+                        and proof.remaining_quantity == plan.entry.quantity):
+                    return  # native STOP is latched; retry on the next original quote
+            if self._historical_box_paired_exit() is not None:
+                return  # exact EXIT-1 is matched on the ordered quote-owner boundary
         if venue.execution_mode == "HISTORICAL_L2" and plan is not None:
             candidate = self._store.get_robot_candidate(self._source_candidate_id)
             if (candidate is not None

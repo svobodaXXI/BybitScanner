@@ -1598,7 +1598,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         for direction, scenario in ((d, case) for d in ("LONG", "SHORT")
-                                    for case in ("TTL", "STOP", "STOP_RETRY")):
+                                    for case in ("TTL", "TTL_PARTIAL_TAKE", "TTL_PARTIAL_STOP", "STOP", "STOP_RETRY")):
             with self.subTest(direction=direction, scenario=scenario):
                 original, frozen, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
                 session = VirtualReplaySession(
@@ -1691,7 +1691,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                                 store, source, proof, order, account=TradingAccountId("paper"),
                                 created_at_ms=timestamp)
 
-                    if scenario != "TTL":
+                    if not scenario.startswith("TTL"):
                         self.assertGreaterEqual(expiry, now + 3)
                         timestamp = now + 3
                         robot.advance_historical_event_clock(timestamp)
@@ -1768,22 +1768,56 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     take = D(intent["take_price"])
                     bid, ask = ((take, take + D("0.01")) if direction == "LONG"
                                 else (take - D("0.01"), take))
+                    partial = scenario.startswith("TTL_PARTIAL")
+                    depth = D("0.5") if partial else D("10")
                     crossing = replace(original_book, available_at_ms=timestamp,
                                        engine_at_ms=timestamp, sequence=4, update_id=4,
-                                       bids=((bid, D("10")),), asks=((ask, D("10")),))
+                                       bids=((bid, depth),), asks=((ask, depth),))
                     self.assertIsNone(venue.on_historical_book(crossing))
                     obligation = robot.after_historical_book_with_protection(
                         crossing, source_generation=1, fills=(), events=())
-                    self.assertIsNotNone(obligation)
-                    self.assertEqual(obligation.winning_leg, "TAKE")
-                    self.assertEqual(obligation.status, "RESOLVED")
-                    self.assertEqual(len(session.account.fills), 3)
-                    self.assertEqual(session.account.fills[-1].quantity, D("1"))
-                    self.assertEqual(session.account.fills[-1].price, take)
+                    self.assertIsNone(obligation)
+                    if partial:
+                        current = store.get_paper_limit(exit_order.order_id.value, account)
+                        self.assertEqual(current.status, "partially_filled")
+                        self.assertEqual(current.filled_quantity, D("0.5"))
+                        self.assertEqual(store.get_position_projection(key).quantity.value, D("0.5"))
+                        self.assertEqual(venue.active_protection.entry.quantity, D("0.5"))
+                        self.assertEqual(len(session.account.fills), 3)
+                        robot.observe_historical_protection_book(crossing, source_generation=1)
+                        self.assertEqual(len(session.account.fills), 3)
+                        robot._synchronize_exchange()
+                        timestamp += 1
+                        robot.advance_historical_event_clock(timestamp)
+                        if scenario == "TTL_PARTIAL_STOP":
+                            stop_price = D(intent["stop_price"])
+                            bid, ask = ((stop_price, stop_price + D("0.01")) if direction == "LONG"
+                                        else (stop_price - D("0.01"), stop_price))
+                        crossing = replace(crossing, available_at_ms=timestamp,
+                                           engine_at_ms=timestamp, sequence=5, update_id=5,
+                                           bids=((bid, D("10")),), asks=((ask, D("10")),))
+                        self.assertIsNone(venue.on_historical_book(crossing))
+                        obligation = robot.after_historical_book_with_protection(
+                            crossing, source_generation=1, fills=(), events=())
+                    finished = store.get_paper_limit(exit_order.order_id.value, account)
+                    self.assertEqual(len(session.account.fills), 4 if partial else 3)
                     self.assertEqual(store.get_position_projection(key).quantity.value, D("0"))
                     self.assertIsNone(venue.active_protection)
-                    trade = store.get_robot_trade(obligation.trade_id)
-                    self.assertEqual(trade.exit_reason, "TAKE")
+                    trade = store.get_robot_trade(f"robot-trade-{record.candidate_id}")
+                    if scenario == "TTL_PARTIAL_STOP":
+                        self.assertEqual(obligation.status, "RESOLVED")
+                        self.assertEqual(obligation.winning_leg, "STOP")
+                        self.assertEqual(finished.status, "cancelled")
+                        self.assertEqual(finished.filled_quantity, D("0.5"))
+                        self.assertEqual(trade.exit_reason, "STOP")
+                    else:
+                        self.assertIsNone(obligation)
+                        self.assertEqual(finished.status, "filled")
+                        self.assertEqual(finished.filled_quantity, D("1"))
+                        self.assertEqual(trade.exit_reason, "TAKE")
+                        self.assertEqual(session.account.fills[-1].price, take)
+                        self.assertIsNone(store.get_paper_protection_obligation_for_trade(trade.trade_id))
+                        self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
                     self.assertEqual(trade.exit_time_ms, timestamp)
                     robot._synchronize_exchange()
                     self.assertFalse(store.load_active_paper_limits_for_account(account))
