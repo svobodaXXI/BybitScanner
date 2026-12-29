@@ -988,7 +988,8 @@ class VirtualExchange:
                 or (not ttl_expired and (self._l2_event_kind != "BOOK"
                     or cancelled_at_ms != self._l2_event_at_ms))
                 or (ttl_expired and (self._historical_entry_expiry is None
-                    or cancelled_at_ms <= self._historical_entry_expiry
+                    or self._historical_entry_expiry[0] != remaining.order_id
+                    or cancelled_at_ms <= self._historical_entry_expiry[1]
                     or (self._l2_event_at_ms is not None
                         and cancelled_at_ms < self._l2_event_at_ms)))
                 or cancelled_at_ms < self._pending[1]
