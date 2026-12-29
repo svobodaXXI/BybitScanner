@@ -1807,7 +1807,8 @@ class PaperRuntime:
             LOGGER.info("ROBOT_BOX_ENTRY_REJECT reason=%s", rejection[0] if rejection else "UNKNOWN")
         return result
 
-    def _dispatch_box_impulse_entry_once(self, record, ready_epoch, rejection):
+    def _dispatch_box_impulse_entry_once(self, record, ready_epoch, rejection, *,
+                                         clock_ms=None, wait=None):
         """Off-owner bounded handoff using the existing Robot execution port.
 
         The observer callback shares the monitor's idle guard. REST marks
@@ -1816,6 +1817,10 @@ class PaperRuntime:
         """
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         from terminal.application.ikigai_box_first_grid import _box_reject
+        if clock_ms is None:
+            clock_ms = lambda: int(time.time() * 1000)
+        if wait is None:
+            wait = time.sleep
         if (not self._box_impulse_paper_enabled or self.store.is_owned_by_current_thread()
                 or self._robot_command_dispatcher is None):
             return _box_reject(rejection, "DISPATCH_GATE_OR_OWNER")
@@ -1849,14 +1854,14 @@ class PaperRuntime:
             armed = True
             # A new full book is not immediately READY. Wait only within the
             # original certificate lifetime, off the serialized owner.
-            while int(time.time() * 1000) <= deadline:
+            while clock_ms() <= deadline:
                 if observer.get_pinned_box_recent(record) is None:
                     return _box_reject(rejection, "DISPATCH_PIN_AFTER_ARM_LOST")
                 if self._box_impulse_coverage_ready(symbol) is True:
                     book = self._streamed_book(record.symbol)
                     if book is not None and book.health is BookHealth.READY:
                         break
-                time.sleep(0.02)
+                wait(0.02)
             else:
                 return _box_reject(rejection, "DISPATCH_COVERAGE_DEADLINE")
             dispatch_started = True

@@ -5378,6 +5378,73 @@ class ObserverTests(unittest.TestCase):
                     observer.close()
                 runtime.close()
 
+    def test_box_dispatch_causal_coverage_deadline(self):
+        """Use the Wedge causal clock/wait seam without bypassing BOX gates."""
+        from unittest.mock import Mock
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        from terminal.market_data.models import BookHealth
+        from terminal.domain.models import Symbol
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        start = 3001000
+        record = SimpleNamespace(symbol=Symbol("AAVEUSDT"))
+        metric = SimpleNamespace(
+            direction="LONG", adverse_quote_break=False,
+            repeated_recovery_observed=True)
+        receipt = SimpleNamespace(
+            end_ms=start, absorption=SimpleNamespace(observation=metric),
+            print_transition=SimpleNamespace(buy_wave_accelerating=True))
+        for coverage_delay in (40, None):
+            with self.subTest(coverage_delay=coverage_delay):
+                now = [start]
+                observer = SimpleNamespace(
+                    get_box_recent=Mock(return_value=receipt),
+                    pin_box_recent_for_entry=Mock(return_value=True),
+                    get_pinned_box_recent=Mock(return_value=receipt),
+                    release_box_entry_pin=Mock())
+                accepted = object()
+                commit = Mock(return_value=accepted)
+                runtime = SimpleNamespace(
+                    _box_impulse_paper_enabled=True,
+                    _box_impulse_observer=observer,
+                    _box_impulse_coverage_ready=lambda _: (
+                        coverage_delay is not None
+                        and now[0] >= start + coverage_delay),
+                    store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
+                    _robot_command_dispatcher=object(),
+                    _prepare_autopilot_daily_marks=lambda: None,
+                    _arm_robot_entry_coverage=lambda _: True,
+                    _release_robot_entry_coverage=Mock(),
+                    _streamed_book=lambda _: SimpleNamespace(health=BookHealth.READY),
+                    _robot_commit_box_impulse_entry=commit)
+                runtime._dispatch_robot_command = lambda operation: operation(runtime)
+
+                def advance(seconds):
+                    now[0] += round(seconds * 1000)
+
+                rejection = []
+                with patch("terminal.runtime.paper_runtime.time.time",
+                           side_effect=AssertionError("wall clock forbidden")), patch(
+                           "terminal.runtime.paper_runtime.time.sleep",
+                           side_effect=AssertionError("wall sleep forbidden")):
+                    result = PaperRuntime._dispatch_box_impulse_entry_once(
+                        runtime, record, 1, rejection,
+                        clock_ms=lambda: now[0], wait=advance)
+                if coverage_delay is None:
+                    self.assertIsNone(result)
+                    self.assertEqual(rejection, ["DISPATCH_COVERAGE_DEADLINE"])
+                    self.assertGreater(now[0], start + RECENT_BOX_MAX_AGE_MS)
+                    commit.assert_not_called()
+                    observer.release_box_entry_pin.assert_called_once()
+                    runtime._release_robot_entry_coverage.assert_called_once_with("AAVEUSDT")
+                else:
+                    self.assertIs(result, accepted)
+                    self.assertEqual(now[0], start + coverage_delay)
+                    self.assertEqual(rejection, [])
+                    commit.assert_called_once_with(record, 1, None, rejection=rejection)
+                    observer.release_box_entry_pin.assert_not_called()
+                    runtime._release_robot_entry_coverage.assert_not_called()
+
     def test_box_native_stop_retry_preserves_original_campaign_and_new_source(self):
         """Real isolated PAPER owner, STOP, canonical new plan/admission, fresh join, TAKE."""
         from copy import deepcopy
