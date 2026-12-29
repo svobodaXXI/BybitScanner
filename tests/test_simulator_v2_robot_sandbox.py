@@ -1758,6 +1758,32 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     robot._monitor.process_authoritative_fill(source.symbol.value)
                     self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
 
+                    timestamp = expiry + 2
+                    robot.advance_historical_event_clock(timestamp)
+                    take = D(intent["take_price"])
+                    bid, ask = ((take, take + D("0.01")) if direction == "LONG"
+                                else (take - D("0.01"), take))
+                    crossing = replace(original_book, available_at_ms=timestamp,
+                                       engine_at_ms=timestamp, sequence=4, update_id=4,
+                                       bids=((bid, D("10")),), asks=((ask, D("10")),))
+                    self.assertIsNone(venue.on_historical_book(crossing))
+                    obligation = robot.after_historical_book_with_protection(
+                        crossing, source_generation=1, fills=(), events=())
+                    self.assertIsNotNone(obligation)
+                    self.assertEqual(obligation.winning_leg, "TAKE")
+                    self.assertEqual(obligation.status, "RESOLVED")
+                    self.assertEqual(len(session.account.fills), 3)
+                    self.assertEqual(session.account.fills[-1].quantity, D("1"))
+                    self.assertEqual(session.account.fills[-1].price, take)
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0"))
+                    self.assertIsNone(venue.active_protection)
+                    trade = store.get_robot_trade(obligation.trade_id)
+                    self.assertEqual(trade.exit_reason, "TAKE")
+                    self.assertEqual(trade.exit_time_ms, timestamp)
+                    robot._synchronize_exchange()
+                    self.assertFalse(store.load_active_paper_limits_for_account(account))
+                    self.assertFalse(store.load_unresolved_paper_protection_obligations(account))
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
