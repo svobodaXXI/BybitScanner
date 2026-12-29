@@ -37,7 +37,7 @@ from pattern_robot_integration import is_robot_executable_signal
 from robot_state_machine import TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS
 from robot_candidate_store import approve_candidate, load_candidate
 from terminal.application.robot_admission import (
-    admit_robot_candidate,
+    PAPER_ACCOUNT_ID, admit_robot_candidate,
     box_plan_source_admission_error,
     box_plan_admission_handle,
     candidate_snapshot_sha256,
@@ -742,13 +742,21 @@ def _auto_reentry_proposal_for_candidate(
     store: SQLiteStore, account: TradingAccountId, *,
     source: str, candidate: _Candidate, now_ms: int,
 ):
-    """Opt-in extension to the existing canonical admission only.
+    """Reserve native Wedge first attempts independently of STOP retry opt-in.
 
-    Older deployments keep exactly their original admission behaviour.
-    PAPER only; feature OFF until owner approves completed cross-pattern E2E.
+    Legacy non-native sources and other patterns retain their existing policy.
+    A first attempt still needs the same verified thesis and canonical budget;
+    disabling automatic retries never authorizes a new campaign after STOP.
     """
-    if os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() != "1":
-        return None
+    retry_enabled = os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() == "1"
+    if not retry_enabled:
+        # A Scanner cursor is required by the native Wedge reservation proof.
+        # Legacy cursorless candidates retain their existing admission behavior;
+        # the native commit still refuses an unreserved attempt.
+        if not (account == PAPER_ACCOUNT_ID and source == SOURCE_SCANNER
+                and candidate.pattern in {"Falling Wedge", "Rising Wedge"}
+                and "scanner_geometry_cursor" in candidate.snapshot):
+            return None
     if source not in {SOURCE_SCANNER, SOURCE_BOX_PLAN} or not candidate.valid:
         raise ReentryProposalRejected("SOURCE_UNVERIFIED", "unverified source cannot bypass reentry campaign")
     if source == SOURCE_SCANNER and candidate.pattern in TRIANGLE_PATTERNS | HEAD_SHOULDERS_PATTERNS:
@@ -760,10 +768,10 @@ def _auto_reentry_proposal_for_candidate(
         snapshot=candidate.snapshot, now_ms=now_ms,
     )
     if proposal is None:
-        # Never silently continue normal PAPER_AUTO admission while the
-        # universal campaign risk fence is explicitly enabled. Unsupported
-        # or ambiguous candidates wait, not become untracked first trades.
+        # A native source without proven risk/lineage must wait.
         raise ReentryProposalRejected("CANDIDATE_PROOF_UNAVAILABLE", "candidate has no verified reentry strategy proof")
+    if not retry_enabled and proposal.previous_stop_exec_id is not None:
+        raise ReentryProposalRejected("STOP_REENTRY_DISABLED", "automatic STOP retry is disabled")
     return proposal
 
 
