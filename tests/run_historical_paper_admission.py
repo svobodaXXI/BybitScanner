@@ -226,8 +226,18 @@ def main(*, box=False):
                             rt.store.get_robot_reentry_attempt_index(rt._paper_account_id, candidate_id),
                             rt.store.get_robot_reentry_attempt_risk(rt._paper_account_id, candidate_id),
                         ))
-                        assert attempt == 1 and reserved_risk > 0
-                        print("FIRST_ATTEMPT_RESERVED", attempt, reserved_risk, flush=True)
+                        if box:
+                            # BOX with STOP retry OFF does not create a campaign
+                            # reservation at arrival. Its atomic entry owns the
+                            # normal account and frozen-plan risk checks.
+                            assert attempt is None and reserved_risk is None
+                            assert decision.candidate.status == "APPROVED"
+                            assert decision.candidate.robot_state["phase"] == "BOX_ENTRY_READY"
+                            assert decision.candidate.signal_snapshot["source_box_candidate_id"] == source_ref
+                            print("BOX_FIRST_ATTEMPT_NO_RETRY_RESERVATION", candidate_id, flush=True)
+                        else:
+                            assert attempt == 1 and reserved_risk is not None and reserved_risk > 0
+                            print("FIRST_ATTEMPT_RESERVED", attempt, reserved_risk, flush=True)
 
                         monitor = owner.call(
                             lambda rt: rt._robot_breakout_monitor
@@ -395,7 +405,7 @@ def main(*, box=False):
                             "initial_balance": "5000",
                             "stop_reentry_auto": False,
                             "first_attempt_index": attempt,
-                            "first_attempt_risk": str(reserved_risk),
+                            "first_attempt_risk": str(reserved_risk) if reserved_risk is not None else None,
                             "trade_sha256": TRADE_SHA, "book_sha256": BOOK_SHA,
                             "end_exclusive_ms": REPLAY_END,
                             "instrument": asdict(instrument),
