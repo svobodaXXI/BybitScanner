@@ -248,8 +248,8 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
-    def test_box_legacy_projection_characterizes_missing_partial_quote_parity(self):
-        """Characterization only: a synthetic intent, not Scanner/Admission or trade parity."""
+    def test_box_projection_matches_first_partial_quote_not_public_print(self):
+        """Synthetic frozen intent; not Scanner/Admission or exit-lifecycle parity."""
         from dataclasses import replace
         from types import SimpleNamespace
         from robot_entry_flow_evidence import TakerPrint
@@ -289,11 +289,29 @@ class VirtualExchangeTests(unittest.TestCase):
                     "execution": {"box_impulse_intent": intent},
                 })
                 # Actual SIMULATION BOX intent-to-venue adapter; no admission asserted.
+                with self.assertRaisesRegex(RuntimeError, "original source gate"):
+                    ConnectedSimulationRobot._submit_simulation_impulse_intent(
+                        adapter, committed)
+                self.assertEqual(exchange.events, ())
+                self.assertIsNone(exchange.pending)
+                authorized = [False]
                 ConnectedSimulationRobot._submit_simulation_impulse_intent(
-                    adapter, committed,
+                    adapter, committed, quote_eligible=lambda _: authorized[0],
                 )
-                quote = replace(first, available_at_ms=stamp + 2,
-                                engine_at_ms=stamp + 2, sequence=2, update_id=2)
+                denied = replace(first, available_at_ms=stamp + 2,
+                                 engine_at_ms=stamp + 2, sequence=2, update_id=2)
+                self.assertIsNone(exchange.on_historical_book(denied))
+                self.assertEqual(exchange.pending.quantity, D("10"))
+                print_through = TakerPrint(
+                    "BTCUSDT", "through", stamp + 3,
+                    "Sell" if side == "BUY" else "Buy",
+                    D("99") if side == "BUY" else D("100"), D("1"),
+                )
+                self.assertIsNone(exchange.on_historical_trade(print_through))
+                self.assertEqual(exchange.account.fills, ())
+                authorized[0] = True
+                quote = replace(first, available_at_ms=stamp + 4,
+                                engine_at_ms=stamp + 4, sequence=3, update_id=3)
                 normalized = NormalizedOrderBook(
                     symbol=Symbol(quote.symbol),
                     bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in quote.bids),
@@ -310,21 +328,20 @@ class VirtualExchangeTests(unittest.TestCase):
                 )
                 self.assertEqual(paper_match.filled_quantity.value, D("2"))
                 self.assertEqual(paper_match.remaining_quantity.value, D("8"))
-                # Existing unarmed BOX projection waits for the entire size.
-                self.assertIsNone(exchange.on_historical_book(quote))
-                self.assertEqual(exchange.account.fills, ())
-                self.assertEqual(exchange.pending.quantity, D("10"))
-                # Its legacy trade-through assumption then fills all 10 on a
-                # print of size 1. This is not a proven quote-owned fill.
-                print_through = TakerPrint(
-                    "BTCUSDT", "through", stamp + 3,
-                    "Sell" if side == "BUY" else "Buy",
-                    D("99") if side == "BUY" else D("100"), D("1"),
-                )
-                fill = exchange.on_historical_trade(print_through)
-                self.assertEqual(fill.quantity, D("10"))
-                self.assertEqual(fill.price, limit)
-                self.assertIsNone(exchange.pending)
+                fill = exchange.on_historical_book(quote)
+                self.assertEqual(fill.quantity, paper_match.filled_quantity.value)
+                self.assertEqual(fill.price, paper_match.vwap.value)
+                self.assertEqual(exchange.pending.quantity, paper_match.remaining_quantity.value)
+                self.assertEqual(exchange.active_protection.entry.quantity, D("2"))
+                self.assertEqual(exchange._historical_entry_expiry, ("box-first", stamp + 10))
+                self.assertEqual(exchange.events[-1].kind, "PARTIALLY_FILLED")
+                # BOX post-partial owner reconciliation is a separate boundary.
+                # Until proven, even a new through-print must not manufacture a fill.
+                with self.assertRaisesRegex(ValueError, "reconciled before further events"):
+                    exchange.on_historical_trade(replace(
+                        print_through, trade_id="after-partial", event_ms=stamp + 5))
+                self.assertEqual(exchange.account.fills, (fill,))
+                self.assertEqual(exchange.pending.quantity, D("8"))
 
     def test_mixed_quote_owner_rejects_resting_trade_through_without_mutation(self):
         from robot_entry_flow_evidence import TakerPrint

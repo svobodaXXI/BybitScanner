@@ -750,6 +750,12 @@ class VirtualExchange:
     def arm_historical_wedge_quote_entry(
         self, order_id: str, *, expires_at_ms: int, quote_eligible,
     ) -> None:
+        self.arm_historical_quote_entry(
+            order_id, expires_at_ms=expires_at_ms, quote_eligible=quote_eligible)
+
+    def arm_historical_quote_entry(
+        self, order_id: str, *, expires_at_ms: int, quote_eligible,
+    ) -> None:
         """Arm one isolated quote-owner entry; external source/owner gate is mandatory.
 
         Public prints can carry source evidence but cannot settle this LIMIT.
@@ -761,11 +767,11 @@ class VirtualExchange:
                 or self._pending_protection is None
                 or self._l2_event_kind != "SUBMIT"
                 or not callable(quote_eligible)):
-            raise ValueError("isolated Wedge quote entry requires owner authorization")
+            raise ValueError("isolated quote entry requires owner authorization")
         self.set_historical_entry_expiry(order_id, expires_at_ms=expires_at_ms)
         self._historical_quote_entry = (order_id, quote_eligible)
 
-    def _match_historical_wedge_quote(self, book: BookState) -> VirtualFill | None:
+    def _match_historical_quote_entry(self, book: BookState) -> VirtualFill | None:
         """Match one new original L2 quote with the existing PAPER matcher."""
         from dataclasses import replace
         from terminal.domain.models import OrderSide, Price, Quantity, Symbol
@@ -1801,7 +1807,7 @@ class VirtualExchange:
                 raise ValueError("quote protection requires ordered concurrent venue work")
         self._expire_historical_entry(book.available_at_ms)
         if self._historical_quote_entry is not None:
-            return self._match_historical_wedge_quote(book)
+            return self._match_historical_quote_entry(book)
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None
                 or self._l2_pending_native_stop is not None):
             if self._l2_pending_native_stop is not None:
