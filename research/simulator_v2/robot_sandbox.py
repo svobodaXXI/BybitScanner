@@ -2345,13 +2345,14 @@ class ConnectedSimulationRobot:
                 else "_stop_fill" if event.kind == "STOP_FILLED"
                 else None
             )
+            expected_fill_id = event.order_id + expected_suffix if expected_suffix is not None else None
             venue = self.session.exchange
             if (event.kind in ("FILLED", "PARTIALLY_FILLED")
                     and event.order_id == getattr(venue, "_historical_box_quote_order_id", None)):
                 book = venue._l2_book
                 if book is None or book.available_at_ms != fill.virtual_time_ms:
                     raise SimulationExecutionNotConnected("historical BOX fill quote unavailable")
-                expected_suffix = venue.historical_quote_fill_suffix(event.order_id, book)
+                expected_fill_id = venue.historical_quote_fill_id(event.order_id, book)
             allowed_role = (
                 "ENTRY" if event.kind in ("FILLED", "PARTIALLY_FILLED")
                 else ("ENTRY", "EXIT") if event.kind == "TAKE_FILLED"
@@ -2360,7 +2361,7 @@ class ConnectedSimulationRobot:
             )
             if (owner is None or owner[0] != self._source_candidate_id
                     or owner[1] not in allowed_role or expected_suffix is None
-                    or fill.fill_id != event.order_id + expected_suffix
+                    or fill.fill_id != expected_fill_id
                     or event.virtual_time_ms != fill.virtual_time_ms
                     or fill.virtual_time_ms > self.virtual_clock_ms()
                     or fill.simulation_run_id != self.session.account.simulation_run_id

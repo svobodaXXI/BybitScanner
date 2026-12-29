@@ -775,11 +775,14 @@ class VirtualExchange:
         if retain_box_partial:
             self._historical_box_quote_order_id = order_id
 
-    def historical_quote_fill_suffix(self, order_id: str, book: BookState) -> str:
-        """One execution identity per original BOX quote; legacy Wedge stays unchanged."""
+    def historical_quote_fill_id(self, order_id: str, book: BookState) -> str:
+        """One bounded identity per original BOX quote; legacy Wedge stays unchanged."""
         if order_id == self._historical_box_quote_order_id:
-            return f"_box_{book.sequence}_{book.update_id}_fill"
-        return "_fill"
+            digest = hashlib.sha256(
+                f"{order_id}\0{book.sequence}\0{book.update_id}".encode()
+            ).hexdigest()
+            return "box-fill-" + digest
+        return order_id + "_fill"
 
     def _match_historical_quote_entry(self, book: BookState) -> VirtualFill | None:
         """Match one new original L2 quote with the existing PAPER matcher."""
@@ -856,9 +859,9 @@ class VirtualExchange:
         active = replace(protection, entry=replace(entry, quantity=total_quantity))
         partial = not match.fully_filled
         fill = self._l2_receipt(
-            order_id, event_at_ms=at, side=entry.side, quantity=quantity,
-            price=price, fee_rate=self.taker_fee_rate,
-            suffix=self.historical_quote_fill_suffix(order_id, book))
+            self.historical_quote_fill_id(order_id, book),
+            event_at_ms=at, side=entry.side, quantity=quantity,
+            price=price, fee_rate=self.taker_fee_rate, suffix="")
         self.account.append(fill)
         self._active_protection = active
         self._l2_book = book  # original quote remains the protection event
