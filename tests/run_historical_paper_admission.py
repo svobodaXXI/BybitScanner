@@ -2,7 +2,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from decimal import Decimal as D
-from dataclasses import replace
+from dataclasses import replace, asdict
+from time import perf_counter
 from contextlib import redirect_stdout
 import os
 import requests
@@ -33,10 +34,17 @@ from terminal.market_data.instrument_registry import InstrumentRegistry
 
 
 def main():
+    if os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() == "1":
+        raise RuntimeError("Historical first-entry parity requires STOP retry opt-in OFF")
+    from research.simulator_v2.axis_falling_wedge_replay import (
+        BOOK_SHA, TRADE_SHA, REPLAY_END,
+    )
+
     registry = InstrumentRegistry(requests.Session())
     registry.refresh()
     instrument = registry.get("AXISUSDT")
     assert instrument is not None
+    print("INSTRUMENT_IDENTITY", asdict(instrument), flush=True)
 
     terms = replace(
         BoxSimulationRiskTerms(
@@ -131,6 +139,8 @@ def main():
                     def configure(rt):
                         assert rt.store.path.resolve() == db.resolve()
                         assert rt.store.is_owned_by_current_thread()
+                        account = rt.store.get_paper_account(rt._paper_account_id)
+                        assert account.initial_deposit_usdt == account.equity_usdt == D("5000")
                         rt.robot_catchup_evidence = evidence
                         started = rt.robot_start()
                         assert started.recovery_status == "READY"
@@ -143,6 +153,10 @@ def main():
 
                     runtime_now[0] = admission_ms
                     print("CAUSAL_READY", owner.call(configure), flush=True)
+                    print("REPLAY_CONFIGURATION", {
+                        "initial_balance": "5000", "end_exclusive_ms": REPLAY_END,
+                        "stop_reentry_auto": False,
+                    }, flush=True)
 
                     with historical_arrival_context(
                         root=root, database_path=db, clock_ms=clock,
@@ -179,6 +193,12 @@ def main():
                         assert decision is not None, "Admission not evaluated"
                         assert decision.result.outcome == "ALLOW", decision.result
                         assert decision.candidate_created, "Candidate not created"
+                        attempt, reserved_risk = owner.call(lambda rt: (
+                            rt.store.get_robot_reentry_attempt_index(rt._paper_account_id, candidate_id),
+                            rt.store.get_robot_reentry_attempt_risk(rt._paper_account_id, candidate_id),
+                        ))
+                        assert attempt == 1 and reserved_risk > 0
+                        print("FIRST_ATTEMPT_RESERVED", attempt, reserved_risk, flush=True)
 
                         monitor = owner.call(
                             lambda rt: rt._robot_breakout_monitor
@@ -234,7 +254,7 @@ def main():
                         try:
                             from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
                             replay = HistoricalExecutionFlowReplay(
-                                events, end_ms=1793186160000 - 1
+                                events, end_ms=REPLAY_END - 1
                             )
                             def deliver_bucket(bucket):
                                 nonlocal delivered
@@ -283,6 +303,7 @@ def main():
                                     clock_ms=ingress.clock_ms,
                                 )
 
+                            started_wall = last_progress = perf_counter()
                             with patch.object(
                                 runtime,
                                 "_dispatch_boundary_impulse_entry_once",
@@ -299,6 +320,14 @@ def main():
                                     result = schedule.decide()
                                     if result is not None:
                                         passes += 1
+                                    wall = perf_counter()
+                                    if wall - last_progress >= 15:
+                                        print("REPLAY_PROGRESS", {
+                                            "events": delivered, "passes": passes,
+                                            "causal_ms": runtime_now[0],
+                                            "wall_seconds": round(wall - started_wall, 1),
+                                        }, flush=True)
+                                        last_progress = wall
                         finally:
                             events.close()
                         assert delivered > 0
@@ -324,7 +353,7 @@ def main():
                             }
 
                         import json
-                        from dataclasses import asdict, is_dataclass
+                        from dataclasses import is_dataclass
                         from datetime import datetime
 
                         witness = owner.call(ledger_witness)
@@ -335,6 +364,16 @@ def main():
                             "robot_state": candidate.robot_state,
                         }
                         witness["stages"] = dict(observer._native_stage_counts)
+                        witness["configuration"] = {
+                            "initial_balance": "5000",
+                            "stop_reentry_auto": False,
+                            "first_attempt_index": attempt,
+                            "first_attempt_risk": str(reserved_risk),
+                            "trade_sha256": TRADE_SHA, "book_sha256": BOOK_SHA,
+                            "end_exclusive_ms": REPLAY_END,
+                            "instrument": asdict(instrument),
+                            "external_rest": "MODELED_ARCHIVE",
+                        }
                         report = Path.home() / (
                             "historical-paper-witness-"
                             + datetime.now().strftime("%Y%m%d-%H%M%S")
