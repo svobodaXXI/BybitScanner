@@ -4131,6 +4131,22 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     partial_exit="STOP")
 
+    def test_rising_wedge_prepared_dispatch_through_paper_owner_and_protection(self):
+        self._native_boundary_entry(wedge=True, descending=True, defer_wedge=True,
+                                    prepared_dispatch=True, dispatch_delay_ms=500)
+
+    def test_rising_wedge_prepared_dispatch_partial_entry_then_native_take(self):
+        self._native_boundary_entry(wedge=True, descending=True, defer_wedge=True,
+                                    prepared_dispatch=True, partial_exit="TAKE")
+
+    def test_rising_wedge_prepared_dispatch_partial_entry_then_native_stop(self):
+        self._native_boundary_entry(wedge=True, descending=True, defer_wedge=True,
+                                    prepared_dispatch=True, partial_exit="STOP")
+
+    def test_rising_wedge_prepared_dispatch_unfilled_order_expires_without_late_fill(self):
+        self._native_boundary_entry(wedge=True, descending=True, defer_wedge=True,
+                                    prepared_dispatch=True, no_liquidity_expiry=True)
+
     def test_mirror_native_paper_entry_reuses_campaign_and_structural_stop(self):
         self._native_boundary_entry(wedge=False, mirror=True)
 
@@ -4188,7 +4204,7 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         triangle = not (wedge or l_shape or mirror or head_shoulders)
-        compression = (ascending or descending) and not head_shoulders
+        compression = (ascending or descending) and not (head_shoulders or wedge)
         direction = "SHORT" if descending else "LONG"
         pattern = "Descending Triangle" if descending else "Ascending Triangle"
         # Account predates Moscow midnight; the real daily-loss gate stays on.
@@ -4211,6 +4227,17 @@ class ObserverTests(unittest.TestCase):
                 upper_line={"slope": -2, "intercept": 303},
                 lower_line={"slope": -1, "intercept": 200},
                 apex={"index": 103, "price": 97, "valid_intersection": True})
+            if descending:
+                # Reflect the entire frozen Falling Wedge around price 101.
+                geometry.update(
+                    upper_line={"slope": 1, "intercept": 2},
+                    lower_line={"slope": 2, "intercept": -101},
+                    apex={"index": 103, "price": 105, "valid_intersection": True})
+                geometry["pair_metrics"]["reference_price"] = "102"
+                geometry["touches"] = {
+                    "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                    "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+                }
         if ascending:
             geometry.update(
                 geometry_family="ascending_triangle",
@@ -4225,7 +4252,7 @@ class ObserverTests(unittest.TestCase):
                 "first_wave_anchors": [{"index": 90, "price": 91.0, "type": "low"},
                                        {"index": 92, "price": 101.0, "type": "high"}],
             }
-        if descending:
+        if descending and not wedge:
             geometry.update(
                 geometry_family="descending_triangle",
                 upper_line={"slope": -1.0, "intercept": 204.0},
@@ -4247,7 +4274,7 @@ class ObserverTests(unittest.TestCase):
         source_ms = offset + 1_500_000
         snapshot = {
             "pattern": (pattern if compression else
-                        "Falling Wedge" if wedge else "Triangle Compression"),
+                        ("Rising Wedge" if descending else "Falling Wedge") if wedge else "Triangle Compression"),
             "symbol": symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
@@ -4483,7 +4510,7 @@ class ObserverTests(unittest.TestCase):
                     self.assertTrue(facts["available"])
                     return facts["occupied_ro"]
                 self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror else 0)
-                self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape or mirror else None)
+                self.assertEqual(record.robot_state["direction"], direction if wedge or l_shape or mirror else None)
                 if hs_retire:
                     from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
                     from geometry.head_shoulders import head_shoulders_neckline_price
@@ -4552,7 +4579,7 @@ class ObserverTests(unittest.TestCase):
                                 account=account, campaign_id="wedge-first-campaign",
                                 first_candidate_id=record.candidate_id,
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
-                                direction="LONG", original_risk_budget_usdt=Decimal("10"),
+                                direction=direction, original_risk_budget_usdt=Decimal("10"),
                                 reserved_risk_usdt=Decimal("10"), reserved_at_ms=raw.approved_at_ms)
                         monitor = owner._robot_breakout_monitor
                         with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
@@ -4632,6 +4659,7 @@ class ObserverTests(unittest.TestCase):
                     self.assertTrue(pin(record))
                     if not l_shape and not mirror:
                         self.assertEqual(wedge_flow_bounds(record, window[0]),
+                                         (Decimal("101"), Decimal("103")) if descending else
                                          (Decimal("99"), Decimal("101")))
                     prepared = None
                     def commit(owner):
@@ -4650,7 +4678,7 @@ class ObserverTests(unittest.TestCase):
                                 account=account, campaign_id="native-first-campaign",
                                 first_candidate_id=record.candidate_id,
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
-                                direction="LONG", original_risk_budget_usdt=risk * 3 if stop_retry else risk,
+                                direction=direction, original_risk_budget_usdt=risk * 3 if stop_retry else risk,
                                 reserved_risk_usdt=risk, reserved_at_ms=raw.approved_at_ms)
                     if not defer_wedge:
                         runtime.call(lambda owner: reserve(owner, Decimal("10")))
@@ -5043,7 +5071,11 @@ class ObserverTests(unittest.TestCase):
                     intent = committed.robot_state["execution"][intent_key]
                     price = original_order.price
                     tick = instrument.tick_size
-                    self.assertLess(price + tick, Decimal(intent["take_price"]))
+                    target = Decimal(intent["take_price"])
+                    if descending:
+                        price = Decimal(reflected_price(price))
+                        target = Decimal(reflected_price(target))
+                    self.assertLess(price + tick, target)
                     event("wedge-no-liquidity", str(price), str(price + tick))
                     self.assertEqual(quote_witness.report()["no_liquidity"], 1)
                     self.assertTrue(event_valid(
@@ -5355,7 +5387,8 @@ class ObserverTests(unittest.TestCase):
                 take = (Decimal(reflected_price(protection.take_profit))
                         if descending else protection.take_profit)
                 if partial_exit == "STOP":
-                    stop = protection.stop_loss
+                    stop = (Decimal(reflected_price(protection.stop_loss))
+                            if descending else protection.stop_loss)
                     event("wedge-partial-stop", str(stop - instrument.tick_size), str(stop))
                 else:
                     event("triangle-take", str(take + instrument.tick_size),
