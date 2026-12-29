@@ -221,6 +221,7 @@ class VirtualExchange:
         # Execution depth remaining after native orders on the original book.
         self._native_l2_residual: tuple[BookState, dict[str, tuple]] | None = None
         self._historical_quote_entry = None
+        self._historical_box_quote_order_id = None
 
     @property
     def account_quote_protection_enabled(self) -> bool:
@@ -741,6 +742,7 @@ class VirtualExchange:
             raise ValueError("historical protected entry requires flat account")
         self._pending = (request.entry, submitted_at_ms)
         self._pending_protection = request
+        self._historical_box_quote_order_id = None
         self._seen_order_ids.add(request.entry.order_id)
         self._events.append(OrderEvent(request.entry.order_id, "SUBMITTED",
                                        submitted_at_ms, order_type="LIMIT"))
@@ -754,7 +756,7 @@ class VirtualExchange:
             order_id, expires_at_ms=expires_at_ms, quote_eligible=quote_eligible)
 
     def arm_historical_quote_entry(
-        self, order_id: str, *, expires_at_ms: int, quote_eligible,
+        self, order_id: str, *, expires_at_ms: int, quote_eligible, retain_box_partial=False,
     ) -> None:
         """Arm one isolated quote-owner entry; external source/owner gate is mandatory.
 
@@ -770,6 +772,14 @@ class VirtualExchange:
             raise ValueError("isolated quote entry requires owner authorization")
         self.set_historical_entry_expiry(order_id, expires_at_ms=expires_at_ms)
         self._historical_quote_entry = (order_id, quote_eligible)
+        if retain_box_partial:
+            self._historical_box_quote_order_id = order_id
+
+    def historical_quote_fill_suffix(self, order_id: str, book: BookState) -> str:
+        """One execution identity per original BOX quote; legacy Wedge stays unchanged."""
+        if order_id == self._historical_box_quote_order_id:
+            return f"_box_{book.sequence}_{book.update_id}_fill"
+        return "_fill"
 
     def _match_historical_quote_entry(self, book: BookState) -> VirtualFill | None:
         """Match one new original L2 quote with the existing PAPER matcher."""
@@ -779,8 +789,10 @@ class VirtualExchange:
         from terminal.paper.matching import match_limit_order
 
         order_id, eligible = self._historical_quote_entry
+        prior = self._active_protection
+        box = order_id == self._historical_box_quote_order_id
         if (self._pending is None or self._pending_protection is None
-                or self._active_protection is not None
+                or (prior is not None and not box)
                 or self._pending[0].order_id != order_id
                 or self._historical_entry_expiry is None
                 or self._historical_entry_expiry[0] != order_id
@@ -788,6 +800,21 @@ class VirtualExchange:
             raise ValueError("historical quote entry ownership unproven")
         entry, submitted = self._pending
         at = book.available_at_ms
+        if prior is not None and (
+            prior.entry.order_id != order_id or prior.entry.side != entry.side
+            or prior.entry.limit_price != entry.limit_price
+            or prior.stop_price != self._pending_protection.stop_price
+            or prior.take_price != self._pending_protection.take_price
+            or self.account.snapshot(as_of_ms=at, mark_price=entry.limit_price).position_quantity
+                != (prior.entry.quantity if entry.side == "BUY" else -prior.entry.quantity)
+        ):
+            raise ValueError("historical BOX partial exposure mismatch")
+        if box and self._l2_book is not None and (
+            book.sequence <= self._l2_book.sequence or book.update_id <= self._l2_book.update_id
+        ):
+            if book == self._l2_book:
+                return None  # preserve residual depth and never execute a repeated quote
+            raise ValueError("historical BOX quote identity regressed")
         expires = self._historical_entry_expiry[1]
         if at > expires:
             raise ValueError("historical quote entry expiry must precede matching")
@@ -825,11 +852,13 @@ class VirtualExchange:
         residual = {"BUY": book.asks, "SELL": book.bids}
         residual[entry.side] = self._l2_remaining_levels(
             residual[entry.side], tuple((f.price.value, f.quantity.value) for f in match.fills))
-        active = replace(protection, entry=replace(entry, quantity=quantity))
+        total_quantity = quantity + (prior.entry.quantity if prior is not None else Decimal(0))
+        active = replace(protection, entry=replace(entry, quantity=total_quantity))
         partial = not match.fully_filled
         fill = self._l2_receipt(
             order_id, event_at_ms=at, side=entry.side, quantity=quantity,
-            price=price, fee_rate=self.taker_fee_rate, suffix="_fill")
+            price=price, fee_rate=self.taker_fee_rate,
+            suffix=self.historical_quote_fill_suffix(order_id, book))
         self.account.append(fill)
         self._active_protection = active
         self._l2_book = book  # original quote remains the protection event
@@ -1908,7 +1937,8 @@ class VirtualExchange:
         self._require_l2_event(stamp, kind="TRADE", submission_trades=trades)
         self._expire_historical_entry(stamp)
         if self._historical_quote_entry is not None:
-            if self._active_protection is not None:
+            if (self._active_protection is not None
+                    and self._historical_quote_entry[0] != self._historical_box_quote_order_id):
                 raise ValueError("historical partial entry must be reconciled before further events")
             self._l2_event_at_ms = stamp
             self._l2_event_kind = "TRADE"
@@ -2030,7 +2060,8 @@ class VirtualExchange:
         self._require_l2_event(trade.event_ms, kind="TRADE", submission_trades=(trade,))
         self._expire_historical_entry(trade.event_ms)
         if self._historical_quote_entry is not None:
-            if self._active_protection is not None:
+            if (self._active_protection is not None
+                    and self._historical_quote_entry[0] != self._historical_box_quote_order_id):
                 raise ValueError("historical partial entry must be reconciled before further events")
             self._l2_event_at_ms = trade.event_ms
             self._l2_event_kind = "TRADE"

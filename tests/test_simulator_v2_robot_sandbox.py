@@ -1586,9 +1586,9 @@ class NativeRobotSandboxTests(unittest.TestCase):
         observer.release_box_entry_pin.assert_called_once_with()
 
     def test_box_native_owner_keeps_partial_until_original_expiry_then_sizes_take(self):
-        """Real isolated ledger/coordinator, supplied causal fill receipts (not venue matching)."""
+        """Actual venue + isolated owner; source continuity and pin are synthetic."""
         from dataclasses import replace
-        from research.simulator_v2.virtual_account import VirtualFill
+        from research.simulator_v2.virtual_exchange import BookState
         from terminal.application.ikigai_box_first_grid import commit_simulation_box_impulse_entry
         from terminal.application.ikigai_box_catchup import (
             build_box_impulse_exit_spec, build_simulation_box_impulse_exit_spec,
@@ -1642,16 +1642,36 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     robot._source_candidate_id = source.candidate_id
                     robot._source_candidate_ids.append(source.candidate_id)
                     key = PositionKey(account, Category.LINEAR, source.symbol, 0)
-                    side = "BUY" if direction == "LONG" else "SELL"
+                    venue = session.exchange
+                    venue.enable_account_quote_protection()
+                    original_book = BookState(
+                        source.symbol.value, now - 1, now - 1, 1, 1,
+                        tuple((level.price.value, D("0.5")) for level in book.bids),
+                        tuple((level.price.value, D("0.5")) for level in book.asks),
+                    )
+                    venue.on_historical_book(original_book)
+                    observer = SimpleNamespace(box_impulse_source_current=lambda _: True)
 
+                    def eligible(state):
+                        # Test source boundary only; run the actual durable gate and matcher.
+                        with patch.object(robot, "_historical_quote_source_current", return_value=True), \
+                                patch.object(robot, "market_book", return_value=book):
+                            return robot._historical_box_quote_eligible(
+                                observer, record.candidate_id, epoch, state)
+
+                    robot._submit_simulation_impulse_intent(committed, quote_eligible=eligible)
                     for index, timestamp in enumerate((now + 1, now + 2), 1):
                         robot.advance_historical_event_clock(timestamp)
-                        fill = VirtualFill(
-                            session.account.simulation_run_id, source.symbol.value,
-                            "box-partial-" + str(index), timestamp, side, D("0.5"),
-                            D(intent["price"]), D("0"))
-                        robot._apply_fill(fill, intent["order_id"])
-                        robot._monitor.process_authoritative_fill(source.symbol.value)
+                        quote = replace(
+                            original_book, available_at_ms=timestamp, engine_at_ms=timestamp,
+                            sequence=index + 1, update_id=index + 1)
+                        fill = venue.on_historical_book(quote)
+                        self.assertIsNotNone(fill)
+                        self.assertEqual(fill.quantity, D("0.5"))
+                        robot.after_historical_events((fill,), (venue.events[-1],), drive=False)
+                        self.assertEqual(venue.active_protection.entry.quantity, D("0.5") * index)
+                        self.assertEqual(venue.pending.quantity, D("2") - D("0.5") * index)
+                        robot._synchronize_exchange()
                         order = store.get_paper_limit(intent["order_id"], account)
                         self.assertEqual(order.status, "partially_filled")
                         self.assertEqual(order.filled_quantity, D("0.5") * index)

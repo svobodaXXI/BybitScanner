@@ -248,7 +248,7 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
-    def test_box_projection_matches_first_partial_quote_not_public_print(self):
+    def test_box_projection_matches_partial_quotes_not_public_print(self):
         """Synthetic frozen intent; not Scanner/Admission or exit-lifecycle parity."""
         from dataclasses import replace
         from types import SimpleNamespace
@@ -335,13 +335,32 @@ class VirtualExchangeTests(unittest.TestCase):
                 self.assertEqual(exchange.active_protection.entry.quantity, D("2"))
                 self.assertEqual(exchange._historical_entry_expiry, ("box-first", stamp + 10))
                 self.assertEqual(exchange.events[-1].kind, "PARTIALLY_FILLED")
-                # BOX post-partial owner reconciliation is a separate boundary.
-                # Until proven, even a new through-print must not manufacture a fill.
-                with self.assertRaisesRegex(ValueError, "reconciled before further events"):
-                    exchange.on_historical_trade(replace(
-                        print_through, trade_id="after-partial", event_ms=stamp + 5))
+                # Repeated original quote and public prints cannot fill the remainder.
+                self.assertIsNone(exchange.on_historical_book(quote))
+                self.assertIsNone(exchange.on_historical_trade(replace(
+                    print_through, trade_id="after-partial", event_ms=stamp + 5)))
                 self.assertEqual(exchange.account.fills, (fill,))
                 self.assertEqual(exchange.pending.quantity, D("8"))
+                authorized[0] = False
+                next_quote = replace(quote, available_at_ms=stamp + 6,
+                                     engine_at_ms=stamp + 6, sequence=4, update_id=4)
+                self.assertIsNone(exchange.on_historical_book(next_quote))
+                authorized[0] = True
+                next_quote = replace(next_quote, available_at_ms=stamp + 7,
+                                     engine_at_ms=stamp + 7, sequence=5, update_id=5)
+                second = exchange.on_historical_book(next_quote)
+                self.assertEqual(second.quantity, D("2"))
+                self.assertNotEqual(second.fill_id, fill.fill_id)
+                self.assertEqual(exchange.active_protection.entry.quantity, D("4"))
+                self.assertEqual(exchange.pending.quantity, D("6"))
+                self.assertEqual(exchange._historical_entry_expiry, ("box-first", stamp + 10))
+                self.assertIsNone(exchange.on_historical_book(next_quote))
+                self.assertEqual(exchange.account.fills, (fill, second))
+                with self.assertRaisesRegex(ValueError, "reconciled before expiry"):
+                    exchange.on_historical_book(replace(
+                        next_quote, available_at_ms=stamp + 11, engine_at_ms=stamp + 11,
+                        sequence=6, update_id=6))
+                self.assertEqual(exchange.pending.quantity, D("6"))
 
     def test_mixed_quote_owner_rejects_resting_trade_through_without_mutation(self):
         from robot_entry_flow_evidence import TakerPrint

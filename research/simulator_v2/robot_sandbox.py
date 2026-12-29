@@ -1420,7 +1420,8 @@ class ConnectedSimulationRobot:
         venue.submit_protected_limit(request, submitted_at_ms=decision)
         if quote_eligible is not None:
             venue.arm_historical_quote_entry(
-                request.entry.order_id, expires_at_ms=expires, quote_eligible=quote_eligible)
+                request.entry.order_id, expires_at_ms=expires, quote_eligible=quote_eligible,
+                retain_box_partial=intent_key == "box_impulse_intent")
             return
         if intent_key == "wedge_impulse_intent":
             receipt = venue.match_historical_wedge_submission(
@@ -1567,15 +1568,24 @@ class ConnectedSimulationRobot:
         if (runtime is None or runtime.version != ready_epoch
                 or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY"
                 or record is None or record.trading_account_id != self.account_id
-                or record.status != "APPROVED" or pending is None
+                or record.status not in {"APPROVED", "OPEN"} or pending is None
                 or self._store.robot_symbol_quarantine_candidate_ids(
                     self.account_id, record.symbol)):
             return False
         order = self._store.get_paper_limit(pending.order_id, self.account_id)
-        if (order is None or order.status != "open" or order.filled_quantity != 0
-                or self.order_ownership().get(pending.order_id) != (
-                    record.signal_snapshot.get("source_box_candidate_id"), "ENTRY")):
+        if not self._historical_box_pending_owner_current(record, order):
             return False
+        if order.filled_quantity:
+            from terminal.application.robot_protection_owner import robot_protection_crossing_leg
+
+            key = PositionKey(self.account_id, Category.LINEAR, record.symbol, 0)
+            protection = self._store.get_protection_projection(key)
+            side = PositionSide.LONG if pending.side == "BUY" else PositionSide.SHORT
+            exit_price = state.best_bid[0] if side is PositionSide.LONG else state.best_ask[0]
+            if robot_protection_crossing_leg(
+                side, protection.stop_loss, protection.take_profit, exit_price,
+            ) is not None:
+                return False  # protection wins over adding exposure on this quote
         now = self.virtual_clock_ms()
         return (
             _box_impulse_entry_window_valid_for_account(
@@ -1583,6 +1593,44 @@ class ConnectedSimulationRobot:
                 event_ms=state.available_at_ms, now_ms=now)
             and observer.box_impulse_source_current(record)
             and box_impulse_event_price_valid(record, self.market_book(state.symbol))
+        )
+
+    def _historical_box_pending_owner_current(self, record, order):
+        """Prove the exact remaining ENTRY and protected cumulative native exposure."""
+        venue = self.session.exchange
+        pending, active = venue.pending, venue.active_protection
+        source_id = record.signal_snapshot.get("source_box_candidate_id")
+        if (record.trading_account_id != self.account_id or pending is None
+                or pending.order_id != venue._historical_box_quote_order_id
+                or order is None or order.status not in {"open", "partially_filled"}
+                or order.order_id.value != pending.order_id
+                or order.quantity - order.filled_quantity != pending.quantity
+                or order.price != pending.limit_price or order.side.name != pending.side
+                or self.order_ownership().get(pending.order_id) != (source_id, "ENTRY")):
+            return False
+        if order.filled_quantity == 0:
+            return record.status == "APPROVED" and order.status == "open" and active is None
+        if (record.status != "OPEN" or order.status != "partially_filled"
+                or active is None or active.entry.order_id != pending.order_id
+                or active.entry.quantity != order.filled_quantity):
+            return False
+        proof = self._store.prove_box_owned_position(source_id)
+        key = PositionKey(self.account_id, Category.LINEAR, record.symbol, 0)
+        position = self._store.get_position_projection(key)
+        protection = self._store.get_protection_projection(key)
+        trade = self._store.get_open_robot_trade_for_symbol(self.account_id, record.symbol)
+        side = PositionSide.LONG if pending.side == "BUY" else PositionSide.SHORT
+        return (
+            proof.entry_quantity == proof.remaining_quantity == order.filled_quantity
+            and trade is not None and trade.candidate_id == record.candidate_id
+            and trade.entry_quantity == order.filled_quantity
+            and position is not None and position.side is side
+            and position.quantity.value == order.filled_quantity
+            and protection is not None and protection.status == "confirmed_active"
+            and protection.pending_command_id is None and protection.stop_loss is not None
+            and protection.stop_loss == trade.stop_price
+            and not self._store.load_unresolved_paper_protection_obligations(self.account_id)
+            and tuple(owner.role for owner in self._store.load_box_order_ownership(source_id)) == ("ENTRY",)
         )
 
     def _historical_wedge_quote_eligible(self, observer, candidate_id, ready_epoch, state):
@@ -2297,6 +2345,13 @@ class ConnectedSimulationRobot:
                 else "_stop_fill" if event.kind == "STOP_FILLED"
                 else None
             )
+            venue = self.session.exchange
+            if (event.kind in ("FILLED", "PARTIALLY_FILLED")
+                    and event.order_id == getattr(venue, "_historical_box_quote_order_id", None)):
+                book = venue._l2_book
+                if book is None or book.available_at_ms != fill.virtual_time_ms:
+                    raise SimulationExecutionNotConnected("historical BOX fill quote unavailable")
+                expected_suffix = venue.historical_quote_fill_suffix(event.order_id, book)
             allowed_role = (
                 "ENTRY" if event.kind in ("FILLED", "PARTIALLY_FILLED")
                 else ("ENTRY", "EXIT") if event.kind == "TAKE_FILLED"
@@ -2462,6 +2517,18 @@ class ConnectedSimulationRobot:
                     raise SimulationExecutionNotConnected(
                         "historical Wedge pending ownership mismatch")
                 return
+        if (venue.execution_mode == "HISTORICAL_L2" and venue.pending is not None
+                and venue.pending.order_id == venue._historical_box_quote_order_id):
+            order = self._store.get_paper_limit(venue.pending.order_id, self.account_id)
+            trade = self._store.get_open_robot_trade_for_symbol(
+                self.account_id, Symbol(self.session.account.symbol))
+            candidates = [record for record in self._store.load_robot_candidates(self.account_id)
+                          if record.status in {"APPROVED", "OPEN"}
+                          and record.signal_snapshot.get("source_box_candidate_id") == self._source_candidate_id]
+            if (len(candidates) != 1 or not self._historical_box_pending_owner_current(candidates[0], order)
+                    or (trade is not None and trade.candidate_id != candidates[0].candidate_id)):
+                raise SimulationExecutionNotConnected("historical BOX pending ownership mismatch")
+            return  # do not register the same ENTRY as a second native venue order
         ownership = self._store.load_box_order_ownership(self._source_candidate_id)
         roles = {item.order_id.value: item.role for item in ownership}
         active = self._store.load_active_paper_limits(
