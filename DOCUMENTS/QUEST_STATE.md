@@ -4,7 +4,7 @@
 
 Активный рейд «Возвращение к жизни» (P0) — по актуальному BACKLOG и [решению владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7624625487). Фактический protected PAPER-вход и приёмку не подменять READY/ALLOW/CI/релизом. Текущие доказательства, блокеры и следующие шаги — в #1077 и owning records; не копировать динамический installed SHA или чужие очереди. Торговые/защитные полномочия и XP не меняются.
 
-**MONOLITH P0 — обязательный алгоритм владельца 29.12.2026:** при восстановлении рейда в любом новом чате читать текущий приоритет BACKLOG, [решение #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-8166601232) и [owning CR](CHANGE_REQUESTS/CR-HISTORICAL-PAPER-ENTRY-PARITY-001.md). Следующий этап — сохранение исторического эталона и первый вертикальный срез импульс → PAPER owner → Admission → заявка. Направление только SIMULATION → PAPER; Reuse First, проверка паритета и сохранности эталона. Полный алгоритм в CR, не дублировать здесь; без автоматического merge/runtime, XP без изменения.
+**MONOLITH P0 — «Контур-эталон», 29.12.2026:** критерий и ближайшая недоказанная граница — в актуальном BACKLOG, [owning CR](CHANGE_REQUESTS/CR-HISTORICAL-PAPER-ENTRY-PARITY-001.md) и #1077. Не восстанавливать уже пройденный этап по старой контрольной точке. SIMULATION → PAPER; стратегия «Кузницы прибыли» — [Result-first](ASSISTANT_RULES/11-result-first.md). Без новых полномочий, XP без изменения.
 
 ---
 

@@ -14,11 +14,12 @@ Before designing a nontrivial mechanism, check existing repository implementatio
 
 Authority: [owner decision #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7982063644).
 
-Ordinary work follows:
+Ordinary work follows one authorized outcome, not a universal local transaction:
 
-```text
-Protected task start → Implementation → Targeted validation → Task finish / report → Authorized Git checkpoint
-```
+- GitHub-first: exact scoped authority/current ref → smallest change on the existing PR/branch → necessary focused proof and applicable CI → integration if authorized → next actual acceptance boundary. No local task start/finish/checkpoint for a repository-native edit merely because the harness exists.
+- Authorized local edit: protected task start → implementation → targeted validation → task finish once → applicable checkpoint under the publication rules. Host-local proof and owner-only acceptance are separate from GitHub publication.
+
+Continue the dependent authorized chain under Result-first; an intermediate PASS or report is not a STOP.
 
 Detailed Project Sync, Migration, Pipeline, approval, and architecture mechanics are owned by
 `PROJECT_CONTRACTS.md`, `PROJECT_RULES.md`, `ARCHITECTURE.md`, `PROJECT_STATE.md`, and applicable ChangeRequests.

@@ -38,8 +38,8 @@ STOP/START, admission, PAPER and LIVE safety gates remain in force.
 
 ## Owner time and trust — mandatory at every new task
 
-Maximize saved owner time within safety and authorization boundaries. The fixed
-priority is owned by [core](DOCUMENTS/ASSISTANT_RULES/00-core.md); execution and
+The highest purpose of «Кузница прибыли» — freedom of the owner's lifetime,
+with autonomous profit as its means — is owned by [core](DOCUMENTS/ASSISTANT_RULES/00-core.md); execution and
 stopping decisions are owned by [Result-first](DOCUMENTS/ASSISTANT_RULES/11-result-first.md).
 Apply the owning Result-first principles when selecting or materially changing the execution path. Routine authorized dependent operations continue without a separate behavioral review or owner confirmation. Preserve all applicable technical checks and approval boundaries.
 

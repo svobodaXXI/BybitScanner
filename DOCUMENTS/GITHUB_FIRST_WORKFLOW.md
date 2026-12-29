@@ -22,10 +22,11 @@ Do not insert a local publication round-trip between GitHub-authored changes and
 
 ## Result-first hand-off between delivery stages
 
-At each transition (scoped implementation → evidence → PR/CI review →
-authorized integration → runtime acceptance), apply the
-`AGENTS.md` Result-first transition gate. This is a decision inside the
-existing PR/task workflow, not an extra ticket, approval or dashboard.
+At material transitions in the existing delivery path, apply
+[Result-first](ASSISTANT_RULES/11-result-first.md) to the next evidenced owner
+outcome. Routine authorized dependent operations continue without a separate
+behavioral review, approval or dashboard. A PR/CI review is intermediate;
+use the smallest sufficient proof, then advance to the next authorized boundary.
 
 - State the nearest owner-visible outcome and the **one** unproven prerequisite
   on its critical path. Work in small batches; avoid parallel preparatory

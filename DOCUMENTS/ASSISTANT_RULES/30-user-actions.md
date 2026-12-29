@@ -20,12 +20,14 @@ use functional affirmative and decline reply buttons when available, not a copy-
 Use `Сейчас сделай:` with an exact copy-ready reply only when functional reply buttons are unavailable
 or the required reply is not a suitable short choice. Commands and external-tool payloads remain copy-ready.
 
-For dependent commands:
-
-1. provide only the first executable step;
-2. state its expected result/checkpoint;
-3. wait for or observe that result;
-4. provide the next dependent step separately.
+For dependent owner-only decisions or results that change the next command,
+provide only the first required executable step and its expected checkpoint.
+Observe the outcome before requesting the next decision. For a known,
+deterministic, already authorized sequence using the canonical entrypoint,
+send a single self-contained operation with input checks, fail-closed guards
+and success-dependent execution; do not make the owner dispatch its internal
+steps. Never combine independent approvals or irreversible effects across
+an unproven safety boundary.
 
 Independent safe commands may be batched, only within the limit of `2.2.2 COMMAND_LOAD_LIMIT_RULE`. A required action chain must begin from the last known user state and
 include every prerequisite: application/terminal, directory, runtime activation, exact input location, required
@@ -66,8 +68,10 @@ existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
 ### 2.2.2 COMMAND_LOAD_LIMIT_RULE — HARD RULE
 
-One response contains at most 2 commands or blocks for the user to execute (PowerShell, bash, or any other shell).
-A chain joined with `;` or `&&`, and a multi-line script, each count as several commands. Dependent steps are given one
+One response contains at most 2 owner-executed operations/blocks (PowerShell, bash, or any other shell).
+A self-contained deterministic script satisfying §2.2 counts as one operation,
+not one command per internal check. Unrelated or independently authorized
+mutations do not become one operation by sharing a block. Dependent decisions are given one
 per message, per `2.2`. A single bounded host-file handoff under `2.2` may include its internal input resolution, validation, execution, recovery and Explorer tail in one block; do not split that mechanical sequence into extra owner turns. Independent approvals and safety checkpoints are not batched by this exception.
 
 Everything the assistant can do automatically is done directly with authorized tools first. For host-only evidence or
