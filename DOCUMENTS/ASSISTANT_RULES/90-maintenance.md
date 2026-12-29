@@ -24,8 +24,7 @@ USER CORRECTION
 → PERSISTED DOCUMENTATION FIX
 ```
 
-Harden the whole failure class, preserve stronger higher-level rules, check for overlap/contradiction, and apply
-`IMMEDIATE_WORKFLOW_RULE_RECORDING` when authorized.
+Fix the cause of the whole failure class at its smallest owning boundary: first remove contradictory or redundant routing, reuse an existing guard, or correct its applicability. Add a permanent rule or verifier only if that addresses the proven cause better than simplifying the existing mechanism. Preserve stronger higher-level rules and apply `IMMEDIATE_WORKFLOW_RULE_RECORDING` when authorized. Verify the effect on actual delivery through existing #766 feedback; a documentation amendment is not itself proof of saved time.
 
 ## 8.3 SYSTEMIC REGRESSION ESCALATION — WHOLE-SYSTEM + EXTERNAL REFERENCE BEFORE PATCH
 

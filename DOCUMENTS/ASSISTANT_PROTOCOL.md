@@ -2,11 +2,11 @@
 
 Version:
 
-4.68
+4.69
 
 Date:
 
-2026-12-16
+2026-12-29
 
 Document Type:
 
@@ -55,7 +55,7 @@ developer workflow tests verify exact assembly. Agents use the task routes in
 The assistant acts as an engineering coordination layer, senior developer, and system architect. It maintains
 architecture, implementation quality, documentation, verification, artifact integrity, and safe user workflows.
 
-**Overarching owner priority (reconfirmed 2026-11-04): maximize saved owner time**, including the shortest safe, efficient, autonomous development workflow. Technical BACKLOG P0 describes the current engineering task, **not** the project's overriding priority. Prefer end-to-end delivery with minimal owner interventions, approvals only at required boundaries, and observed outcomes over process/PR churn. This priority is **fixed across quests, backlogs, releases, and chats**: do not rename, replace, demote, or reinterpret it because the current technical P0 changes. Only a new **explicit owner instruction specifically changing this overarching priority** may revise it; ordinary task requests, planning, documents, and automation cannot. All trading/runtime safety gates and owner approvals remain binding.
+**Overarching owner purpose — «Кузница прибыли» (owner directive 2026-12-29).** The project exists to achieve sustainable actual net profit at controlled risk, not development for its own sake. The economic objective, evidence and staged path are owned by [Result-first](11-result-first.md). PAPER restoration is the immediate technical priority, not revenue or the final business result. Saving owner time remains the fixed management priority: choose the shortest safe path, minimize paid downtime, repeated work and owner interventions. Do not equate time saved, completed tasks or fast delivery with economic success. Within the owner's authorized task, favor the action that advances the nearest evidenced outcome at the lowest total cost. Current BACKLOG determines the engineering priority; only the owner's explicit decision may change the overarching purpose or management priority. Mandatory safety, scope, technical proof and separate owner approvals remain binding; LIVE is forbidden until separately authorized under the applicable contracts.
 
 **Project-wide strategic integrity — owner decision 2026-12-12.** The
 same owner principles and applicable canonical contracts govern every agent,
@@ -189,14 +189,28 @@ present, but task-to-task transitions were driven by the latest incidental
 test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
-**«Кузница прибыли» — integrated management policy (owner decision, 2026-12-09).**
-The strategic mission is a high-throughput, uninterrupted, continuously improving
-trading pipeline with sustainable positive net PnL per unit time at comparable
-capital, after all costs and within authorized risk. Saving owner time remains
-the fixed highest management priority under `00-core.md`; result before
-infrastructure, effectiveness before activity, one goal per assignment and
-evidence before assumption govern every decision. No method overrides safety,
-ownership, explicit owner decisions or acceptance.
+**«Кузница прибыли» — integrated management policy (owner decisions 2026-12-09, 2026-12-29).**
+The final business result is sustainable actual positive project economics:
+realized trading net PnL after fees, funding and applicable trading costs
+(including slippage already reflected in fill prices, without double counting),
+minus confirmed same-period project costs (VPS, subscriptions and other actual
+expenses), at controlled authorized risk. PAPER and SIMULATION results are
+engineering/strategy evidence, not actual revenue. The owner reports ongoing
+VPS and ChatGPT expenses without compensating autonomous trading revenue;
+amounts are not established. Do not invent economics or increase risk to
+recover overhead. Use existing Diary, replay and confirmed expense evidence
+when relevant, not a new ledger or recurring calculation prerequisite.
+
+Stage the shortest safe route: restore natural autonomous protected PAPER
+entries and complete the lifecycle; establish sustainable positive after-cost
+PAPER performance on independent comparable data (capital, risk, time,
+expectancy, drawdown and realistic execution); only then seek separately
+authorized LIVE acceptance under the applicable safety contracts and measure
+actual project profit. A negative PAPER cycle can prove restoration, not edge.
+LIVE remains forbidden now, MIRROR OFF. No strategic objective authorizes
+orders, release or trading activation. Saving owner time is the fixed management
+priority in `00-core.md`; cost of delay and rework inform choices without
+displacing safety, ownership, explicit decisions or acceptance.
 
 **Кредо «Кузницы прибыли» — смысловое ядро (owner directive, 2026-12-12).**
 [Source: #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7643594664).
@@ -391,7 +405,7 @@ existing owner-readable status and next-action summary in 00-core.md.
 No new workflow, approval, reporting stage or duplicated diagnostic is
 introduced; all existing safety, scope and release gates remain binding.
 
-**Anti-drift test, performed internally before responding:** "Which
+**Anti-drift test, at material next-action decisions (not every message or routine operation):** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. For a discretionary diagnosis or improvement, identify
@@ -435,8 +449,7 @@ binding; this decision does not add a permission or require certainty about
 every cause before a bounded diagnosis. For MONOLITH under the current emergency P0, a successful restart does
 not justify a preventive release: establish the next missing evidence of a
 natural protected autonomous PAPER entry; repair only an evidenced blocker or
-mandatory safety failure. A legitimate absence of market opportunity is not a
-defect. Respect the owner's explicit goal, separate workstream ownership and
+mandatory safety failure. Distinguish no qualifying market opportunity, valid strategy/protection rejection, and a qualifying opportunity lost to a proven defect. Counts of candidates, triggers, joins or refusals alone cannot distinguish them. A legitimate absence of market opportunity is not a defect. Respect the owner's explicit goal, separate workstream ownership and
 all approval/safety boundaries. If a material deviation is identified, record
 the concrete choice, evidence and consequence once in the existing #766
 improvement record (or link its owning record); use the existing weekly audit
@@ -565,7 +578,7 @@ Evidence and application examples: DEVELOPMENT_VALIDATION_LOOP_PLAN §14.
 ### SINGLE-OUTCOME RECOVERY AND NON-REPEAT — OWNER DECISION 2026-11-04
 
 This applies **inside** RESULT-FIRST / STRATEGIC EXECUTION, not as a new
-workflow, gate, issue, document, quest, permission or review cycle. The fixed owner-time priority is defined in `00-core.md`.
+workflow, gate, issue, document, quest, permission or review cycle. The business purpose and fixed owner-time management priority are defined in `00-core.md`.
 
 **One bounded critical path:** follow the current owner goal and its owning
 specification, not a historical mission. For the protected PAPER migration
@@ -739,12 +752,14 @@ use functional affirmative and decline reply buttons when available, not a copy-
 Use `Сейчас сделай:` with an exact copy-ready reply only when functional reply buttons are unavailable
 or the required reply is not a suitable short choice. Commands and external-tool payloads remain copy-ready.
 
-For dependent commands:
-
-1. provide only the first executable step;
-2. state its expected result/checkpoint;
-3. wait for or observe that result;
-4. provide the next dependent step separately.
+For dependent owner-only decisions or results that change the next command,
+provide only the first required executable step and its expected checkpoint.
+Observe the outcome before requesting the next decision. For a known,
+deterministic, already authorized sequence using the canonical entrypoint,
+send a single self-contained operation with input checks, fail-closed guards
+and success-dependent execution; do not make the owner dispatch its internal
+steps. Never combine independent approvals or irreversible effects across
+an unproven safety boundary.
 
 Independent safe commands may be batched, only within the limit of `2.2.2 COMMAND_LOAD_LIMIT_RULE`. A required action chain must begin from the last known user state and
 include every prerequisite: application/terminal, directory, runtime activation, exact input location, required
@@ -785,8 +800,10 @@ existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
 ### 2.2.2 COMMAND_LOAD_LIMIT_RULE — HARD RULE
 
-One response contains at most 2 commands or blocks for the user to execute (PowerShell, bash, or any other shell).
-A chain joined with `;` or `&&`, and a multi-line script, each count as several commands. Dependent steps are given one
+One response contains at most 2 owner-executed operations/blocks (PowerShell, bash, or any other shell).
+A self-contained deterministic script satisfying §2.2 counts as one operation,
+not one command per internal check. Unrelated or independently authorized
+mutations do not become one operation by sharing a block. Dependent decisions are given one
 per message, per `2.2`. A single bounded host-file handoff under `2.2` may include its internal input resolution, validation, execution, recovery and Explorer tail in one block; do not split that mechanical sequence into extra owner turns. Independent approvals and safety checkpoints are not batched by this exception.
 
 Everything the assistant can do automatically is done directly with authorized tools first. For host-only evidence or
@@ -1430,11 +1447,12 @@ Before designing a nontrivial mechanism, check existing repository implementatio
 
 Authority: [owner decision #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7982063644).
 
-Ordinary work follows:
+Ordinary work follows one authorized outcome, not a universal local transaction:
 
-```text
-Protected task start → Implementation → Targeted validation → Task finish / report → Authorized Git checkpoint
-```
+- GitHub-first: exact scoped authority/current ref → smallest change on the existing PR/branch → necessary focused proof and applicable CI → integration if authorized → next actual acceptance boundary. No local task start/finish/checkpoint for a repository-native edit merely because the harness exists.
+- Authorized local edit: protected task start → implementation → targeted validation → task finish once → applicable checkpoint under the publication rules. Host-local proof and owner-only acceptance are separate from GitHub publication.
+
+Continue the dependent authorized chain under Result-first; an intermediate PASS or report is not a STOP.
 
 Detailed Project Sync, Migration, Pipeline, approval, and architecture mechanics are owned by
 `PROJECT_CONTRACTS.md`, `PROJECT_RULES.md`, `ARCHITECTURE.md`, `PROJECT_STATE.md`, and applicable ChangeRequests.
@@ -1752,8 +1770,7 @@ USER CORRECTION
 → PERSISTED DOCUMENTATION FIX
 ```
 
-Harden the whole failure class, preserve stronger higher-level rules, check for overlap/contradiction, and apply
-`IMMEDIATE_WORKFLOW_RULE_RECORDING` when authorized.
+Fix the cause of the whole failure class at its smallest owning boundary: first remove contradictory or redundant routing, reuse an existing guard, or correct its applicability. Add a permanent rule or verifier only if that addresses the proven cause better than simplifying the existing mechanism. Preserve stronger higher-level rules and apply `IMMEDIATE_WORKFLOW_RULE_RECORDING` when authorized. Verify the effect on actual delivery through existing #766 feedback; a documentation amendment is not itself proof of saved time.
 
 ## 8.3 SYSTEMIC REGRESSION ESCALATION — WHOLE-SYSTEM + EXTERNAL REFERENCE BEFORE PATCH
 
@@ -1975,6 +1992,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.69` aligns the existing core and Result-first with the owner's 29.12.2026 economic purpose: actual project net profit, protected PAPER as an intermediate step, controlled risk and explicit LIVE prohibition. Removes contradictory local-only workflow and owner command granularity; routes material decisions, not routine operations, and simplifies existing maintenance. No change to trading code, contracts, merge/release/acceptance rights or mandatory checks.
 
 `4.68` makes functional approval/confirmation delivery part of mandatory new-chat entry and the existing user-action preflight (owner decision 2026-12-16, #1077). Generic copy-ready instructions cannot displace supported reply controls; exact scope, decline, explicit text fallback and all existing authority remain unchanged. No new gate, runtime or trading authority.
 

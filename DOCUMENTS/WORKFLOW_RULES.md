@@ -269,7 +269,7 @@ description:
 
 command:
 
-notepad DOCUMENTS\<DOCUMENT_NAME>.md
+Read the current version directly from GitHub at the intended ref for GitHub-owned files. `notepad DOCUMENTS\<DOCUMENT_NAME>.md` is an optional local/manual full-artifact route only.
 
 exception:
 
@@ -587,7 +587,7 @@ assistant_should:
 
 * продолжать текущий workflow;
 
-* выполнять следующий доступный шаг;
+* продолжать все зависимые разрешённые шаги до результата или объективной границы полномочий согласно Result-first;
 
 * сохранять контекст предыдущих решений;
 
