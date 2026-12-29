@@ -473,7 +473,11 @@ class L200WindowTests(unittest.TestCase):
                 record, snapshot, cursor, recent, window, now = self.recent_fixture()
                 if case == "adverse":
                     frames = list(snapshot["book_frames"])
-                    for i, bids in ((3, [["100", "0"]]), (4, [["100", "10"]])):
+                    # Break below the entire frozen five-level bid band.
+                    levels = ["100", "99", "98", "97", "96"]
+                    collapse = [[p, "0"] for p in levels] + [["95", "10"]]
+                    recover = [["95", "0"]] + [[p, "10"] for p in levels]
+                    for i, bids in ((3, collapse), (4, recover)):
                         received, frame = frames[i]
                         frames[i] = (received, {**frame, "data": {**frame["data"], "b": bids}})
                     snapshot = {**snapshot, "book_frames": tuple(frames)}
