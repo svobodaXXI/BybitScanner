@@ -6,6 +6,12 @@ from dataclasses import replace
 from contextlib import redirect_stdout
 import os
 import requests
+from tests.historical_paper_flow import (
+    create_historical_paper_observer, bind_historical_paper_flow,
+)
+from research.simulator_v2.causal_ingress import CausalIngress
+from research.simulator_v2.simulation_flow_hub import SimulationFlowHub
+from research.simulator_v2.simulation_flow_driver import UnavailableHistoricalREST
 
 from tests.historical_axis_source import (
     recover_axis_source, transfer_axis_snapshot, ExactSourceCloseEvidence,
@@ -16,6 +22,7 @@ from tests.historical_paper_admission import (
 )
 from tests.runtime_replay import (
     _make_runtime, _ReplayHub, _OfflineRecoverySession,
+    _HistoricalBookProvider,
 )
 from terminal.runtime.paper_http_server import (
     SerializedPaperRuntime, RobotProtectionCoverageManager,
@@ -77,11 +84,25 @@ def main():
             _, day_start_ms = msk_day_start_ms(admission_ms)
             runtime_now = [day_start_ms - 1]
 
+            from terminal.application.robot_breakout_monitor import (
+                DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+            )
+
+            ingress = CausalIngress("AXISUSDT")
+            book_provider = _HistoricalBookProvider(
+                ingress,
+                max_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+            )
+
             with historical_runtime_clock(lambda: runtime_now[0]):
                 owner = SerializedPaperRuntime(
-                    lambda: _make_runtime(db, instrument=instrument)
+                    lambda: _make_runtime(
+                        db, instrument=instrument,
+                        book_provider=book_provider,
+                    )
                 )
                 coverage = None
+                observer = None
                 try:
                     hub = _ReplayHub()
                     coverage = RobotProtectionCoverageManager(
@@ -92,11 +113,25 @@ def main():
                         owner, coverage,
                     )
 
+                    owner.call(lambda rt: rt.bind_robot_entry_coverage(
+                        coverage.arm_entry_coverage,
+                        coverage.release_entry_coverage,
+                        box_impulse_ready=coverage.box_impulse_coverage_ready,
+                    ))
+                    flow_hub = SimulationFlowHub(ingress)
+                    from research.simulator_v2.simulation_flow_driver import ModeledRecentREST
+                    historical_rest = ModeledRecentREST(
+                        ingress.symbol, ingress.clock_ms,
+                    )
+                    observer = create_historical_paper_observer(
+                        flow_hub, db, historical_rest,
+                        lambda: runtime_now[0],
+                    )
+                    bind_historical_paper_flow(owner, observer)
                     def configure(rt):
                         assert rt.store.path.resolve() == db.resolve()
                         assert rt.store.is_owned_by_current_thread()
                         rt.robot_catchup_evidence = evidence
-                        rt.bind_robot_command_dispatcher(owner.call)
                         started = rt.robot_start()
                         assert started.recovery_status == "READY"
                         assert started.updated_at_ms == clock()
@@ -104,10 +139,10 @@ def main():
                         rt.set_autopilot_mode(
                             "PAPER_AUTO", confirm_paper_auto=True,
                         )
-                        print("CAUSAL_READY", started.updated_at_ms)
+                        return started.updated_at_ms
 
                     runtime_now[0] = admission_ms
-                    owner.call(configure)
+                    print("CAUSAL_READY", owner.call(configure), flush=True)
 
                     with historical_arrival_context(
                         root=root, database_path=db, clock_ms=clock,
@@ -141,6 +176,183 @@ def main():
                             )
                         finally:
                             prepared.close()
+                        assert decision is not None, "Admission not evaluated"
+                        assert decision.result.outcome == "ALLOW", decision.result
+                        assert decision.candidate_created, "Candidate not created"
+
+                        monitor = owner.call(
+                            lambda rt: rt._robot_breakout_monitor
+                        )
+                        from unittest.mock import patch
+                        with patch.object(monitor, "_run", return_value=None):
+                            pass
+                        assert not monitor._started
+                        assert not monitor._stop.is_set()
+                        monitor._thread._target = lambda: None
+                        monitor.start()
+                        assert monitor._started
+                        try:
+                            advanced = monitor.tick()
+                        finally:
+                            monitor._close_local_store()
+                        print("HISTORICAL_MONITOR_TICK", advanced)
+
+                        from terminal.market_data.pattern_flow_observer import read_active_pattern_candidates
+                        from robot_state_machine import wedge_flow_bounds
+                        for record in read_active_pattern_candidates(db):
+                            print("WEDGE_SCOPE_WITNESS", {
+                                "status": record.status,
+                                "account": record.trading_account_id.value,
+                                "approved_at_ms": record.approved_at_ms,
+                                "updated_at_ms": record.updated_at_ms,
+                                "decision_ms": runtime_now[0],
+                                "state": record.robot_state,
+                                "bounds": wedge_flow_bounds(record, runtime_now[0]),
+                            })
+
+                        from research.simulator_v2.axis_falling_wedge_replay import iter_axis_market_events
+
+                        events = iter_axis_market_events(
+                            Path(r"C:\BybitScanner-P0-Replay\historical-data") / "AXISUSDT"
+                        )
+                        delivered = 0
+                        passes = 0
+                        from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+
+                        class PaperFlowSchedule:
+                            decide = SimulationFlowDriver.decide
+
+                        schedule = PaperFlowSchedule()
+                        schedule.ingress = ingress
+                        schedule.observer = observer
+                        schedule.rest = observer._rest
+                        schedule.notifications = []
+                        schedule.owner_outcomes = []
+                        schedule._next_pass = None
+                        schedule._last_pass_ms = None
+                        schedule._trade_wakeup = False
+                        try:
+                            from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+                            replay = HistoricalExecutionFlowReplay(
+                                events, end_ms=1793186160000 - 1
+                            )
+                            def deliver_bucket(bucket):
+                                nonlocal delivered
+                                event_ms = bucket[0].tick // 10
+                                for event in bucket:
+                                    ingress.publish(event)
+                                    historical_rest.observe(event)
+                                    if event.channel == "TRADE":
+                                        schedule._trade_wakeup = True
+                                    if event_ms >= admission_ms:
+                                        runtime_now[0] = ingress.clock_ms()
+                                        if event.channel == "L2":
+                                            context = hub.contexts.get(ingress.symbol)
+                                            if context is not None:
+                                                context.publish_historical_book(ingress)
+                                                owner.call(lambda rt: None, timeout=30)
+                                ingress.advance_decision_cut(event_ms + 1)
+                                if event_ms < admission_ms:
+                                    return False
+                                runtime_now[0] = ingress.clock_ms()
+                                delivered += len(bucket)
+                                return True
+
+                            def causal_wait(seconds):
+                                delay_ms = round(seconds * 1000)
+                                assert delay_ms > 0
+                                target = ingress.clock_ms() + delay_ms
+                                if target > replay.end_ms + 1:
+                                    raise RuntimeError("Historical wait exceeds archive boundary")
+                                while True:
+                                    bucket = replay._take_bucket_before(target)
+                                    if bucket is None:
+                                        break
+                                    deliver_bucket(bucket)
+                                ingress._advance_empty_interval(target)
+                                runtime_now[0] = ingress.clock_ms()
+
+                            original_dispatch = runtime._dispatch_boundary_impulse_entry_once
+
+                            def causal_dispatch(*args, **kwargs):
+                                assert "wait" not in kwargs
+                                assert "clock_ms" not in kwargs
+                                return original_dispatch(
+                                    *args, **kwargs,
+                                    wait=causal_wait,
+                                    clock_ms=ingress.clock_ms,
+                                )
+
+                            with patch.object(
+                                runtime,
+                                "_dispatch_boundary_impulse_entry_once",
+                                causal_dispatch,
+                            ):
+                                while True:
+                                    bucket = replay._take_bucket_before(
+                                        replay.end_ms + 1
+                                    )
+                                    if bucket is None:
+                                        break
+                                    if not deliver_bucket(bucket):
+                                        continue
+                                    result = schedule.decide()
+                                    if result is not None:
+                                        passes += 1
+                        finally:
+                            events.close()
+                        assert delivered > 0
+                        assert passes > 0
+                        def ledger_witness(rt):
+                            trade = rt.store.get_robot_trade(
+                                f"robot-trade-{candidate_id}"
+                            )
+                            return {
+                                "candidate": rt.store.get_robot_candidate(candidate_id),
+                                "entry_orders": rt.store.load_active_robot_entry_orders(
+                                    rt._paper_account_id
+                                ),
+                                "trade": trade,
+                                "positions": rt.store.load_open_position_projections(
+                                    rt._paper_account_id
+                                ),
+                                "protection": (
+                                    rt.store.get_paper_protection_obligation_for_trade(
+                                        trade.trade_id
+                                    ) if trade is not None else None
+                                ),
+                            }
+
+                        import json
+                        from dataclasses import asdict, is_dataclass
+                        from datetime import datetime
+
+                        witness = owner.call(ledger_witness)
+                        candidate = witness["candidate"]
+                        witness["candidate"] = {
+                            "candidate_id": candidate.candidate_id,
+                            "status": candidate.status,
+                            "robot_state": candidate.robot_state,
+                        }
+                        witness["stages"] = dict(observer._native_stage_counts)
+                        report = Path.home() / (
+                            "historical-paper-witness-"
+                            + datetime.now().strftime("%Y%m%d-%H%M%S")
+                            + ".json"
+                        )
+                        with report.open("x", encoding="utf-8") as f:
+                            json.dump(witness, f, indent=2,
+                                      default=lambda x: asdict(x)
+                                      if is_dataclass(x) else str(x))
+                            f.flush()
+                            os.fsync(f.fileno())
+                        print("WITNESS_SAVED", report, flush=True)
+                        print("STATUS", candidate.status, flush=True)
+                        print("HISTORICAL_FLOW_WITNESS", {
+                            "events": delivered,
+                            "passes": passes,
+                            "stages": dict(observer._native_stage_counts),
+                        })
                         if decision is None:
                             print("ADMISSION_NOT_EVALUATED")
                         else:
@@ -154,7 +366,11 @@ def main():
                         if coverage is not None:
                             coverage.close()
                     finally:
-                        owner.close()
+                        try:
+                            if observer is not None:
+                                observer.close()
+                        finally:
+                            owner.close()
 
 
 if __name__ == "__main__":
