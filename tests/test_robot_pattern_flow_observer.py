@@ -3902,6 +3902,10 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     dispatch_delay_ms=5001, dispatch_expect_refusal=True)
 
+    def test_wedge_prepared_dispatch_refuses_unrelated_committed_write(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_expect_refusal=True, unrelated_portfolio_write=True)
+
     def test_wedge_prepared_dispatch_unfilled_order_expires_without_late_fill(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     no_liquidity_expiry=True)
@@ -3953,7 +3957,8 @@ class ObserverTests(unittest.TestCase):
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
                                hs_retire=False, prepared_dispatch=False, stale_portfolio=False,
                                dispatch_delay_ms=0, dispatch_expect_refusal=False,
-                               no_liquidity_expiry=False, partial_exit=None):
+                               no_liquidity_expiry=False, partial_exit=None,
+                               unrelated_portfolio_write=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -4352,6 +4357,19 @@ class ObserverTests(unittest.TestCase):
                 self.assertTrue(observer.recent_once())
                 if prepared_dispatch:
                     from terminal.application.robot_portfolio import read_native_monitor_selection
+                    if unrelated_portfolio_write:
+                        # Only this disposable test DB owns this unrelated table.
+                        # Establish it BEFORE taking the real portfolio witness.
+                        from contextlib import closing
+                        with closing(__import__("sqlite3").connect(db)) as external, external:
+                            external.execute("CREATE TABLE test_unrelated_write (value INTEGER)")
+                            external.execute("INSERT INTO test_unrelated_write VALUES (1)")
+                        def reservation_state(owner):
+                            return (
+                                owner.store.get_robot_reentry_attempt_index(account, record.candidate_id),
+                                owner.store.get_robot_reentry_attempt_risk(account, record.candidate_id),
+                            )
+                        reservation_before = runtime.call(reservation_state)
                     read_native_monitor_selection(
                         db, (record,), on_prepared=lambda value: setattr(
                             observer, "_prepared_native_portfolio", value))
@@ -4492,6 +4510,14 @@ class ObserverTests(unittest.TestCase):
 
                         def delayed_arm(symbol):
                             result = original_arm(symbol)
+                            if unrelated_portfolio_write:
+                                self.assertTrue(result)
+                                # An unrelated committed write changes SQLite's
+                                # database-wide version, not the candidate or risk.
+                                with closing(__import__("sqlite3").connect(db)) as external, external:
+                                    changed = external.execute(
+                                        "UPDATE test_unrelated_write SET value=2 WHERE value=1")
+                                    self.assertEqual(changed.rowcount, 1)
                             clock[0] += dispatch_delay_ms
                             if dispatch_delay_ms and not dispatch_expect_refusal:
                                 current_book[0] = book("101.5", "102")
@@ -4516,6 +4542,9 @@ class ObserverTests(unittest.TestCase):
                             self.assertEqual(len(stages), 3)
                             self.assertTrue(stages[2].startswith("boundary_reject_"))
                             self.assertNotEqual(stages[2], "boundary_reject_unproven")
+                            if unrelated_portfolio_write:
+                                self.assertEqual(stages[2], "boundary_reject_commit_account_risk")
+                                self.assertEqual(runtime.call(reservation_state), reservation_before)
                             self.assertIsNone(committed)
                             self.assertEqual(released, [symbol.value])
                             self.assertIsNone(observer.get_pinned_wedge_recent(record))
