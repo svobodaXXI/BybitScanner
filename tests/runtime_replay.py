@@ -369,6 +369,41 @@ class _ReplaySymbolContext:
     def remove_disconnect_listener(self, name) -> None:
         self._disconnect_listeners.pop(name, None)
 
+    def publish_historical_book(self, ingress) -> None:
+        state = ingress.current_book_state
+        if (
+            state is None
+            or ingress.continuity_failed
+            or state.symbol != self.symbol
+            or state.available_at_ms > ingress.clock_ms()
+            or not state.bids
+            or not state.asks
+        ):
+            raise RuntimeError("Historical book continuity or identity unproven")
+
+        self.reconnect_count = ingress.current_book_generation
+        self.public_orderbook.payload = {
+            "state": "READY",
+            "symbol": state.symbol,
+            "bids": [
+                {"price": str(p), "size": str(q)}
+                for p, q in state.bids
+            ],
+            "asks": [
+                {"price": str(p), "size": str(q)}
+                for p, q in state.asks
+            ],
+            "receivedAt": state.available_at_ms,
+            "sequence": state.sequence,
+            "updateId": state.update_id,
+            "timestamp": state.available_at_ms,
+            "matchingEngineCts": state.engine_at_ms,
+            "messageType": "delta",
+        }
+        event_id = f"{state.symbol}:{state.sequence}:{state.update_id}"
+        for listener in tuple(self._update_listeners.values()):
+            listener(event_id)
+
     def publish(self, event: RuntimeReplayEvent) -> None:
         self.public_orderbook.payload = {
             "state": "READY",
