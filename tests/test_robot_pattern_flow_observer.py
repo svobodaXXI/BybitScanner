@@ -1597,6 +1597,75 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+
+    def test_native_box_liquidity_defers_only_proven_refusal_with_ready_peer(self):
+        flow = "terminal.market_data.pattern_flow_observer"
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT")
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(symbols, capacity=3)
+        for record in records:
+            record.signal_snapshot = {"pattern": "IKIGAI_BOX"}
+            record.robot_state = dict(record.robot_state, phase="BOX_ENTRY_READY")
+        observer._box_capture_path = Path("unused-box.json")
+        observer.bind_box_entry_callback(lambda *args: None)
+        hints = {
+            symbols[0]: "box_liquidity_adverse_quote_break",
+            symbols[1]: "box_liquidity_ready",
+            symbols[2]: None,
+        }
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            record, epoch, context = lease
+            identity = (record.candidate_id, record.state_revision,
+                        record.snapshot_sha256, record.updated_at_ms, epoch)
+            return identity, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        try:
+            with patches[0], patches[1], patches[3], patch.object(
+                    observer, "_resolve_selected_box", side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    flow + ".recent_box_window", return_value=(220000, 240000)), patch(
+                    flow + ".native_fixed_window_actionable", return_value=True), patch(
+                    flow + ".native_box_liquidity_hint",
+                    side_effect=lambda record, *args, **kwargs: hints[record.symbol.value]):
+                picked = []
+                for _ in range(6):
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    picked.append(selected[0].symbol.value)
+                    observer._native_pool_last = selected[0].candidate_id
+                    clock[0] += 1
+                self.assertEqual(picked.count(symbols[1]), 3)
+                self.assertEqual(picked.count(symbols[2]), 3)
+                self.assertNotIn(observer._native_pool[symbols[0]][0],
+                                 observer._native_pool_actionable)
+                self.assertEqual(released, [])
+                self.assertEqual(rest.requests, [])
+                # A formerly refused source is reconsidered immediately.
+                hints[symbols[0]] = "box_liquidity_ready"
+                picked = []
+                for _ in range(6):
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    picked.append(selected[0].symbol.value)
+                    observer._native_pool_last = selected[0].candidate_id
+                    clock[0] += 1
+                self.assertEqual(set(picked), set(symbols))
+                # All-negative is not a permanent exclusion or new veto.
+                hints.update({s: "box_liquidity_no_repeated_recovery" for s in symbols})
+                selected = observer._sync_native_pool(tuple(records), clock[0])
+                self.assertIsNotNone(selected)
+                self.assertEqual(observer._native_pool_actionable, set())
+                self.assertEqual(rest.requests, [])
+                # The historical account never invokes the new PAPER hint.
+                from terminal.domain.models import TradingAccountId
+                with patch.object(observer, "_flow_account", TradingAccountId("simulation:test")), patch(
+                        flow + ".native_box_liquidity_hint") as historical_hint:
+                    selected = observer._sync_native_pool(tuple(records), clock[0])
+                    self.assertIsNotNone(selected)
+                    historical_hint.assert_not_called()
+                    self.assertEqual(len(observer._native_pool_actionable), 3)
+        finally:
+            observer.close()
+
     def test_native_pool_never_reserves_a_seat_over_actionable_hosts(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         records, clock, contexts, released, observer, rest, patches = \

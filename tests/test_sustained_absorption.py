@@ -461,6 +461,50 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
 
+
+    def test_native_box_liquidity_hint_matches_exact_recent_join(self):
+        from terminal.market_data.passive_box_replay import native_box_liquidity_hint
+
+        for case, expected in (
+                ("positive", "box_liquidity_ready"),
+                ("adverse", "box_liquidity_adverse_quote_break"),
+                ("no_recovery", "box_liquidity_no_repeated_recovery")):
+            with self.subTest(case=case):
+                record, snapshot, cursor, recent, window, now = self.recent_fixture()
+                if case == "adverse":
+                    frames = list(snapshot["book_frames"])
+                    for i, bids in ((3, [["100", "0"]]), (4, [["100", "10"]])):
+                        received, frame = frames[i]
+                        frames[i] = (received, {**frame, "data": {**frame["data"], "b": bids}})
+                    snapshot = {**snapshot, "book_frames": tuple(frames)}
+                    cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+                    self.assertTrue(cursor.advance(snapshot["book_frames"], decision=now))
+                elif case == "no_recovery":
+                    prints = tuple(replace(p, side="Buy") if p.trade_id == "sell2" else p
+                                   for p in snapshot["tape"]["prints"])
+                    snapshot = {**snapshot, "tape": {**snapshot["tape"], "prints": prints}}
+                    for row in recent["result"]["list"]:
+                        if row["execId"] == "sell2":
+                            row["side"] = "Buy"
+                self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
+                before = (cursor.last, tuple(cursor.states))
+                hint = native_box_liquidity_hint(
+                    record, snapshot, cursor, window=window, decision_ms=now)
+                self.assertEqual(hint, expected)
+                self.assertEqual((cursor.last, tuple(cursor.states)), before)
+                joined = join_box_recent_prints(
+                    record, snapshot, cursor, recent, window=window, decision_ms=now)
+                self.assertIsNotNone(joined)
+                metric = joined.absorption.observation
+                self.assertIs(metric.adverse_quote_break, case == "adverse")
+                if case != "adverse":
+                    self.assertIs(metric.repeated_recovery_observed, case == "positive")
+                self.assertFalse(joined.source_complete)
+                self.assertFalse(joined.trading_authorized)
+                cursor.states.clear()
+                self.assertIsNone(native_box_liquidity_hint(
+                    record, snapshot, cursor, window=window, decision_ms=now))
+
     def test_native_recent_window_reports_first_rejection_without_changing_result(self):
         record, snapshot, cursor, _, window, now = self.recent_fixture()
         reasons = []
