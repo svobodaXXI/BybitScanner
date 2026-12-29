@@ -911,3 +911,76 @@ def test_historical_paper_owner_arms_production_coverage():
                     manager.close()
             finally:
                 owner.close()
+
+def test_historical_runtime_constructor_preserves_instrument_identity(tmp_path):
+    from dataclasses import replace
+    from unittest.mock import patch
+    import pytest
+    from tests.runtime_replay import _instrument, _make_runtime
+
+    instrument = replace(_instrument(), symbol="AXISUSDT")
+    provider = object()
+    with patch("tests.runtime_replay.PaperRuntime") as constructor:
+        _make_runtime(
+            tmp_path / "paper.sqlite3",
+            instrument=instrument,
+            book_provider=provider,
+        )
+        args, kwargs = constructor.call_args
+        assert args == (tmp_path / "paper.sqlite3",)
+        assert kwargs["instrument_snapshot"] is instrument
+        assert kwargs["book_provider"] is provider
+        resolve = kwargs["instrument_provider"]
+        assert resolve("AXISUSDT") == instrument
+        with pytest.raises(ValueError, match="identity mismatch"):
+            resolve("BTCUSDT")
+
+def test_historical_book_provider_preserves_causal_quote():
+    from decimal import Decimal as D
+    from types import SimpleNamespace
+    from terminal.domain.models import Symbol
+    from tests.runtime_replay import _HistoricalBookProvider
+
+    state = SimpleNamespace(
+        symbol="AXISUSDT",
+        bids=((D("0.2231"), D("200")), (D("0.2230"), D("300"))),
+        asks=((D("0.2232"), D("224")), (D("0.2233"), D("400"))),
+        available_at_ms=1000,
+        engine_at_ms=999,
+        sequence=42,
+        update_id=17,
+    )
+    now = [1000]
+    ingress = SimpleNamespace(
+        current_book_state=state,
+        continuity_failed=False,
+        current_book_generation=3,
+        clock_ms=lambda: now[0],
+    )
+    provider = _HistoricalBookProvider(ingress, max_age_ms=1000)
+    symbol = Symbol("AXISUSDT")
+    book = provider.get_book(symbol)
+
+    assert book is not None
+    assert book.symbol == symbol
+    assert book.available_depth == 2
+    assert len(book.bids) == len(book.asks) == 2
+    assert book.received_at_ms == 1000
+    assert book.source_sequence == 42
+    assert book.source_update_id == 17
+    assert book.source_generation == 3
+    assert book.source_matching_engine_cts_ms == 999
+    assert provider.get_book(Symbol("BTCUSDT")) is None
+
+    now[0] = 2000
+    assert provider.get_book(symbol) is not None
+    now[0] = 2001
+    assert provider.get_book(symbol) is None
+    now[0] = 999
+    assert provider.get_book(symbol) is None
+    now[0] = 1000
+    ingress.continuity_failed = True
+    assert provider.get_book(symbol) is None
+    ingress.continuity_failed = False
+    ingress.current_book_state = None
+    assert provider.get_book(symbol) is None

@@ -31,6 +31,44 @@ class _ReplayBookProvider:
         return None
 
 
+class _HistoricalBookProvider:
+    """Read-only modeled quote source for isolated historical PAPER tests."""
+
+    def __init__(self, ingress, *, max_age_ms: int):
+        if max_age_ms <= 0:
+            raise ValueError("Positive book freshness limit required")
+        self._ingress = ingress
+        self._max_age_ms = max_age_ms
+
+    def get_book(self, symbol: Symbol) -> NormalizedOrderBook | None:
+        ingress = self._ingress
+        state = ingress.current_book_state
+        if (
+            state is None
+            or ingress.continuity_failed
+            or state.symbol != symbol.value
+            or not state.bids
+            or not state.asks
+        ):
+            return None
+        age = ingress.clock_ms() - state.available_at_ms
+        if not 0 <= age <= self._max_age_ms:
+            return None
+        return NormalizedOrderBook(
+            symbol=symbol,
+            bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+            asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+            health=BookHealth.READY,
+            received_at_ms=state.available_at_ms,
+            available_depth=min(len(state.bids), len(state.asks)),
+            source_generation=ingress.current_book_generation,
+            source_sequence=state.sequence,
+            source_update_id=state.update_id,
+            source_event_at_ms=state.available_at_ms,
+            source_matching_engine_cts_ms=state.engine_at_ms,
+        )
+
+
 @dataclass(frozen=True)
 class RuntimeReplayEvent:
     event_id: str
@@ -170,13 +208,22 @@ def _instrument() -> InstrumentSnapshot:
     )
 
 
-def _make_runtime(database_path: Path, *, geometry_index_provider=None) -> PaperRuntime:
-    primary = _instrument()
+def _make_runtime(
+    database_path: Path, *, geometry_index_provider=None,
+    instrument=None, book_provider=None,
+) -> PaperRuntime:
+    primary = instrument if instrument is not None else _instrument()
+
+    def instrument_provider(symbol):
+        if instrument is not None and symbol != primary.symbol:
+            raise ValueError("Historical instrument identity mismatch")
+        return replace(primary, symbol=symbol)
+
     return PaperRuntime(
         database_path,
-        book_provider=_ReplayBookProvider(),
+        book_provider=book_provider if book_provider is not None else _ReplayBookProvider(),
         instrument_snapshot=primary,
-        instrument_provider=lambda symbol: replace(primary, symbol=symbol),
+        instrument_provider=instrument_provider,
         robot_latest_geometry_index_provider=geometry_index_provider,
     )
 
