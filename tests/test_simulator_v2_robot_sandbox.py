@@ -1594,7 +1594,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             build_box_impulse_exit_spec, build_simulation_box_impulse_exit_spec,
         )
         from terminal.domain.models import PositionKey, Symbol
-        from tests.test_simulator_v2_box_lifecycle import terms
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
         from tests.test_sustained_absorption import L200WindowTests
 
         for direction in ("LONG", "SHORT"):
@@ -1603,6 +1603,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 session = VirtualReplaySession(
                     simulation_run_id="box-partial-" + direction.lower(), symbol=frozen.symbol.value,
                     initial_balance=D("5000"), execution_mode="HISTORICAL_L2",
+                    ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
                 )
                 session.step(minute((now - 1) // 60_000 - 1))
                 instrument = replace(_instrument(frozen.symbol.value), tick_size=D("0.01"),
