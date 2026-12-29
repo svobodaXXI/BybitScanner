@@ -215,7 +215,8 @@ def test_head_shoulders_dispatch_never_fetches_closed_candles(prepared):
 
 
 @pytest.mark.parametrize("coverage_delay", [40, None])
-def test_wedge_dispatch_causal_coverage_deadline(coverage_delay):
+@pytest.mark.parametrize("cooperative", [False, True, "causal"])
+def test_wedge_dispatch_causal_coverage_deadline(coverage_delay, cooperative):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -262,9 +263,66 @@ def test_wedge_dispatch_causal_coverage_deadline(coverage_delay):
                side_effect=AssertionError("wall clock forbidden")), patch(
                "terminal.runtime.paper_runtime.time.sleep",
                side_effect=AssertionError("wall sleep forbidden")):
-        result = PaperRuntime._dispatch_boundary_impulse_entry_once(
-            runtime, record, 1, wedge=True, rejection=rejection,
-            clock_ms=lambda: now[0], wait=advance)
+        def dispatch(wait, clock_ms=lambda: now[0]):
+            return PaperRuntime._dispatch_boundary_impulse_entry_once(
+                runtime, record, 1, wedge=True, rejection=rejection,
+                clock_ms=clock_ms, wait=wait)
+
+        if not cooperative:
+            result = dispatch(advance)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            from queue import Empty
+            from tests.historical_dispatch_gate import HistoricalDispatchGate
+
+            gate = HistoricalDispatchGate()
+            pump = None
+            clock = lambda: now[0]
+            if cooperative == "causal":
+                from tests.historical_dispatch_gate import HistoricalDispatchPump
+                from research.simulator_v2.causal_ingress import CausalIngress
+                from research.simulator_v2.historical_execution_flow import (
+                    HistoricalExecutionFlowReplay,
+                )
+
+                ingress = CausalIngress("AAVEUSDT")
+                ingress._tick = start * 10
+                replay = HistoricalExecutionFlowReplay(
+                    [], end_ms=start + RECENT_BOX_MAX_AGE_MS + 1000)
+                replay._ingress = ingress
+                replay._start = start
+                replay._driver = object()
+                replay._robot = SimpleNamespace(current_candidate_id=None)
+                clock = ingress.clock_ms
+                pump = HistoricalDispatchPump(gate, replay, clock)
+                runtime._box_impulse_coverage_ready = lambda _: (
+                    coverage_delay is not None
+                    and clock() >= start + coverage_delay)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(dispatch, gate.wait, clock)
+                try:
+                    budget = RECENT_BOX_MAX_AGE_MS // 20 + 2
+                    for _ in range(budget):
+                        if future.done():
+                            break
+                        try:
+                            seconds, resumed = gate.requests.get(timeout=1)
+                        except Empty:
+                            if future.done():
+                                break
+                            raise AssertionError("Dispatch made no progress")
+                        if pump is None:
+                            advance(seconds)
+                            resumed.set()
+                        else:
+                            gate.requests.put((seconds, resumed))
+                            pump.receive()
+                            assert pump.advance_before(replay.end_ms + 1)
+                            now[0] = clock()
+                    result = future.result(timeout=5)
+                finally:
+                    gate.close()
 
     if coverage_delay is None:
         assert result is None
