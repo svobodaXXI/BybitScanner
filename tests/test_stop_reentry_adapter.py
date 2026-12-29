@@ -113,7 +113,7 @@ def test_wedge_cursor_must_not_be_guessed_from_candle_age_or_candidate_arrival()
 
 @pytest.mark.parametrize("source_timeframe", ["1", "5"])
 def test_proven_stop_then_fresh_wedge_reserves_second_canonical_attempt(
-    prepared, source_timeframe,
+    prepared, source_timeframe, monkeypatch,
 ):
     """A different Wedge setup reuses the STOP campaign, never a new budget."""
     from scanner_geometry_cursor import project_frozen_geometry_to_robot_1m
@@ -146,6 +146,26 @@ def test_proven_stop_then_fresh_wedge_reserves_second_canonical_attempt(
         signal_snapshot=snapshot, approved_at_ms=max(1_100_000, confirmation_ms),
         updated_at_ms=max(1_100_000, confirmation_ms),
     )
+    from terminal.application.robot_autopilot_shadow import (
+        _auto_reentry_proposal_for_candidate, _Candidate, SOURCE_SCANNER,
+    )
+    candidate = _Candidate(
+        ref="second", pattern=snapshot["pattern"], symbol=Symbol("LABUSDT"),
+        timeframe=source_timeframe, source_identity="second:hash",
+        snapshot_sha256=None, valid=True, executable=True, invalidated=False,
+        already_admitted=False, own_ids=frozenset({"second"}), snapshot=snapshot,
+    )
+    with monkeypatch.context() as flags:
+        flags.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", "0")
+        with pytest.raises(ReentryProposalRejected) as refused, store.robot_admission_transaction():
+            _auto_reentry_proposal_for_candidate(
+                store, TradingAccountId("paper"), source=SOURCE_SCANNER,
+                candidate=candidate, now_ms=1_200_000,
+            )
+        assert refused.value.reason_code == "STOP_REENTRY_DISABLED"
+        assert store.get_robot_reentry_attempt_index(TradingAccountId("paper"), "second") is None
+        assert store.get_robot_reentry_attempt_index(TradingAccountId("paper"), "first") == 1
+
     with store.robot_admission_transaction():
         proposal = automatic_reentry_proposal(
             store, TradingAccountId("paper"), candidate_id="second",
@@ -583,8 +603,9 @@ def test_5m_wedge_reuses_proven_affine_1m_handoff_geometry(direction):
     assert proven_pattern_entry(broken, now_ms=1_500_000) is None
 
 
+@pytest.mark.parametrize("retry_flag", ["0", "1"])
 def test_optin_dispatch_never_silently_falls_back_to_old_untracked_admission(
-    prepared, monkeypatch,
+    prepared, monkeypatch, retry_flag,
 ):
     from terminal.application.robot_autopilot_shadow import (
         _auto_reentry_proposal_for_candidate, _Candidate, SOURCE_SCANNER,
@@ -592,13 +613,13 @@ def test_optin_dispatch_never_silently_falls_back_to_old_untracked_admission(
     from terminal.persistence.sqlite_store import PersistenceError
 
     store, _ = prepared
-    monkeypatch.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", "1")
+    monkeypatch.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", retry_flag)
     candidate = _Candidate(
         ref="unproven", pattern="Falling Wedge", symbol=Symbol("LABUSDT"),
         timeframe="1", source_identity="unproven:hash", snapshot_sha256=None,
         valid=True, executable=True, invalidated=False, already_admitted=False,
         own_ids=frozenset({"unproven"}),
-        snapshot={"symbol": "LABUSDT", "pattern": "Falling Wedge"},
+        snapshot={"symbol": "LABUSDT", "pattern": "Falling Wedge", "scanner_geometry_cursor": {}},
     )
     with pytest.raises(PersistenceError, match="no verified"):
         with store.robot_admission_transaction():
@@ -606,3 +627,59 @@ def test_optin_dispatch_never_silently_falls_back_to_old_untracked_admission(
                 store, TradingAccountId("paper"), source=SOURCE_SCANNER,
                 candidate=candidate, now_ms=1_200_000,
             )
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("retry_flag", [None, "0", "1"])
+def test_wedge_first_paper_auto_reserves_campaign_independent_of_retry_flag(
+    tmp_path, monkeypatch, direction, retry_flag,
+):
+    from robot_candidate_store import create_signal_snapshot
+    from terminal.application.robot_autopilot_shadow import (
+        SOURCE_SCANNER, admit_arrived_auto_candidate,
+    )
+
+    if retry_flag is None:
+        monkeypatch.delenv("BYBITSCANNER_STOP_REENTRY_AUTO", raising=False)
+    else:
+        monkeypatch.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", retry_flag)
+    account = TradingAccountId("paper")
+    now = 1_200_000
+    directory = tmp_path / "candidates"
+    snapshot = wedge(direction=direction)
+    proof = proven_pattern_entry(snapshot, now_ms=now)
+    assert proof is not None
+    with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
+        store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
+        robot = store.initialize_robot_runtime_state(account, updated_at_ms=1000)
+        store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=robot.version, updated_at_ms=1001,
+        )
+        ap = store.initialize_robot_autopilot_state(account, updated_at_ms=1000)
+        store.update_robot_autopilot_state(
+            account, mode="PAPER_AUTO", expected_version=ap.version, updated_at_ms=1001,
+        )
+        candidate_id = "wedge-first"
+        create_signal_snapshot(
+            snapshot, timeframe="1", store_dir=directory, candidate_id=candidate_id,
+            created_at="2026-10-29T12:00:00+00:00",
+        )
+
+        def arrive():
+            return admit_arrived_auto_candidate(
+                store, account, source=SOURCE_SCANNER, candidate_ref=candidate_id,
+                protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                candidate_store_dir=directory, clock_ms=lambda: now,
+                daily_loss_gate_enabled=False,
+            )
+        admitted = arrive()
+        assert admitted.result.outcome == "ALLOW", admitted.result
+        assert admitted.candidate_created
+        assert store.get_robot_reentry_attempt_index(account, candidate_id) == 1
+        assert store.get_robot_reentry_attempt_risk(account, candidate_id) == proof.risk_reservation_usdt
+        assert not store.load_active_paper_limits(account, Symbol("LABUSDT"))
+        assert not store.load_robot_reentry_campaign_trades(account, candidate_id)
+        repeated = arrive()
+        assert not repeated.candidate_created
+        assert store.get_robot_reentry_attempt_index(account, candidate_id) == 1

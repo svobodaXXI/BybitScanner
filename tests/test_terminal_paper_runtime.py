@@ -213,6 +213,133 @@ def test_head_shoulders_dispatch_never_fetches_closed_candles(prepared):
         observer.release_head_shoulders_entry_pin.assert_not_called()
 
 
+
+@pytest.mark.parametrize("coverage_delay", [40, None])
+@pytest.mark.parametrize("cooperative", [False, True, "causal"])
+def test_wedge_dispatch_causal_coverage_deadline(coverage_delay, cooperative):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+
+    start = 3001000
+    now = [start]
+    account = TradingAccountId("paper")
+    record = SimpleNamespace(
+        symbol=Symbol("AAVEUSDT"), trading_account_id=account)
+    receipt = SimpleNamespace(end_ms=start)
+    observer = SimpleNamespace(
+        pin_wedge_recent_for_entry=Mock(return_value=True),
+        get_pinned_wedge_recent=Mock(return_value=receipt),
+        release_wedge_entry_pin=Mock(),
+        _prepared_native_portfolio=SimpleNamespace(
+            bind=lambda store: nullcontext()),
+    )
+    accepted = object()
+    commit = Mock(return_value=accepted)
+    runtime = SimpleNamespace(
+        _triangle_impulse_observer=observer,
+        _box_impulse_coverage_ready=lambda _: (
+            coverage_delay is not None
+            and now[0] >= start + coverage_delay),
+        store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
+        _robot_command_dispatcher=object(),
+        _paper_account_id=account,
+        _prepare_autopilot_daily_marks=lambda: None,
+        _instrument_provider=lambda _: object(),
+        _arm_robot_entry_coverage=lambda _: True,
+        _release_robot_entry_coverage=Mock(),
+        _shadow_protection_health=lambda: True,
+        _streamed_book=lambda _: SimpleNamespace(health=BookHealth.READY),
+        _robot_commit_wedge_impulse_entry=commit,
+    )
+    runtime._dispatch_robot_command = lambda operation: operation(runtime)
+
+    def advance(seconds):
+        now[0] += round(seconds * 1000)
+
+    rejection = []
+    with patch("terminal.runtime.paper_runtime.time.time",
+               side_effect=AssertionError("wall clock forbidden")), patch(
+               "terminal.runtime.paper_runtime.time.sleep",
+               side_effect=AssertionError("wall sleep forbidden")):
+        def dispatch(wait, clock_ms=lambda: now[0]):
+            return PaperRuntime._dispatch_boundary_impulse_entry_once(
+                runtime, record, 1, wedge=True, rejection=rejection,
+                clock_ms=clock_ms, wait=wait)
+
+        if not cooperative:
+            result = dispatch(advance)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            from queue import Empty
+            from tests.historical_dispatch_gate import HistoricalDispatchGate
+
+            gate = HistoricalDispatchGate()
+            pump = None
+            clock = lambda: now[0]
+            if cooperative == "causal":
+                from tests.historical_dispatch_gate import HistoricalDispatchPump
+                from research.simulator_v2.causal_ingress import CausalIngress
+                from research.simulator_v2.historical_execution_flow import (
+                    HistoricalExecutionFlowReplay,
+                )
+
+                ingress = CausalIngress("AAVEUSDT")
+                ingress._tick = start * 10
+                replay = HistoricalExecutionFlowReplay(
+                    [], end_ms=start + RECENT_BOX_MAX_AGE_MS + 1000)
+                replay._ingress = ingress
+                replay._start = start
+                replay._driver = object()
+                replay._robot = SimpleNamespace(current_candidate_id=None)
+                clock = ingress.clock_ms
+                pump = HistoricalDispatchPump(gate, replay, clock)
+                runtime._box_impulse_coverage_ready = lambda _: (
+                    coverage_delay is not None
+                    and clock() >= start + coverage_delay)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(dispatch, gate.wait, clock)
+                try:
+                    budget = RECENT_BOX_MAX_AGE_MS // 20 + 2
+                    for _ in range(budget):
+                        if future.done():
+                            break
+                        try:
+                            seconds, resumed = gate.requests.get(timeout=1)
+                        except Empty:
+                            if future.done():
+                                break
+                            raise AssertionError("Dispatch made no progress")
+                        if pump is None:
+                            advance(seconds)
+                            resumed.set()
+                        else:
+                            gate.requests.put((seconds, resumed))
+                            pump.receive()
+                            assert pump.advance_before(replay.end_ms + 1)
+                            now[0] = clock()
+                    result = future.result(timeout=5)
+                finally:
+                    gate.close()
+
+    if coverage_delay is None:
+        assert result is None
+        assert rejection == ["DISPATCH_COVERAGE_DEADLINE"]
+        assert now[0] > start + RECENT_BOX_MAX_AGE_MS
+        commit.assert_not_called()
+        observer.release_wedge_entry_pin.assert_called_once()
+        runtime._release_robot_entry_coverage.assert_called_once_with(
+            "AAVEUSDT")
+    else:
+        assert result is accepted
+        assert now[0] == start + coverage_delay
+        assert rejection == []
+        commit.assert_called_once()
+        observer.release_wedge_entry_pin.assert_not_called()
+
+
 class StaticBookProvider:
     def get_book(self, symbol: Symbol) -> NormalizedOrderBook:
         return NormalizedOrderBook(

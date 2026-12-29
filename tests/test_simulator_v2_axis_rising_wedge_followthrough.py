@@ -99,5 +99,36 @@ class HistoricalAutoArrivalTests(unittest.TestCase):
         ])
 
 
+class HistoricalComparisonOptionsTests(unittest.TestCase):
+    def test_invalid_bounds_and_capital_fail_before_exchange_metadata(self):
+        from research.simulator_v2.axis_rising_wedge_followthrough import main
+
+        base = ["axis", "--trade-sha256", "a" * 64, "--book-sha256", "b" * 64]
+        for extra in (
+            ["--initial-balance", "0"],
+            ["--initial-balance", "NaN"],
+            ["--replay-end-ms", str(TARGET + 300_000)],
+            ["--replay-end-ms", str(TARGET + 360_001)],
+            ["--replay-end-ms", str(TARGET + 86_400_000)],
+        ):
+            with self.subTest(extra=extra), patch("sys.argv", base + extra), patch(
+                "research.simulator_v2.axis_rising_wedge_followthrough.InstrumentRegistry",
+            ) as registry:
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                registry.assert_not_called()
+
+    def test_paper_comparison_rejects_retry_opt_in_before_archive_work(self):
+        from tests.run_historical_paper_admission import main
+
+        with patch.dict("os.environ", {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}), patch(
+            "tests.run_historical_paper_admission.InstrumentRegistry",
+        ) as registry:
+            with self.assertRaisesRegex(RuntimeError, "STOP retry opt-in OFF"):
+                main()
+            registry.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

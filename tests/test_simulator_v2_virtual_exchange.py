@@ -248,6 +248,120 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
+    def test_box_projection_matches_partial_quotes_not_public_print(self):
+        """Synthetic frozen intent; not Scanner/Admission or exit-lifecycle parity."""
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+        from terminal.domain.models import OrderSide, Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.matching import match_limit_order
+
+        for side in ("BUY", "SELL"):
+            with self.subTest(side=side):
+                exchange = VirtualExchange(
+                    account=self.setup_exchange(initial=D("5000")).account,
+                    execution_mode="HISTORICAL_L2",
+                )
+                exchange.enable_account_quote_protection()
+                exchange.on_closed_minute(bar(0))
+                stamp = MINUTE_MS + 10
+                first = BookState(
+                    "BTCUSDT", stamp, stamp, 1, 1,
+                    ((D("99"), D("2")), (D("98"), D("20"))),
+                    ((D("100"), D("2")), (D("102"), D("20"))),
+                )
+                exchange.on_historical_book(first)
+                limit = D("100") if side == "BUY" else D("99")
+                intent = {
+                    "order_id": "box-first", "side": side.title(),
+                    "quantity": "10", "price": str(limit),
+                    "stop_price": "95" if side == "BUY" else "105",
+                    "take_price": "110" if side == "BUY" else "90",
+                    "decision_ms": stamp + 1, "expires_at_ms": stamp + 10,
+                }
+                adapter = SimpleNamespace(
+                    session=SimpleNamespace(exchange=exchange),
+                    virtual_clock_ms=lambda: stamp + 1,
+                )
+                committed = SimpleNamespace(robot_state={
+                    "execution": {"box_impulse_intent": intent},
+                })
+                # Actual SIMULATION BOX intent-to-venue adapter; no admission asserted.
+                with self.assertRaisesRegex(RuntimeError, "original source gate"):
+                    ConnectedSimulationRobot._submit_simulation_impulse_intent(
+                        adapter, committed)
+                self.assertEqual(exchange.events, ())
+                self.assertIsNone(exchange.pending)
+                authorized = [False]
+                ConnectedSimulationRobot._submit_simulation_impulse_intent(
+                    adapter, committed, quote_eligible=lambda _: authorized[0],
+                )
+                denied = replace(first, available_at_ms=stamp + 2,
+                                 engine_at_ms=stamp + 2, sequence=2, update_id=2)
+                self.assertIsNone(exchange.on_historical_book(denied))
+                self.assertEqual(exchange.pending.quantity, D("10"))
+                print_through = TakerPrint(
+                    "BTCUSDT", "through", stamp + 3,
+                    "Sell" if side == "BUY" else "Buy",
+                    D("99") if side == "BUY" else D("100"), D("1"),
+                )
+                self.assertIsNone(exchange.on_historical_trade(print_through))
+                self.assertEqual(exchange.account.fills, ())
+                authorized[0] = True
+                quote = replace(first, available_at_ms=stamp + 4,
+                                engine_at_ms=stamp + 4, sequence=3, update_id=3)
+                normalized = NormalizedOrderBook(
+                    symbol=Symbol(quote.symbol),
+                    bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in quote.bids),
+                    asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in quote.asks),
+                    health=BookHealth.READY, received_at_ms=quote.available_at_ms,
+                    available_depth=2, source_sequence=quote.sequence,
+                    source_update_id=quote.update_id,
+                    source_event_at_ms=quote.available_at_ms,
+                    source_matching_engine_cts_ms=quote.engine_at_ms,
+                )
+                paper_match = match_limit_order(
+                    normalized, side=OrderSide[side], limit_price=Price(limit),
+                    remaining_quantity=Quantity(D("10")),
+                )
+                self.assertEqual(paper_match.filled_quantity.value, D("2"))
+                self.assertEqual(paper_match.remaining_quantity.value, D("8"))
+                fill = exchange.on_historical_book(quote)
+                self.assertEqual(fill.quantity, paper_match.filled_quantity.value)
+                self.assertEqual(fill.price, paper_match.vwap.value)
+                self.assertEqual(exchange.pending.quantity, paper_match.remaining_quantity.value)
+                self.assertEqual(exchange.active_protection.entry.quantity, D("2"))
+                self.assertEqual(exchange._historical_entry_expiry, ("box-first", stamp + 10))
+                self.assertEqual(exchange.events[-1].kind, "PARTIALLY_FILLED")
+                # Repeated original quote and public prints cannot fill the remainder.
+                self.assertIsNone(exchange.on_historical_book(quote))
+                self.assertIsNone(exchange.on_historical_trade(replace(
+                    print_through, trade_id="after-partial", event_ms=stamp + 5)))
+                self.assertEqual(exchange.account.fills, (fill,))
+                self.assertEqual(exchange.pending.quantity, D("8"))
+                authorized[0] = False
+                next_quote = replace(quote, available_at_ms=stamp + 6,
+                                     engine_at_ms=stamp + 6, sequence=4, update_id=4)
+                self.assertIsNone(exchange.on_historical_book(next_quote))
+                authorized[0] = True
+                next_quote = replace(next_quote, available_at_ms=stamp + 7,
+                                     engine_at_ms=stamp + 7, sequence=5, update_id=5)
+                second = exchange.on_historical_book(next_quote)
+                self.assertEqual(second.quantity, D("2"))
+                self.assertNotEqual(second.fill_id, fill.fill_id)
+                self.assertEqual(exchange.active_protection.entry.quantity, D("4"))
+                self.assertEqual(exchange.pending.quantity, D("6"))
+                self.assertEqual(exchange._historical_entry_expiry, ("box-first", stamp + 10))
+                self.assertIsNone(exchange.on_historical_book(next_quote))
+                self.assertEqual(exchange.account.fills, (fill, second))
+                with self.assertRaisesRegex(ValueError, "reconciled before expiry"):
+                    exchange.on_historical_book(replace(
+                        next_quote, available_at_ms=stamp + 11, engine_at_ms=stamp + 11,
+                        sequence=6, update_id=6))
+                self.assertEqual(exchange.pending.quantity, D("6"))
+
     def test_mixed_quote_owner_rejects_resting_trade_through_without_mutation(self):
         from robot_entry_flow_evidence import TakerPrint
         from research.simulator_v2.virtual_exchange import (

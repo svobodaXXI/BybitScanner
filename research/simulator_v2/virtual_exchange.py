@@ -221,6 +221,7 @@ class VirtualExchange:
         # Execution depth remaining after native orders on the original book.
         self._native_l2_residual: tuple[BookState, dict[str, tuple]] | None = None
         self._historical_quote_entry = None
+        self._historical_box_quote_order_id = None
 
     @property
     def account_quote_protection_enabled(self) -> bool:
@@ -233,6 +234,96 @@ class VirtualExchange:
                 or self._robot_stop is not None or self._active_protection is not None):
             raise ValueError("quote protection mode must precede venue orders")
         self._account_quote_protection = True
+
+    def execute_historical_box_paired_take(
+        self, request: LimitRequest, *, created_at_ms: int, stop_price: Decimal, book: BookState,
+    ) -> VirtualFill | None:
+        """Match a ledger-attested EXIT-1 on the ordered account quote boundary.
+
+        The durable limit remains the sole order owner; do not install a
+        second venue scheduler or a market TAKE obligation.
+        """
+        from dataclasses import replace
+        from terminal.domain.models import OrderSide, Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.matching import match_limit_order
+
+        plan = self._active_protection
+        if (self.execution_mode != "HISTORICAL_L2" or not self._account_quote_protection
+                or plan is None or plan.entry.order_id != self._historical_box_quote_order_id
+                or not isinstance(request, LimitRequest) or request.order_id == plan.entry.order_id
+                or request.quantity != plan.entry.quantity
+                or request.side == plan.entry.side or request.limit_price != plan.take_price
+                or not isinstance(stop_price, Decimal) or not stop_price.is_finite()
+                or not (plan.stop_price <= stop_price < plan.take_price if request.side == "SELL"
+                        else plan.take_price < stop_price <= plan.stop_price)
+                or self.pending is not None or self._robot_stop is not None
+                or self._l2_pending_stop is not None or self._l2_pending_native_stop is not None
+                or book != self._l2_book or self._l2_event_kind != "BOOK"
+                or self._l2_event_at_ms != book.available_at_ms
+                or type(created_at_ms) is not int):
+            raise ValueError("historical BOX paired TAKE ownership unproven")
+        at = book.available_at_ms
+        if at <= created_at_ms:
+            return None
+        position = self.account.snapshot(as_of_ms=at, mark_price=request.limit_price).position_quantity
+        if position != (request.quantity if request.side == "SELL" else -request.quantity):
+            raise ValueError("historical BOX paired TAKE exposure mismatch")
+        if (book.best_bid[0] <= stop_price if request.side == "SELL"
+                else book.best_ask[0] >= stop_price):
+            return None  # STOP is owned by the account quote protection path.
+        seen = getattr(self, "_historical_box_paired_take_cut", None)
+        if seen is not None and seen[0] == request.order_id:
+            if book == seen[1]:
+                return None
+            if (book.sequence <= seen[1].sequence or book.update_id <= seen[1].update_id
+                    or at < seen[1].available_at_ms):
+                raise ValueError("historical BOX paired TAKE quote regressed")
+        elif request.order_id in self._seen_order_ids:
+            raise ValueError("historical BOX paired TAKE identity already used")
+        if self.account.fills and self.account.fills[-1].virtual_time_ms >= at:
+            return None  # never reuse an entry execution millisecond
+        normalized = NormalizedOrderBook(
+            symbol=Symbol(book.symbol),
+            bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in book.bids),
+            asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in book.asks),
+            health=BookHealth.READY, received_at_ms=at,
+            available_depth=min(len(book.bids), len(book.asks)),
+            source_sequence=book.sequence, source_update_id=book.update_id,
+            source_event_at_ms=at, source_matching_engine_cts_ms=book.engine_at_ms,
+        )
+        match = match_limit_order(
+            normalized, side=OrderSide[request.side], limit_price=Price(request.limit_price),
+            remaining_quantity=Quantity(request.quantity),
+        )
+        if match is None:
+            self._historical_box_paired_take_cut = (request.order_id, book)
+            return None
+        residual = {"BUY": book.asks, "SELL": book.bids}
+        residual[request.side] = self._l2_remaining_levels(
+            residual[request.side], tuple((f.price.value, f.quantity.value) for f in match.fills))
+        digest = hashlib.sha256(
+            f"{request.order_id}\\0{book.sequence}\\0{book.update_id}".encode()
+        ).hexdigest()
+        fill = self._l2_receipt(
+            "box-take-" + digest, event_at_ms=at, side=request.side,
+            quantity=match.filled_quantity.value, price=match.vwap.value,
+            fee_rate=self.maker_fee_rate, suffix="",
+        )
+        remaining = match.remaining_quantity.value
+        self.account.append(fill)
+        self._active_protection = (
+            replace(plan, entry=replace(plan.entry, quantity=remaining), stop_price=stop_price)
+            if remaining else None
+        )
+        self._historical_box_paired_take_cut = (request.order_id, book)
+        self._seen_order_ids.add(request.order_id)
+        self._native_l2_residual = (book, residual)
+        self._events.append(OrderEvent(
+            request.order_id, "PAIRED_TAKE_PARTIAL" if remaining else "PAIRED_TAKE_FILLED",
+            at, order_type="LIMIT",
+        ))
+        return fill
 
     def execute_account_protection_close(
         self, *, order_id: str, exec_id: str, side: str, quantity: Decimal,
@@ -741,6 +832,7 @@ class VirtualExchange:
             raise ValueError("historical protected entry requires flat account")
         self._pending = (request.entry, submitted_at_ms)
         self._pending_protection = request
+        self._historical_box_quote_order_id = None
         self._seen_order_ids.add(request.entry.order_id)
         self._events.append(OrderEvent(request.entry.order_id, "SUBMITTED",
                                        submitted_at_ms, order_type="LIMIT"))
@@ -749,6 +841,12 @@ class VirtualExchange:
 
     def arm_historical_wedge_quote_entry(
         self, order_id: str, *, expires_at_ms: int, quote_eligible,
+    ) -> None:
+        self.arm_historical_quote_entry(
+            order_id, expires_at_ms=expires_at_ms, quote_eligible=quote_eligible)
+
+    def arm_historical_quote_entry(
+        self, order_id: str, *, expires_at_ms: int, quote_eligible, retain_box_partial=False,
     ) -> None:
         """Arm one isolated quote-owner entry; external source/owner gate is mandatory.
 
@@ -761,11 +859,22 @@ class VirtualExchange:
                 or self._pending_protection is None
                 or self._l2_event_kind != "SUBMIT"
                 or not callable(quote_eligible)):
-            raise ValueError("isolated Wedge quote entry requires owner authorization")
+            raise ValueError("isolated quote entry requires owner authorization")
         self.set_historical_entry_expiry(order_id, expires_at_ms=expires_at_ms)
         self._historical_quote_entry = (order_id, quote_eligible)
+        if retain_box_partial:
+            self._historical_box_quote_order_id = order_id
 
-    def _match_historical_wedge_quote(self, book: BookState) -> VirtualFill | None:
+    def historical_quote_fill_id(self, order_id: str, book: BookState) -> str:
+        """One bounded identity per original BOX quote; legacy Wedge stays unchanged."""
+        if order_id == self._historical_box_quote_order_id:
+            digest = hashlib.sha256(
+                f"{order_id}\0{book.sequence}\0{book.update_id}".encode()
+            ).hexdigest()
+            return "box-fill-" + digest
+        return order_id + "_fill"
+
+    def _match_historical_quote_entry(self, book: BookState) -> VirtualFill | None:
         """Match one new original L2 quote with the existing PAPER matcher."""
         from dataclasses import replace
         from terminal.domain.models import OrderSide, Price, Quantity, Symbol
@@ -773,8 +882,10 @@ class VirtualExchange:
         from terminal.paper.matching import match_limit_order
 
         order_id, eligible = self._historical_quote_entry
+        prior = self._active_protection
+        box = order_id == self._historical_box_quote_order_id
         if (self._pending is None or self._pending_protection is None
-                or self._active_protection is not None
+                or (prior is not None and not box)
                 or self._pending[0].order_id != order_id
                 or self._historical_entry_expiry is None
                 or self._historical_entry_expiry[0] != order_id
@@ -782,6 +893,21 @@ class VirtualExchange:
             raise ValueError("historical quote entry ownership unproven")
         entry, submitted = self._pending
         at = book.available_at_ms
+        if prior is not None and (
+            prior.entry.order_id != order_id or prior.entry.side != entry.side
+            or prior.entry.limit_price != entry.limit_price
+            or prior.stop_price != self._pending_protection.stop_price
+            or prior.take_price != self._pending_protection.take_price
+            or self.account.snapshot(as_of_ms=at, mark_price=entry.limit_price).position_quantity
+                != (prior.entry.quantity if entry.side == "BUY" else -prior.entry.quantity)
+        ):
+            raise ValueError("historical BOX partial exposure mismatch")
+        if box and self._l2_book is not None and (
+            book.sequence <= self._l2_book.sequence or book.update_id <= self._l2_book.update_id
+        ):
+            if book == self._l2_book:
+                return None  # preserve residual depth and never execute a repeated quote
+            raise ValueError("historical BOX quote identity regressed")
         expires = self._historical_entry_expiry[1]
         if at > expires:
             raise ValueError("historical quote entry expiry must precede matching")
@@ -819,11 +945,13 @@ class VirtualExchange:
         residual = {"BUY": book.asks, "SELL": book.bids}
         residual[entry.side] = self._l2_remaining_levels(
             residual[entry.side], tuple((f.price.value, f.quantity.value) for f in match.fills))
-        active = replace(protection, entry=replace(entry, quantity=quantity))
+        total_quantity = quantity + (prior.entry.quantity if prior is not None else Decimal(0))
+        active = replace(protection, entry=replace(entry, quantity=total_quantity))
         partial = not match.fully_filled
         fill = self._l2_receipt(
-            order_id, event_at_ms=at, side=entry.side, quantity=quantity,
-            price=price, fee_rate=self.taker_fee_rate, suffix="_fill")
+            self.historical_quote_fill_id(order_id, book),
+            event_at_ms=at, side=entry.side, quantity=quantity,
+            price=price, fee_rate=self.taker_fee_rate, suffix="")
         self.account.append(fill)
         self._active_protection = active
         self._l2_book = book  # original quote remains the protection event
@@ -928,11 +1056,42 @@ class VirtualExchange:
                 or self._events[-1].kind != "PARTIALLY_FILLED"
                 or self._events[-1].order_id != order_id):
             raise ValueError("historical Wedge remainder identity or chronology unproven")
+        self._retire_historical_entry(order_id, cancelled_at_ms=cancelled_at_ms)
+
+    def reconcile_cancelled_historical_box_entry(
+        self, remaining: LimitRequest, *, filled_quantity: Decimal, cancelled_at_ms: int,
+        ttl_expired: bool = False,
+    ) -> None:
+        """Project an attested native cancellation at a quote or original TTL."""
+        if (self.execution_mode != "HISTORICAL_L2"
+                or not self.account_quote_protection_enabled
+                or self._pending is None or self._pending[0] != remaining
+                or remaining.order_id != self._historical_box_quote_order_id
+                or self._historical_quote_entry is None
+                or self._historical_quote_entry[0] != remaining.order_id
+                or self._pending_protection is None
+                or self._pending_protection.entry != remaining
+                or self._active_protection is None
+                or self._active_protection.entry.order_id != remaining.order_id
+                or self._active_protection.entry.quantity != filled_quantity
+                or filled_quantity <= 0
+                or (not ttl_expired and (self._l2_event_kind != "BOOK"
+                    or cancelled_at_ms != self._l2_event_at_ms))
+                or (ttl_expired and (self._historical_entry_expiry is None
+                    or self._historical_entry_expiry[0] != remaining.order_id
+                    or cancelled_at_ms <= self._historical_entry_expiry[1]
+                    or (self._l2_event_at_ms is not None
+                        and cancelled_at_ms < self._l2_event_at_ms)))
+                or cancelled_at_ms < self._pending[1]
+                or self._robot_limits or self._robot_markets):
+            raise ValueError("historical BOX cancellation identity or chronology unproven")
+        self._retire_historical_entry(remaining.order_id, cancelled_at_ms=cancelled_at_ms)
+
+    def _retire_historical_entry(self, order_id: str, *, cancelled_at_ms: int) -> None:
         self._pending = None
         self._pending_protection = None
-        if self._historical_quote_entry is not None:
-            self._historical_quote_entry = None
-            self._historical_entry_expiry = None
+        self._historical_quote_entry = None
+        self._historical_entry_expiry = None
         self._events.append(OrderEvent(
             order_id, "CANCELLED", cancelled_at_ms, order_type="LIMIT",
         ))
@@ -1801,7 +1960,7 @@ class VirtualExchange:
                 raise ValueError("quote protection requires ordered concurrent venue work")
         self._expire_historical_entry(book.available_at_ms)
         if self._historical_quote_entry is not None:
-            return self._match_historical_wedge_quote(book)
+            return self._match_historical_quote_entry(book)
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None
                 or self._l2_pending_native_stop is not None):
             if self._l2_pending_native_stop is not None:
@@ -1902,7 +2061,8 @@ class VirtualExchange:
         self._require_l2_event(stamp, kind="TRADE", submission_trades=trades)
         self._expire_historical_entry(stamp)
         if self._historical_quote_entry is not None:
-            if self._active_protection is not None:
+            if (self._active_protection is not None
+                    and self._historical_quote_entry[0] != self._historical_box_quote_order_id):
                 raise ValueError("historical partial entry must be reconciled before further events")
             self._l2_event_at_ms = stamp
             self._l2_event_kind = "TRADE"
@@ -2024,7 +2184,8 @@ class VirtualExchange:
         self._require_l2_event(trade.event_ms, kind="TRADE", submission_trades=(trade,))
         self._expire_historical_entry(trade.event_ms)
         if self._historical_quote_entry is not None:
-            if self._active_protection is not None:
+            if (self._active_protection is not None
+                    and self._historical_quote_entry[0] != self._historical_box_quote_order_id):
                 raise ValueError("historical partial entry must be reconciled before further events")
             self._l2_event_at_ms = trade.event_ms
             self._l2_event_kind = "TRADE"

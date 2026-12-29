@@ -92,6 +92,10 @@ def main():
     parser.add_argument("--pattern", choices=("Rising Wedge", "Falling Wedge"),
                         default="Rising Wedge")
     parser.add_argument("--archive-dir", type=Path, default=Path("historical-data") / SYMBOL)
+    parser.add_argument("--initial-balance", type=D, default=D("1000"),
+                        help="isolated starting capital; original reference defaults to 1000")
+    parser.add_argument("--replay-end-ms", type=int,
+                        help="optional minute-aligned exclusive bound within pinned archives")
     parser.add_argument("--quote-owner", action="store_true",
                         help="native account STOP/TAKE owner, execution-only regression")
     parser.add_argument("--paper-auto", action="store_true",
@@ -114,6 +118,13 @@ def main():
     follow_next_day = args.trade_sha256_next is not None
     day_end = first_day_end + (86_400_000 if follow_next_day else 0)
     replay_end = day_end - 60_000
+    if args.replay_end_ms is not None:
+        if (args.replay_end_ms % 60_000 or args.replay_end_ms > replay_end
+                or (follow_next_day and args.replay_end_ms <= first_day_end)):
+            parser.error("replay end must be a minute boundary within the selected archive days")
+        replay_end = args.replay_end_ms
+    if not args.initial_balance.is_finite() or args.initial_balance <= 0:
+        parser.error("initial balance must be finite and positive")
     if target_ms + 300_000 >= replay_end:
         parser.error("target needs an archived followthrough interval")
     for value in (args.trade_sha256, args.book_sha256,
@@ -122,6 +133,8 @@ def main():
             parser.error("original archive SHA-256 must be 64 lowercase hex characters")
     root = args.archive_dir
     print("TARGET", args.target_utc, args.pattern, flush=True)
+    print("REPLAY_CONFIGURATION", {"initial_balance": str(args.initial_balance),
+                                   "end_exclusive_ms": replay_end}, flush=True)
     print("HISTORICAL_PRIVATE_PAPER_AUTO" if args.paper_auto
           else "EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
     print("PROTECTION_OWNER", "NATIVE_QUOTE" if args.quote_owner else "LEGACY_VENUE", flush=True)
@@ -130,6 +143,8 @@ def main():
     instrument = registry.get(SYMBOL)
     if instrument is None:
         raise RuntimeError("AXISUSDT instrument unavailable")
+    from dataclasses import asdict
+    print("INSTRUMENT_IDENTITY", asdict(instrument), flush=True)
     terms = replace(
         BoxSimulationRiskTerms(
             D("0.0001"), D("996"), D("1"), D("1"),
@@ -158,7 +173,7 @@ def main():
         ))
         session = VirtualReplaySession(
             simulation_run_id="axis-rising-wedge", symbol=SYMBOL,
-            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            initial_balance=args.initial_balance, execution_mode="HISTORICAL_L2",
             wedge_scanner_config=WedgeScannerConfig(
                 window_bars=100, mode="hunter", min_score=0),
         )

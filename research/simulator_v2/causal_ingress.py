@@ -70,6 +70,14 @@ class CausalIngress:
         # the completed bucket is rejected while the next millisecond remains valid.
         self._tick = cut_ms * 10 - 1
 
+    def _advance_empty_interval(self, cut_ms: int) -> None:
+        """Advance only after the replay cursor proves the interval empty."""
+        if self._failed or self._tick < 0:
+            raise RuntimeError("causal ingress is unavailable")
+        if type(cut_ms) is not int or cut_ms < self.clock_ms():
+            raise ValueError("invalid empty interval cut")
+        self._tick = max(self._tick, cut_ms * 10 - 1)
+
     def publish(self, event: MarketEvent):
         if self._failed:
             raise RuntimeError("causal ingress blocked")

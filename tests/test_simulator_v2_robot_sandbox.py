@@ -42,6 +42,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         )
         robot = object.__new__(ConnectedSimulationRobot)
         robot._historical_wedge_entry_observer = None
+        robot._historical_box_entry_observer = None
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
@@ -101,6 +102,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         )
         robot = object.__new__(ConnectedSimulationRobot)
         robot._historical_wedge_entry_observer = None
+        robot._historical_box_entry_observer = None
         robot._require_open = MagicMock()
         robot._source_candidate_id = "candidate"
         robot._historical_quote_owner_observed = False
@@ -1583,10 +1585,249 @@ class NativeRobotSandboxTests(unittest.TestCase):
         robot._submit_simulation_impulse_intent.assert_not_called()
         observer.release_box_entry_pin.assert_called_once_with()
 
+    def test_box_native_owner_keeps_partial_until_original_expiry_then_sizes_take(self):
+        """Actual venue + isolated owner; source continuity and pin are synthetic."""
+        from dataclasses import replace
+        from research.simulator_v2.virtual_exchange import BookState
+        from terminal.application.ikigai_box_first_grid import commit_simulation_box_impulse_entry
+        from terminal.application.ikigai_box_catchup import (
+            build_box_impulse_exit_spec, build_simulation_box_impulse_exit_spec,
+        )
+        from terminal.domain.models import PositionKey, Symbol
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
+        from tests.test_sustained_absorption import L200WindowTests
+
+        for direction, scenario in ((d, case) for d in ("LONG", "SHORT")
+                                    for case in ("TTL", "TTL_PARTIAL_TAKE", "TTL_PARTIAL_STOP", "STOP", "STOP_RETRY")):
+            with self.subTest(direction=direction, scenario=scenario):
+                original, frozen, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
+                session = VirtualReplaySession(
+                    simulation_run_id="box-partial-" + direction.lower() + "-" + scenario.lower(), symbol=frozen.symbol.value,
+                    initial_balance=D("5000"), execution_mode="HISTORICAL_L2",
+                    ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
+                )
+                session.step(minute((now - 1) // 60_000 - 1))
+                instrument = replace(_instrument(frozen.symbol.value), tick_size=D("0.01"),
+                                     quantity_step=D("0.1"), min_order_quantity=D("0.1"))
+                risk_terms = replace(terms(), quantity_step=D("0.1"), minimum_quantity=D("0.1"))
+                with ConnectedSimulationRobot(
+                    session, tick_size=instrument.tick_size, terms=risk_terms, instrument=instrument,
+                ) as robot:
+                    robot.advance_historical_event_clock(now)
+                    store, account = robot._store, robot.account_id
+                    source, _ = store.save_box_plan_only_for_account(
+                        snapshot=frozen.signal_snapshot, trading_account_id=account,
+                        created_at_ms=frozen.updated_at_ms)
+                    record, _ = store.handoff_box_plan_to_robot_for_account(
+                        source.candidate_id, trading_account_id=account, symbol=source.symbol,
+                        expected_snapshot_sha256=source.snapshot_sha256,
+                        approved_at_ms=original.approved_at_ms)
+                    pinned = replace(receipt, absorption=replace(
+                        receipt.absorption, candidate_id=record.candidate_id,
+                        state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256))
+                    epoch = store.get_robot_runtime_state(account).version
+                    reasons = []
+                    committed = commit_simulation_box_impulse_entry(
+                        store, account=account, candidate_id=record.candidate_id,
+                        expected_revision=record.state_revision, expected_ready_version=epoch,
+                        get_receipt=lambda _: pinned, get_book=lambda _: book,
+                        instrument=instrument, coverage_ready=lambda _: True,
+                        clock_ms=robot.virtual_clock_ms, max_book_age_ms=1000,
+                        risk_reader=lambda *args, **kwargs: (D("10"), {}),
+                        rejection=reasons)
+                    self.assertIsNotNone(committed, reasons)
+                    intent = committed.robot_state["execution"]["box_impulse_intent"]
+                    expiry = intent["expires_at_ms"]
+                    self.assertGreaterEqual(expiry, now + 2)
+                    self.assertEqual(D(intent["quantity"]), D("2"))
+                    robot._source_candidate_id = source.candidate_id
+                    robot._source_candidate_ids.append(source.candidate_id)
+                    key = PositionKey(account, Category.LINEAR, source.symbol, 0)
+                    venue = session.exchange
+                    venue.enable_account_quote_protection()
+                    original_book = BookState(
+                        source.symbol.value, now - 1, now - 1, 1, 1,
+                        tuple((level.price.value, D("0.5")) for level in book.bids),
+                        tuple((level.price.value, D("0.5")) for level in book.asks),
+                    )
+                    venue.on_historical_book(original_book)
+                    observer = SimpleNamespace(box_impulse_source_current=lambda _: True)
+
+                    def eligible(state):
+                        # Test source boundary only; run the actual durable gate and matcher.
+                        with patch.object(robot, "_historical_quote_source_current", return_value=True), \
+                                patch.object(robot, "market_book", return_value=book):
+                            return robot._historical_box_quote_eligible(
+                                observer, record.candidate_id, epoch, state)
+
+                    robot._submit_simulation_impulse_intent(committed, quote_eligible=eligible)
+                    for index, timestamp in enumerate((now + 1, now + 2), 1):
+                        robot.advance_historical_event_clock(timestamp)
+                        quote = replace(
+                            original_book, available_at_ms=timestamp, engine_at_ms=timestamp,
+                            sequence=index + 1, update_id=index + 1)
+                        fill = venue.on_historical_book(quote)
+                        self.assertIsNotNone(fill)
+                        self.assertEqual(fill.quantity, D("0.5"))
+                        robot.after_historical_events((fill,), (venue.events[-1],), drive=False)
+                        self.assertEqual(venue.active_protection.entry.quantity, D("0.5") * index)
+                        self.assertEqual(venue.pending.quantity, D("2") - D("0.5") * index)
+                        robot._synchronize_exchange()
+                        order = store.get_paper_limit(intent["order_id"], account)
+                        self.assertEqual(order.status, "partially_filled")
+                        self.assertEqual(order.filled_quantity, D("0.5") * index)
+                        self.assertEqual(store.get_robot_runtime_state(account).recovery_status, "READY")
+                        protection = store.get_protection_projection(key)
+                        self.assertEqual(protection.status, "confirmed_active")
+                        self.assertIsNotNone(protection.stop_loss)
+                        proof = store.prove_box_owned_position(source.candidate_id)
+                        self.assertEqual(proof.remaining_quantity, D("0.5") * index)
+                        self.assertEqual([o.role for o in store.load_box_order_ownership(source.candidate_id)],
+                                         ["ENTRY"])
+                        with self.assertRaises(ValueError):
+                            build_box_impulse_exit_spec(source, proof, order, created_at_ms=timestamp)
+                        with self.assertRaises(ValueError):
+                            build_simulation_box_impulse_exit_spec(
+                                store, source, proof, order, account=TradingAccountId("paper"),
+                                created_at_ms=timestamp)
+
+                    if not scenario.startswith("TTL"):
+                        self.assertGreaterEqual(expiry, now + 3)
+                        timestamp = now + 3
+                        robot.advance_historical_event_clock(timestamp)
+                        stop = D(intent["stop_price"])
+                        bid, ask = ((stop, stop + D("0.01")) if direction == "LONG"
+                                    else (stop - D("0.01"), stop))
+                        depth = D("0.5") if scenario == "STOP_RETRY" else D("10")
+                        crossing = replace(original_book, available_at_ms=timestamp,
+                                           engine_at_ms=timestamp, sequence=4, update_id=4,
+                                           bids=((bid, depth),), asks=((ask, depth),))
+                        self.assertIsNone(venue.on_historical_book(crossing))
+                        obligation = robot.after_historical_book_with_protection(
+                            crossing, source_generation=1, fills=(), events=())
+                        self.assertIsNotNone(obligation)
+                        self.assertEqual(obligation.winning_leg, "STOP")
+                        self.assertIsNone(venue.pending)
+                        cancelled = store.get_paper_limit(intent["order_id"], account)
+                        self.assertEqual(cancelled.status, "cancelled")
+                        self.assertEqual(cancelled.filled_quantity, D("1"))
+                        self.assertEqual(cancelled.updated_at_ms, timestamp)
+                        self.assertFalse(store.load_active_paper_limits_for_account(account))
+                        if scenario == "STOP_RETRY":
+                            self.assertEqual(obligation.status, "DISPATCHING")
+                            self.assertEqual(len(session.account.fills), 2)
+                            self.assertEqual(store.get_position_projection(key).quantity.value, D("1"))
+                            robot._synchronize_exchange()
+                            timestamp += 1
+                            robot.advance_historical_event_clock(timestamp)
+                            crossing = replace(crossing, available_at_ms=timestamp,
+                                               engine_at_ms=timestamp, sequence=5, update_id=5,
+                                               bids=((bid, D("10")),), asks=((ask, D("10")),))
+                            self.assertIsNone(venue.on_historical_book(crossing))
+                            obligation = robot.after_historical_book_with_protection(
+                                crossing, source_generation=1, fills=(), events=())
+                        self.assertEqual(obligation.status, "RESOLVED")
+                        self.assertEqual(len(session.account.fills), 3)
+                        self.assertEqual(session.account.fills[-1].quantity, D("1"))
+                        self.assertEqual(session.account.fills[-1].price, stop)
+                        self.assertEqual(store.get_position_projection(key).quantity.value, D("0"))
+                        self.assertIsNone(venue.active_protection)
+                        trade = store.get_robot_trade(obligation.trade_id)
+                        self.assertEqual(trade.exit_reason, "STOP")
+                        self.assertEqual(trade.exit_time_ms, timestamp)
+                        self.assertEqual([e.kind for e in venue.events
+                                          if e.order_id == intent["order_id"]].count("CANCELLED"), 1)
+                        robot._synchronize_exchange()
+                        self.assertFalse(store.load_unresolved_paper_protection_obligations(account))
+                        continue
+
+                    robot.advance_historical_event_clock(expiry)
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(store.get_paper_limit(intent["order_id"], account).status,
+                                     "partially_filled")
+                    robot.advance_historical_event_clock(expiry + 1)
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(store.get_paper_limit(intent["order_id"], account).status, "cancelled")
+                    exits = [o for o in store.load_box_order_ownership(source.candidate_id) if o.role == "EXIT"]
+                    self.assertEqual(len(exits), 1)
+                    exit_order = store.get_paper_limit(exits[0].order_id.value, account)
+                    self.assertEqual(exit_order.quantity, D("1"))
+                    self.assertEqual(exit_order.price, D(intent["take_price"]))
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("1"))
+                    self.assertEqual(store.get_robot_runtime_state(account).recovery_status, "READY")
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
+
+                    robot._synchronize_exchange()
+                    self.assertIsNone(venue.pending)
+                    self.assertEqual(venue.active_protection.entry.quantity, D("1"))
+                    self.assertEqual([e.kind for e in venue.events
+                                      if e.order_id == intent["order_id"]].count("CANCELLED"), 1)
+                    timestamp = expiry + 2
+                    robot.advance_historical_event_clock(timestamp)
+                    take = D(intent["take_price"])
+                    bid, ask = ((take, take + D("0.01")) if direction == "LONG"
+                                else (take - D("0.01"), take))
+                    partial = scenario.startswith("TTL_PARTIAL")
+                    depth = D("0.5") if partial else D("10")
+                    crossing = replace(original_book, available_at_ms=timestamp,
+                                       engine_at_ms=timestamp, sequence=4, update_id=4,
+                                       bids=((bid, depth),), asks=((ask, depth),))
+                    self.assertIsNone(venue.on_historical_book(crossing))
+                    obligation = robot.after_historical_book_with_protection(
+                        crossing, source_generation=1, fills=(), events=())
+                    self.assertIsNone(obligation)
+                    if partial:
+                        current = store.get_paper_limit(exit_order.order_id.value, account)
+                        self.assertEqual(current.status, "partially_filled")
+                        self.assertEqual(current.filled_quantity, D("0.5"))
+                        self.assertEqual(store.get_position_projection(key).quantity.value, D("0.5"))
+                        self.assertEqual(venue.active_protection.entry.quantity, D("0.5"))
+                        self.assertEqual(len(session.account.fills), 3)
+                        robot.observe_historical_protection_book(crossing, source_generation=1)
+                        self.assertEqual(len(session.account.fills), 3)
+                        robot._synchronize_exchange()
+                        timestamp += 1
+                        robot.advance_historical_event_clock(timestamp)
+                        if scenario == "TTL_PARTIAL_STOP":
+                            stop_price = D(intent["stop_price"])
+                            bid, ask = ((stop_price, stop_price + D("0.01")) if direction == "LONG"
+                                        else (stop_price - D("0.01"), stop_price))
+                        crossing = replace(crossing, available_at_ms=timestamp,
+                                           engine_at_ms=timestamp, sequence=5, update_id=5,
+                                           bids=((bid, D("10")),), asks=((ask, D("10")),))
+                        self.assertIsNone(venue.on_historical_book(crossing))
+                        obligation = robot.after_historical_book_with_protection(
+                            crossing, source_generation=1, fills=(), events=())
+                    finished = store.get_paper_limit(exit_order.order_id.value, account)
+                    self.assertEqual(len(session.account.fills), 4 if partial else 3)
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0"))
+                    self.assertIsNone(venue.active_protection)
+                    trade = store.get_robot_trade(f"robot-trade-{record.candidate_id}")
+                    if scenario == "TTL_PARTIAL_STOP":
+                        self.assertEqual(obligation.status, "RESOLVED")
+                        self.assertEqual(obligation.winning_leg, "STOP")
+                        self.assertEqual(finished.status, "cancelled")
+                        self.assertEqual(finished.filled_quantity, D("0.5"))
+                        self.assertEqual(trade.exit_reason, "STOP")
+                    else:
+                        self.assertIsNone(obligation)
+                        self.assertEqual(finished.status, "filled")
+                        self.assertEqual(finished.filled_quantity, D("1"))
+                        self.assertEqual(trade.exit_reason, "TAKE")
+                        self.assertEqual(session.account.fills[-1].price, take)
+                        self.assertIsNone(store.get_paper_protection_obligation_for_trade(trade.trade_id))
+                        self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
+                    self.assertEqual(trade.exit_time_ms, timestamp)
+                    robot._synchronize_exchange()
+                    self.assertFalse(store.load_active_paper_limits_for_account(account))
+                    self.assertFalse(store.load_unresolved_paper_protection_obligations(account))
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
         venue = SimpleNamespace(
+            account_quote_protection_enabled=False,
             submit_protected_limit=lambda request, submitted_at_ms:
                 submitted.append((request, submitted_at_ms)),
             set_historical_entry_expiry=lambda order_id, expires_at_ms:

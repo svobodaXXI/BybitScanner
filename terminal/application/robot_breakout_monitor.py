@@ -58,12 +58,12 @@ from terminal.application.command_identity import (
 )
 from terminal.application.ikigai_box_first_grid import (
     BOX_IMPULSE_LIMIT_MODE, build_box_first_grid_specs,
-    box_impulse_entry_window_valid,
+    box_impulse_entry_window_valid, _box_impulse_entry_window_valid_for_account,
 )
 from terminal.application.ikigai_box_catchup import (
     build_box_emergency_close_market_plan,
     build_box_exit_specs,
-    build_box_impulse_exit_spec,
+    build_box_impulse_exit_spec, build_simulation_box_impulse_exit_spec,
     build_box_market_ownership_specs,
     build_box_market_plans,
     classify_box_catchup_slots,
@@ -2361,9 +2361,19 @@ class RobotBreakoutMonitor:
                     and not self._store().robot_symbol_quarantine_candidate_ids(
                         self._account_id, record.symbol))
         if order.status not in INACTIVE_LIMIT_STATUSES:
-            if admitted and box_impulse_entry_window_valid(
-                record, order, ready_version=runtime.version, event_ms=now, now_ms=now,
-            ):
+            window_valid = False
+            if admitted:
+                if self._account_id.value == "paper":
+                    window_valid = box_impulse_entry_window_valid(
+                        record, order, ready_version=runtime.version, event_ms=now, now_ms=now)
+                elif (self._account_id.value.startswith("simulation:")
+                        and self._account_id.value.removeprefix("simulation:")
+                        and getattr(self._store(), "_allow_simulation_box_accounts", False) is True
+                        and self._store()._box_account_allowed(self._account_id)):
+                    window_valid = _box_impulse_entry_window_valid_for_account(
+                        record, order, account=self._account_id,
+                        ready_version=runtime.version, event_ms=now, now_ms=now)
+            if window_valid:
                 return proof.entry_quantity > 0
             self._mirror_cancel_owned_limits(record, source, roles={"ENTRY"})
             order = self._store().get_paper_limit(order.order_id.value, self._account_id)
@@ -2557,9 +2567,15 @@ class RobotBreakoutMonitor:
                 self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_ORDER_MISSING")
                 return False
             try:
-                spec = build_box_impulse_exit_spec(
-                    source, proof, entry_order, created_at_ms=now_ms,
-                )
+                if self._account_id.value == "paper":
+                    spec = build_box_impulse_exit_spec(
+                        source, proof, entry_order, created_at_ms=now_ms,
+                    )
+                else:
+                    spec = build_simulation_box_impulse_exit_spec(
+                        self._store(), source, proof, entry_order,
+                        account=self._account_id, created_at_ms=now_ms,
+                    )
             except (ValueError, TypeError, AttributeError, ArithmeticError):
                 self._escalate_reconciliation("ROBOT_BOX_IMPULSE_TAKE_QUANTITY_UNPROVEN")
                 return False

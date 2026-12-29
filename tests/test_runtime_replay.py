@@ -828,3 +828,159 @@ class RuntimeReplayBoxArmLeakTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_historical_replay_binds_real_paper_command_owner_without_monitor():
+    import tempfile
+    import threading
+    from pathlib import Path
+    from unittest.mock import patch
+    from tests.runtime_replay import _make_runtime
+    from terminal.runtime.paper_http_server import SerializedPaperRuntime
+
+    with tempfile.TemporaryDirectory() as temp:
+        caller = threading.get_ident()
+        owner = SerializedPaperRuntime(
+            lambda: _make_runtime(Path(temp) / "paper.sqlite3")
+        )
+        try:
+            def bind(runtime):
+                with patch.object(runtime._robot_breakout_monitor, "start",
+                                  side_effect=AssertionError("background monitor started")):
+                    runtime.bind_robot_command_dispatcher(owner.call)
+                return runtime._dispatch_robot_command
+
+            dispatch = owner.call(bind)
+            result = dispatch(
+                lambda runtime: (
+                    threading.get_ident(),
+                    runtime.store.is_owned_by_current_thread(),
+                )
+            )
+            assert result[0] != caller
+            assert result[1] is True
+        finally:
+            owner.close()
+
+
+def test_historical_paper_owner_arms_production_coverage():
+    import tempfile
+    from pathlib import Path
+    from tests.runtime_replay import (
+        _make_runtime, _ReplayHub, _OfflineRecoverySession,
+    )
+    from terminal.runtime.paper_http_server import (
+        SerializedPaperRuntime, RobotProtectionCoverageManager,
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        owner = SerializedPaperRuntime(
+            lambda: _make_runtime(Path(temp) / "paper.sqlite3")
+        )
+        manager = None
+        try:
+            hub = _ReplayHub()
+            manager = RobotProtectionCoverageManager(
+                hub, owner, resync_interval_s=3600.0,
+                recovery_session=_OfflineRecoverySession(),
+            )
+
+            def bind(runtime):
+                runtime.bind_robot_command_dispatcher(owner.call)
+                runtime.bind_robot_entry_coverage(
+                    manager.arm_entry_coverage,
+                    manager.release_entry_coverage,
+                    box_impulse_ready=manager.box_impulse_coverage_ready,
+                )
+                return runtime
+
+            runtime = owner.call(bind)
+            assert not manager.box_impulse_coverage_ready("AXISUSDT")
+            assert owner.call(
+                lambda current: current._arm_robot_entry_coverage("AXISUSDT")
+            ) is False
+            assert runtime._arm_robot_entry_coverage("AXISUSDT") is True
+            assert manager.box_impulse_coverage_ready("AXISUSDT")
+            context = hub.contexts["AXISUSDT"]
+            assert context._update_listeners
+            assert context._disconnect_listeners
+            runtime._release_robot_entry_coverage("AXISUSDT")
+        finally:
+            try:
+                if manager is not None:
+                    manager.close()
+            finally:
+                owner.close()
+
+def test_historical_runtime_constructor_preserves_instrument_identity(tmp_path):
+    from dataclasses import replace
+    from unittest.mock import patch
+    import pytest
+    from tests.runtime_replay import _instrument, _make_runtime
+
+    instrument = replace(_instrument(), symbol="AXISUSDT")
+    provider = object()
+    with patch("tests.runtime_replay.PaperRuntime") as constructor:
+        _make_runtime(
+            tmp_path / "paper.sqlite3",
+            instrument=instrument,
+            book_provider=provider,
+        )
+        args, kwargs = constructor.call_args
+        assert args == (tmp_path / "paper.sqlite3",)
+        assert kwargs["instrument_snapshot"] is instrument
+        assert kwargs["book_provider"] is provider
+        resolve = kwargs["instrument_provider"]
+        assert resolve("AXISUSDT") == instrument
+        with pytest.raises(ValueError, match="identity mismatch"):
+            resolve("BTCUSDT")
+
+def test_historical_book_provider_preserves_causal_quote():
+    from decimal import Decimal as D
+    from types import SimpleNamespace
+    from terminal.domain.models import Symbol
+    from tests.runtime_replay import _HistoricalBookProvider
+
+    state = SimpleNamespace(
+        symbol="AXISUSDT",
+        bids=((D("0.2231"), D("200")), (D("0.2230"), D("300"))),
+        asks=((D("0.2232"), D("224")), (D("0.2233"), D("400"))),
+        available_at_ms=1000,
+        engine_at_ms=999,
+        sequence=42,
+        update_id=17,
+    )
+    now = [1000]
+    ingress = SimpleNamespace(
+        current_book_state=state,
+        continuity_failed=False,
+        current_book_generation=3,
+        clock_ms=lambda: now[0],
+    )
+    provider = _HistoricalBookProvider(ingress, max_age_ms=1000)
+    symbol = Symbol("AXISUSDT")
+    book = provider.get_book(symbol)
+
+    assert book is not None
+    assert book.symbol == symbol
+    assert book.available_depth == 2
+    assert len(book.bids) == len(book.asks) == 2
+    assert book.received_at_ms == 1000
+    assert book.source_sequence == 42
+    assert book.source_update_id == 17
+    assert book.source_generation == 3
+    assert book.source_matching_engine_cts_ms == 999
+    assert provider.get_book(Symbol("BTCUSDT")) is None
+
+    now[0] = 2000
+    assert provider.get_book(symbol) is not None
+    now[0] = 2001
+    assert provider.get_book(symbol) is None
+    now[0] = 999
+    assert provider.get_book(symbol) is None
+    now[0] = 1000
+    ingress.continuity_failed = True
+    assert provider.get_book(symbol) is None
+    ingress.continuity_failed = False
+    ingress.current_book_state = None
+    assert provider.get_book(symbol) is None

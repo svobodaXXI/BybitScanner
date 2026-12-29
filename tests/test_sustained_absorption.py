@@ -462,6 +462,43 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.trading_authorized)
 
 
+    def test_historical_modeled_box_join_remains_isolated_and_non_authoritative(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from research.simulator_v2.simulation_flow_driver import ModeledRecentREST
+        from tests.historical_paper_flow import historical_box_modeled_join
+        from terminal.market_data import pattern_flow_observer as flow
+
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        expected = join_box_recent_prints(record, snapshot, cursor, recent,
+                                          window=window, decision_ms=now)
+        self.assertIsNotNone(expected)
+        modeled = dict(recent, simulation_provenance="MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT")
+        kwargs = dict(window=window, decision_ms=now)
+        self.assertIsNone(flow.join_box_recent_prints(record, snapshot, cursor, modeled, **kwargs))
+        with TemporaryDirectory(prefix="historical-paper-") as folder:
+            db = Path(folder) / "paper.sqlite3"
+            db.touch()
+            rest = ModeledRecentREST(record.symbol.value, lambda: now)
+            observer = SimpleNamespace(
+                _db_path=db, _flow_account=record.trading_account_id, _rest=rest,
+                _started=False, _thread=SimpleNamespace(is_alive=lambda: False))
+            with historical_box_modeled_join(
+                    observer, database_path=db, rest=rest,
+                    candidate_id=record.candidate_id, snapshot_sha256=record.snapshot_sha256,
+                    source_ref=record.signal_snapshot["source_box_candidate_id"]) as counts:
+                actual = flow.join_box_recent_prints(record, snapshot, cursor, modeled, **kwargs)
+                self.assertEqual(actual, expected)
+                self.assertFalse(actual.source_complete)
+                self.assertFalse(actual.trading_authorized)
+                foreign = SimpleNamespace(**vars(record))
+                foreign.candidate_id = "foreign"
+                self.assertIsNone(flow.join_box_recent_prints(foreign, snapshot, cursor, modeled, **kwargs))
+                self.assertEqual(counts, {"attempts": 1, "production_provenance_refusals": 1,
+                                          "modeled_overlap_receipts": 1})
+        self.assertIsNone(flow.join_box_recent_prints(record, snapshot, cursor, modeled, **kwargs))
+
     def test_native_box_liquidity_hint_matches_exact_recent_join(self):
         from terminal.market_data.passive_box_replay import native_box_liquidity_hint
 

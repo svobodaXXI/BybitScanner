@@ -98,7 +98,7 @@ class HistoricalExecutionFlowReplay:
                 raise ValueError("historical execution bucket budget exceeded")
         return tuple(bucket)
 
-    def _deliver(self, bucket):
+    def _deliver(self, bucket, *, decide=True):
         books, trades = [], []
         stamp = bucket[0].tick // 10
         venue = self._robot.session.exchange
@@ -171,6 +171,8 @@ class HistoricalExecutionFlowReplay:
 
         cut = stamp + 1
         self._ingress.advance_decision_cut(cut)
+        if not decide:
+            return
         if self.candidate_id is None:
             # Feed protection before admission, without running any entry
             # decision pass or consuming the native observer's pass schedule.
@@ -181,24 +183,28 @@ class HistoricalExecutionFlowReplay:
             if self.retain_decisions:
                 self.decisions.append(decision)
 
-    def advance_before(self, boundary_ms):
+    def _take_bucket_before(self, boundary):
+        # Preserve the complete raw-ms bucket at the boundary.
+        # Exact-boundary events belong to the next interval.
+        bucket = self._pending_bucket
+        self._pending_bucket = None
+        if bucket is None:
+            bucket = self._next_bucket()
+        if bucket is None:
+            return None
+        if bucket[0].tick // 10 >= boundary:
+            self._pending_bucket = bucket
+            return None
+        return bucket
+
+    def advance_before(self, boundary_ms, *, decide=True):
         if self._driver is None:
             raise RuntimeError("historical execution replay is not active")
         boundary = min(boundary_ms, self.end_ms + 1)
         while True:
             self._sync_candidate()
-            bucket = self._pending_bucket
-            self._pending_bucket = None
+            bucket = self._take_bucket_before(boundary)
             if bucket is None:
-                bucket = self._next_bucket()
-            if bucket is None:
-                return
-            # A fractional event just before an M1 close has ceil availability
-            # equal to the close, not later. Deliver the entire earlier raw-ms
-            # bucket before committing that M1; its decision cut is the close.
-            # Exact-boundary market events still belong to the next interval.
-            if bucket[0].tick // 10 >= boundary:
-                self._pending_bucket = bucket
                 return
             if all(event.tick < self._start * 10 for event in bucket):
                 for event in bucket:
@@ -207,7 +213,21 @@ class HistoricalExecutionFlowReplay:
                 continue
             if any(event.tick < self._start * 10 for event in bucket):
                 raise ValueError("historical execution bucket straddles admission")
-            self._deliver(bucket)
+            self._deliver(bucket, decide=decide)
+
+    def advance_wait_before(self, boundary_ms):
+        """Deliver without deciding, then advance across a proven empty tail."""
+        if type(boundary_ms) is not int:
+            raise TypeError("integer wait boundary required")
+        if not self._start <= boundary_ms <= self.end_ms + 1:
+            raise ValueError("wait boundary outside replay")
+        if boundary_ms < self._ingress.clock_ms():
+            raise ValueError("wait boundary regresses causal clock")
+        self.advance_before(boundary_ms, decide=False)
+        pending = self._pending_bucket
+        if pending is not None and pending[0].tick // 10 < boundary_ms:
+            raise RuntimeError("undelivered historical event")
+        self._ingress._advance_empty_interval(boundary_ms)
 
     def close(self):
         if self._driver is not None:

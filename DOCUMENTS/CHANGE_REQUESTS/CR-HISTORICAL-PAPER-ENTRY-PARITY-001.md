@@ -80,3 +80,33 @@ For historical Wedge runs with the existing account quote owner enabled (the P0 
 ## BOX freshness wiring
 
 The existing PAPER owner passes `DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS` (1000 ms) into the shared atomic BOX intent builder. The historical adapter incorrectly passed its modeled archive coverage limit of 2000 ms; it now passes the same PAPER constant. The separate modeled archive coverage check remains unchanged. A targeted adapter regression checks the actual commit policy argument and fail-closed pin release/no submission on rejection. This does not yet align BOX quote execution or demonstrate full historical/PAPER parity.
+
+### Native Wedge first attempt without STOP retry opt-in (29.12.2026)
+
+Checkpoint `a893b00232625bdeb0d0ae6da7403b6d5c4f2001`: isolated historical AXISUSDT Falling Wedge, modeled REST, actual serialized PAPER owner, LIMIT filled 1120 @ 0.2232, STOP resolved @ 0.2212, flat; witness SHA256 `2DDDE90D8FEF371BAE031A9270653FC715C6C302CCD2AF3A41B73F8935DA77CF`. Conditional on explicit retry opt-in in the test process; unequal starting capital and modeled external facts prevent strict parity. No deployment evidence.
+
+First broken boundary with opt-in OFF: native Wedge commit requires a durable attempt index, whereas the auto-arrival adapter returned no campaign proposal. Make the existing canonical first-attempt proposal independent of the STOP retry flag for PAPER Scanner Wedges with a native cursor only. Keep the existing proof, atomic reservation, original campaign risk, STOP lineage and entry guards; refuse a second/third proposal when the flag is OFF. Legacy cursorless candidates, other patterns and SIMULATION keep their previous policies; existing already-admitted candidates are not migrated. No settings/activation change. Regression: LONG/SHORT first attempt with flag absent/OFF/ON, duplicate arrival, malformed cursor, valid STOP retry refusal while OFF, and original retry behavior.
+
+Reuse First: NautilusTrader pin `ba631a1d3f74f5036b92d37a49bbe7fef2ad8def` (LGPL-3.0, reference only), [risk/engine.pyx](https://github.com/nautechsystems/nautilus_trader/blob/ba631a1d3f74f5036b92d37a49bbe7fef2ad8def/nautilus_trader/risk/engine.pyx) `_handle_submit_order`, [risk tests](https://github.com/nautechsystems/nautilus_trader/blob/ba631a1d3f74f5036b92d37a49bbe7fef2ad8def/tests/unit_tests/risk/test_engine.py) `test_submit_order_when_instrument_not_in_cache_then_denies` and `test_submit_order_when_buy_market_order_and_over_max_notional_then_denies`: ADAPT independent pre-execution proof and denial before execution. REJECT copying bypass behavior, external defaults or code; Nautilus does not define BybitScanner's three-attempt campaign policy. Use existing local `automatic_reentry_proposal` and reservation only. Addressed test and same-capital historical comparison still required; no merge or runtime authorized.
+
+### Same-capital Wedge comparison — verified checkpoint (29.12.2026)
+
+Owner-authorized isolated archive run, code `a9042b05aa4744b5da18b8ca9a962dcb7bc7947d`; `COMPARISON_RUN_COMPLETED`. Addressed tests: 62 passed + 17 subtests on `9b9a9d47`; comparison CLI 6 passed + 5 subtests. PAPER witness `historical-paper-witness-20261229-180007.json`, SHA256 `5C2312F87C1483C247A2EECE6E0A1DD1E2267EBF198D810C543E3E8290207E43`; owner-pasted combined transcript SHA256 `d81d5261ec7605b35226568ce96de7be839fbdc3392c34779c69b1ea717d583b`.
+
+Both accounts started with 5000 USDT, same AXISUSDT Falling Wedge snapshot `fca854f589c5b3df7daae85444f8d279cc54e07c8acdbe810e192bf1dafb8b3f`, identical instrument facts, trade archive `26865d4c1d0c6c768db5b62015f50ba1e8a683468bf5da7824332b53d8ba1d1d`, L200 `5a80810aa206ace65a995799a115a21915f9b03d1aa8dcb3a263eda952c36a38`, end-exclusive 1793186160000. PAPER STOP retry OFF, first attempt=1/risk 4.5500, canonical ALLOW, boundary_owner_committed=1; SIMULATION reference retry opt-in ON, canonical ALLOW. Both use modeled archive REST rather than independent live evidence.
+
+| Fact | SIMULATION | Isolated PAPER owner |
+| --- | --- | --- |
+| Entry decision ms | 1793177209743 | 1793177210243 |
+| Book available ms | 1793177209742 | 1793177210241 |
+| Entry fill ms | 1793177210241 | 1793177211242 |
+| Original entry expiry ms | 1793177214022 | 1793177214022 |
+| Entry quantity / price | 1120 / 0.2232 | 1120 / 0.2232 |
+| STOP / TAKE levels | 0.22159 / 0.2304056833333333300 | 0.22159 / 0.2304056833333333300 |
+| Maximum allowed loss / reserved loss | 4.5500 / 2.602066880 | 4.5500 / 2.602066880 |
+| STOP fill ms / price | 1793184583942 / 0.2212 | 1793184583942 / 0.2212 |
+| Gross PnL / fees | -2.2400 / 0.29863680 | -2.2400 / 0.29863680 |
+| Net PnL (gross minus fees) | -2.53863680 | -2.53863680 |
+| Terminal | CLOSED, flat, two fills, empty coverage roles | CLOSED, flat, no active entry orders, STOP obligation RESOLVED |
+
+PAPER protective event `AXISUSDT:360201903426:3262659`, sequence 360201903426, update 3262659; latched and resolved at exact STOP timestamp. Original flow print hash, candidate ID, source/receipt times and client action ID match. Native protected first-entry lifecycle and economic equality proven **for this specific historical case**, without STOP retry activation in PAPER. Not strict event-time parity: PAPER decision +500ms, fill +1001ms, book +499ms, separate READY version 3 vs 2. The PAPER path waits off-owner for actual coverage and a ready book then dispatches; the SIMULATION path invokes the native commit directly under modeled coverage. This is a plausible explanation consistent with the observed timestamps and code, not an instrumented attribution of all delay. No alteration of deadline or entry constraints; do not remove coverage wait or force timestamp equality by changing the historical reference. No profit, live source, multi-source, BOX, release or runtime acceptance claim. Retain the successful witness and avoid another full archive run without a changed relevant boundary. Next: review the timing boundary and existing positive/negative protected owner tests; align remaining proven PAPER blockers and compare BOX through its existing canonical pipeline; stage GitHub PR/CI before separate merge and local runtime authority.

@@ -26,6 +26,49 @@ TRADE_SHA = "26865d4c1d0c6c768db5b62015f50ba1e8a683468bf5da7824332b53d8ba1d1d"
 BOOK_SHA = "5a80810aa206ace65a995799a115a21915f9b03d1aa8dcb3a263eda952c36a38"
 
 
+def iter_axis_market_events(root):
+    """Shared pinned historical input for execution parity."""
+    return merge_market_events(
+        iter_pinned_orderbook_events(
+            root / "2026-10-28_AXISUSDT_ob200.data.zip",
+            symbol=SYMBOL, depth=200, sha256=BOOK_SHA,
+            end_exclusive_ms=REPLAY_END,
+        ),
+        iter_pinned_taker_events(
+            root / "AXISUSDT2026-10-28.csv.gz",
+            symbol=SYMBOL, sha256=TRADE_SHA,
+            start_ms=TARGET - 300000, end_ms=REPLAY_END,
+        ),
+        tie_first="L2",
+    )
+
+
+def find_axis_observation(session, chunks):
+    """Recover the original Scanner observation at its causal handoff."""
+    observation = None
+    for chunk in chunks:
+        for candle in chunk.candles:
+            if candle.end_ms > TARGET + 300000:
+                break
+            session.step(candle)
+            matches = [
+                item for item in session.wedge_scanner.observations
+                if item.pattern == "Falling Wedge"
+                and item.source_candle_start_ms == TARGET
+                and item.scanner_filter_approved
+            ]
+            if matches:
+                if len(matches) != 1:
+                    raise RuntimeError("ambiguous scanner observation")
+                observation = matches[0]
+                break
+        if observation is not None:
+            break
+    if observation is None or session.virtual_time_ms != observation.available_at_ms:
+        raise RuntimeError("scanner observation missing at causal handoff")
+    return observation
+
+
 def main():
     root = Path("historical-data") / SYMBOL
     registry = InstrumentRegistry(requests.Session())
@@ -63,42 +106,10 @@ def main():
             wedge_scanner_config=WedgeScannerConfig(
                 window_bars=100, mode="hunter", min_score=0),
         )
-        observation = None
-        for chunk in chunks:
-            for candle in chunk.candles:
-                if candle.end_ms > TARGET + 300000:
-                    break
-                session.step(candle)
-                matches = [
-                    item for item in session.wedge_scanner.observations
-                    if item.pattern == "Falling Wedge"
-                    and item.source_candle_start_ms == TARGET
-                    and item.scanner_filter_approved
-                ]
-                if matches:
-                    if len(matches) != 1:
-                        raise RuntimeError("ambiguous scanner observation")
-                    observation = matches[0]
-                    break
-            if observation is not None:
-                break
-        if observation is None or session.virtual_time_ms != observation.available_at_ms:
-            raise RuntimeError("scanner observation missing at causal handoff")
+        observation = find_axis_observation(session, chunks)
         print("MATCHES", 1, "AVAILABLE_AT", observation.available_at_ms, flush=True)
 
-        events = merge_market_events(
-            iter_pinned_orderbook_events(
-                root / "2026-10-28_AXISUSDT_ob200.data.zip",
-                symbol=SYMBOL, depth=200, sha256=BOOK_SHA,
-                end_exclusive_ms=REPLAY_END,
-            ),
-            iter_pinned_taker_events(
-                root / "AXISUSDT2026-10-28.csv.gz",
-                symbol=SYMBOL, sha256=TRADE_SHA,
-                start_ms=TARGET - 300000, end_ms=REPLAY_END,
-            ),
-            tie_first="L2",
-        )
+        events = iter_axis_market_events(root)
         with ConnectedSimulationRobot(
             session, tick_size=instrument.tick_size,
             terms=terms, instrument=instrument,
