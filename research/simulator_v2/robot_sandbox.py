@@ -2579,6 +2579,39 @@ class ConnectedSimulationRobot:
             candidates = [record for record in self._store.load_robot_candidates(self.account_id)
                           if record.status in {"APPROVED", "OPEN"}
                           and record.signal_snapshot.get("source_box_candidate_id") == self._source_candidate_id]
+            if order is not None and order.status == "cancelled":
+                pending = venue.pending
+                plan = venue.active_protection
+                owners = self.order_ownership()
+                active = self._store.load_active_paper_limits_for_account(self.account_id)
+                if (
+                    len(candidates) != 1
+                    or candidates[0].status != "OPEN"
+                    or trade is None
+                    or trade.candidate_id != candidates[0].candidate_id
+                    or plan is None
+                    or plan.entry.order_id != pending.order_id
+                    or plan.entry.quantity != order.filled_quantity
+                    or trade.entry_quantity != order.filled_quantity
+                    or order.filled_quantity <= 0
+                    or order.quantity - order.filled_quantity != pending.quantity
+                    or order.price != pending.limit_price
+                    or order.side.name != pending.side
+                    or order.updated_at_ms != self.virtual_clock_ms()
+                    or owners.get(pending.order_id) != (self._source_candidate_id, "ENTRY")
+                    or len(active) != 1
+                    or owners.get(active[0].order_id.value) != (self._source_candidate_id, "EXIT")
+                    or active[0].quantity != order.filled_quantity
+                    or active[0].price != trade.take_price
+                    or active[0].side.name == pending.side
+                ):
+                    raise SimulationExecutionNotConnected("historical BOX TTL ownership mismatch")
+                venue.reconcile_cancelled_historical_box_entry(
+                    pending, filled_quantity=order.filled_quantity,
+                    cancelled_at_ms=order.updated_at_ms, ttl_expired=True,
+                )
+                self._release_retired_historical_box_pin()
+                return
             if (len(candidates) != 1 or not self._historical_box_pending_owner_current(candidates[0], order)
                     or (trade is not None and trade.candidate_id != candidates[0].candidate_id)):
                 raise SimulationExecutionNotConnected("historical BOX pending ownership mismatch")
