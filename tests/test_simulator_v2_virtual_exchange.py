@@ -248,6 +248,84 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
+    def test_box_legacy_projection_characterizes_missing_partial_quote_parity(self):
+        """Characterization only: a synthetic intent, not Scanner/Admission or trade parity."""
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+        from terminal.domain.models import OrderSide, Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.matching import match_limit_order
+
+        for side in ("BUY", "SELL"):
+            with self.subTest(side=side):
+                exchange = VirtualExchange(
+                    account=self.setup_exchange(initial=D("5000")).account,
+                    execution_mode="HISTORICAL_L2",
+                )
+                exchange.enable_account_quote_protection()
+                exchange.on_closed_minute(bar(0))
+                stamp = MINUTE_MS + 10
+                first = BookState(
+                    "BTCUSDT", stamp, stamp, 1, 1,
+                    ((D("99"), D("2")), (D("98"), D("20"))),
+                    ((D("100"), D("2")), (D("102"), D("20"))),
+                )
+                exchange.on_historical_book(first)
+                limit = D("100") if side == "BUY" else D("99")
+                intent = {
+                    "order_id": "box-first", "side": side.title(),
+                    "quantity": "10", "price": str(limit),
+                    "stop_price": "95" if side == "BUY" else "105",
+                    "take_price": "110" if side == "BUY" else "90",
+                    "decision_ms": stamp + 1, "expires_at_ms": stamp + 10,
+                }
+                adapter = SimpleNamespace(
+                    session=SimpleNamespace(exchange=exchange),
+                    virtual_clock_ms=lambda: stamp + 1,
+                )
+                committed = SimpleNamespace(robot_state={
+                    "execution": {"box_impulse_intent": intent},
+                })
+                # Actual SIMULATION BOX intent-to-venue adapter; no admission asserted.
+                ConnectedSimulationRobot._submit_simulation_impulse_intent(
+                    adapter, committed,
+                )
+                quote = replace(first, available_at_ms=stamp + 2,
+                                engine_at_ms=stamp + 2, sequence=2, update_id=2)
+                normalized = NormalizedOrderBook(
+                    symbol=Symbol(quote.symbol),
+                    bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in quote.bids),
+                    asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in quote.asks),
+                    health=BookHealth.READY, received_at_ms=quote.available_at_ms,
+                    available_depth=2, source_sequence=quote.sequence,
+                    source_update_id=quote.update_id,
+                    source_event_at_ms=quote.available_at_ms,
+                    source_matching_engine_cts_ms=quote.engine_at_ms,
+                )
+                paper_match = match_limit_order(
+                    normalized, side=OrderSide[side], limit_price=Price(limit),
+                    remaining_quantity=Quantity(D("10")),
+                )
+                self.assertEqual(paper_match.filled_quantity.value, D("2"))
+                self.assertEqual(paper_match.remaining_quantity.value, D("8"))
+                # Existing unarmed BOX projection waits for the entire size.
+                self.assertIsNone(exchange.on_historical_book(quote))
+                self.assertEqual(exchange.account.fills, ())
+                self.assertEqual(exchange.pending.quantity, D("10"))
+                # Its legacy trade-through assumption then fills all 10 on a
+                # print of size 1. This is not a proven quote-owned fill.
+                print_through = TakerPrint(
+                    "BTCUSDT", "through", stamp + 3,
+                    "Sell" if side == "BUY" else "Buy",
+                    D("99") if side == "BUY" else D("100"), D("1"),
+                )
+                fill = exchange.on_historical_trade(print_through)
+                self.assertEqual(fill.quantity, D("10"))
+                self.assertEqual(fill.price, limit)
+                self.assertIsNone(exchange.pending)
+
     def test_mixed_quote_owner_rejects_resting_trade_through_without_mutation(self):
         from robot_entry_flow_evidence import TakerPrint
         from research.simulator_v2.virtual_exchange import (
