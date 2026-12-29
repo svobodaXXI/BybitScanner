@@ -417,6 +417,30 @@ def build_box_exit_specs(
 def build_box_impulse_exit_spec(
     candidate: RobotCandidateRecord, proof, entry_order, *, created_at_ms: int,
 ) -> BoxOwnedPaperLimitSpec | None:
+    """PAPER-only native EXIT planning."""
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    return _build_box_impulse_exit_spec_for_account(
+        candidate, proof, entry_order, account=PAPER_ACCOUNT_ID,
+        created_at_ms=created_at_ms)
+
+
+def build_simulation_box_impulse_exit_spec(
+    store, candidate: RobotCandidateRecord, proof, entry_order, *, account, created_at_ms: int,
+) -> BoxOwnedPaperLimitSpec | None:
+    """Reuse the native EXIT planner only within an explicitly isolated store."""
+    if (not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True
+            or not store._box_account_allowed(account)):
+        raise ValueError("isolated SIMULATION Box EXIT required")
+    return _build_box_impulse_exit_spec_for_account(
+        candidate, proof, entry_order, account=account, created_at_ms=created_at_ms)
+
+
+def _build_box_impulse_exit_spec_for_account(
+    candidate: RobotCandidateRecord, proof, entry_order, *, account, created_at_ms: int,
+) -> BoxOwnedPaperLimitSpec | None:
     """One existing Box TAKE identity for the actual terminal single ENTRY.
 
     The caller proves exact ownership and current position from the immutable
@@ -427,7 +451,7 @@ def build_box_impulse_exit_spec(
     direction, _prices, quantities, take = _frozen_terms(candidate)
     if type(created_at_ms) is not int or created_at_ms < 0:
         raise ValueError("invalid Box impulse EXIT clock")
-    if (candidate.trading_account_id.value != "paper"
+    if (candidate.trading_account_id != account
             or entry_order.trading_account_id != candidate.trading_account_id
             or entry_order.symbol != candidate.symbol
             or entry_order.side is not (OrderSide.BUY if direction == "LONG" else OrderSide.SELL)):

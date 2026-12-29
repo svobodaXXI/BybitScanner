@@ -1585,6 +1585,107 @@ class NativeRobotSandboxTests(unittest.TestCase):
         robot._submit_simulation_impulse_intent.assert_not_called()
         observer.release_box_entry_pin.assert_called_once_with()
 
+    def test_box_native_owner_keeps_partial_until_original_expiry_then_sizes_take(self):
+        """Real isolated ledger/coordinator, supplied causal fill receipts (not venue matching)."""
+        from dataclasses import replace
+        from research.simulator_v2.virtual_account import VirtualFill
+        from terminal.application.ikigai_box_first_grid import commit_simulation_box_impulse_entry
+        from terminal.application.ikigai_box_catchup import (
+            build_box_impulse_exit_spec, build_simulation_box_impulse_exit_spec,
+        )
+        from terminal.domain.models import PositionKey, Symbol
+        from tests.test_simulator_v2_box_lifecycle import terms
+        from tests.test_sustained_absorption import L200WindowTests
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                original, frozen, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
+                session = VirtualReplaySession(
+                    simulation_run_id="box-partial-" + direction.lower(), symbol=frozen.symbol.value,
+                    initial_balance=D("5000"), execution_mode="HISTORICAL_L2",
+                )
+                session.step(minute((now - 1) // 60_000 - 1))
+                instrument = replace(_instrument(frozen.symbol.value), tick_size=D("0.01"),
+                                     quantity_step=D("0.1"), min_order_quantity=D("0.1"))
+                risk_terms = replace(terms(), quantity_step=D("0.1"), minimum_quantity=D("0.1"))
+                with ConnectedSimulationRobot(
+                    session, tick_size=instrument.tick_size, terms=risk_terms, instrument=instrument,
+                ) as robot:
+                    robot.advance_historical_event_clock(now)
+                    store, account = robot._store, robot.account_id
+                    source, _ = store.save_box_plan_only_for_account(
+                        snapshot=frozen.signal_snapshot, trading_account_id=account,
+                        created_at_ms=frozen.updated_at_ms)
+                    record, _ = store.handoff_box_plan_to_robot_for_account(
+                        source.candidate_id, trading_account_id=account, symbol=source.symbol,
+                        expected_snapshot_sha256=source.snapshot_sha256,
+                        approved_at_ms=original.approved_at_ms)
+                    pinned = replace(receipt, absorption=replace(
+                        receipt.absorption, candidate_id=record.candidate_id,
+                        state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256))
+                    epoch = store.get_robot_runtime_state(account).version
+                    reasons = []
+                    committed = commit_simulation_box_impulse_entry(
+                        store, account=account, candidate_id=record.candidate_id,
+                        expected_revision=record.state_revision, expected_ready_version=epoch,
+                        get_receipt=lambda _: pinned, get_book=lambda _: book,
+                        instrument=instrument, coverage_ready=lambda _: True,
+                        clock_ms=robot.virtual_clock_ms, max_book_age_ms=1000,
+                        risk_reader=lambda *args, **kwargs: (D("10"), {}),
+                        rejection=reasons)
+                    self.assertIsNotNone(committed, reasons)
+                    intent = committed.robot_state["execution"]["box_impulse_intent"]
+                    expiry = intent["expires_at_ms"]
+                    self.assertGreaterEqual(expiry, now + 2)
+                    self.assertEqual(D(intent["quantity"]), D("2"))
+                    robot._source_candidate_id = source.candidate_id
+                    robot._source_candidate_ids.append(source.candidate_id)
+                    key = PositionKey(account, Category.LINEAR, source.symbol, 0)
+                    side = "BUY" if direction == "LONG" else "SELL"
+
+                    for index, timestamp in enumerate((now + 1, now + 2), 1):
+                        robot.advance_historical_event_clock(timestamp)
+                        fill = VirtualFill(
+                            session.account.simulation_run_id, source.symbol.value,
+                            "box-partial-" + str(index), timestamp, side, D("0.5"),
+                            D(intent["price"]), D("0"))
+                        robot._apply_fill(fill, intent["order_id"])
+                        robot._monitor.process_authoritative_fill(source.symbol.value)
+                        order = store.get_paper_limit(intent["order_id"], account)
+                        self.assertEqual(order.status, "partially_filled")
+                        self.assertEqual(order.filled_quantity, D("0.5") * index)
+                        self.assertEqual(store.get_robot_runtime_state(account).recovery_status, "READY")
+                        protection = store.get_protection_projection(key)
+                        self.assertEqual(protection.status, "confirmed_active")
+                        self.assertIsNotNone(protection.stop_loss)
+                        proof = store.prove_box_owned_position(source.candidate_id)
+                        self.assertEqual(proof.remaining_quantity, D("0.5") * index)
+                        self.assertEqual([o.role for o in store.load_box_order_ownership(source.candidate_id)],
+                                         ["ENTRY"])
+                        with self.assertRaises(ValueError):
+                            build_box_impulse_exit_spec(source, proof, order, created_at_ms=timestamp)
+                        with self.assertRaises(ValueError):
+                            build_simulation_box_impulse_exit_spec(
+                                store, source, proof, order, account=TradingAccountId("paper"),
+                                created_at_ms=timestamp)
+
+                    robot.advance_historical_event_clock(expiry)
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(store.get_paper_limit(intent["order_id"], account).status,
+                                     "partially_filled")
+                    robot.advance_historical_event_clock(expiry + 1)
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(store.get_paper_limit(intent["order_id"], account).status, "cancelled")
+                    exits = [o for o in store.load_box_order_ownership(source.candidate_id) if o.role == "EXIT"]
+                    self.assertEqual(len(exits), 1)
+                    exit_order = store.get_paper_limit(exits[0].order_id.value, account)
+                    self.assertEqual(exit_order.quantity, D("1"))
+                    self.assertEqual(exit_order.price, D(intent["take_price"]))
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("1"))
+                    self.assertEqual(store.get_robot_runtime_state(account).recovery_status, "READY")
+                    robot._monitor.process_authoritative_fill(source.symbol.value)
+                    self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
