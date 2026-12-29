@@ -42,6 +42,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         )
         robot = object.__new__(ConnectedSimulationRobot)
         robot._historical_wedge_entry_observer = None
+        robot._historical_box_entry_observer = None
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
@@ -101,6 +102,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
         )
         robot = object.__new__(ConnectedSimulationRobot)
         robot._historical_wedge_entry_observer = None
+        robot._historical_box_entry_observer = None
         robot._require_open = MagicMock()
         robot._source_candidate_id = "candidate"
         robot._historical_quote_owner_observed = False
@@ -1587,6 +1589,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         submitted = []
         expiries = []
         venue = SimpleNamespace(
+            account_quote_protection_enabled=False,
             submit_protected_limit=lambda request, submitted_at_ms:
                 submitted.append((request, submitted_at_ms)),
             set_historical_entry_expiry=lambda order_id, expires_at_ms:
