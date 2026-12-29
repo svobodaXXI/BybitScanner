@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from decimal import Decimal as D
 from dataclasses import replace, asdict
 from time import perf_counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, nullcontext
 import os
 import requests
 from research.simulator_v2.causal_ingress import CausalIngress
@@ -27,6 +27,7 @@ def main(*, box=False):
     # and its transport dependencies. The authorized replay still uses them.
     from tests.historical_paper_flow import (
         create_historical_paper_observer, bind_historical_paper_flow,
+        historical_box_modeled_join,
     )
     from tests.historical_paper_admission import (
         historical_arrival_context, historical_runtime_clock,
@@ -340,8 +341,15 @@ def main(*, box=False):
                                     clock_ms=ingress.clock_ms,
                                 )
 
+                            modeled_join_context = (
+                                historical_box_modeled_join(
+                                    observer, database_path=db, rest=historical_rest,
+                                    candidate_id=candidate_id, source_ref=source_ref,
+                                    snapshot_sha256=decision.candidate.snapshot_sha256,
+                                ) if box else nullcontext({})
+                            )
                             started_wall = last_progress = perf_counter()
-                            with patch.object(
+                            with modeled_join_context as modeled_join_counts, patch.object(
                                 runtime,
                                 dispatch_method,
                                 causal_dispatch,
@@ -401,6 +409,11 @@ def main(*, box=False):
                             "robot_state": candidate.robot_state,
                         }
                         witness["stages"] = dict(observer._native_stage_counts)
+                        witness["modeled_box_join"] = modeled_join_counts
+                        witness["rest_requests"] = len(historical_rest.requests)
+                        if box:
+                            print("MODELED_BOX_JOIN_NOT_INDEPENDENT",
+                                  modeled_join_counts, flush=True)
                         witness["configuration"] = {
                             "initial_balance": "5000",
                             "stop_reentry_auto": False,
