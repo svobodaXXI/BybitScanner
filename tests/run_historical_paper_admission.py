@@ -7,26 +7,12 @@ from time import perf_counter
 from contextlib import redirect_stdout
 import os
 import requests
-from tests.historical_paper_flow import (
-    create_historical_paper_observer, bind_historical_paper_flow,
-)
 from research.simulator_v2.causal_ingress import CausalIngress
 from research.simulator_v2.simulation_flow_hub import SimulationFlowHub
 from research.simulator_v2.simulation_flow_driver import UnavailableHistoricalREST
 
 from tests.historical_axis_source import (
     recover_axis_source, transfer_axis_snapshot, ExactSourceCloseEvidence,
-)
-from tests.historical_paper_admission import (
-    historical_arrival_context, historical_runtime_clock,
-    bind_historical_admission_health,
-)
-from tests.runtime_replay import (
-    _make_runtime, _ReplayHub, _OfflineRecoverySession,
-    _HistoricalBookProvider,
-)
-from terminal.runtime.paper_http_server import (
-    SerializedPaperRuntime, RobotProtectionCoverageManager,
 )
 from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
@@ -36,6 +22,23 @@ from terminal.market_data.instrument_registry import InstrumentRegistry
 def main():
     if os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() == "1":
         raise RuntimeError("Historical first-entry parity requires STOP retry opt-in OFF")
+
+    # The offline option guard must run before importing the PAPER server
+    # and its transport dependencies. The authorized replay still uses them.
+    from tests.historical_paper_flow import (
+        create_historical_paper_observer, bind_historical_paper_flow,
+    )
+    from tests.historical_paper_admission import (
+        historical_arrival_context, historical_runtime_clock,
+        bind_historical_admission_health,
+    )
+    from tests.runtime_replay import (
+        _make_runtime, _ReplayHub, _OfflineRecoverySession,
+        _HistoricalBookProvider,
+    )
+    from terminal.runtime.paper_http_server import (
+        SerializedPaperRuntime, RobotProtectionCoverageManager,
+    )
     from research.simulator_v2.axis_falling_wedge_replay import (
         BOOK_SHA, TRADE_SHA, REPLAY_END,
     )
