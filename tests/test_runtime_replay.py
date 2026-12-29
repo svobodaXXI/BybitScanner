@@ -828,3 +828,86 @@ class RuntimeReplayBoxArmLeakTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_historical_replay_binds_real_paper_command_owner_without_monitor():
+    import tempfile
+    import threading
+    from pathlib import Path
+    from unittest.mock import patch
+    from tests.runtime_replay import _make_runtime
+    from terminal.runtime.paper_http_server import SerializedPaperRuntime
+
+    with tempfile.TemporaryDirectory() as temp:
+        caller = threading.get_ident()
+        owner = SerializedPaperRuntime(
+            lambda: _make_runtime(Path(temp) / "paper.sqlite3")
+        )
+        try:
+            def bind(runtime):
+                with patch.object(runtime._robot_breakout_monitor, "start",
+                                  side_effect=AssertionError("background monitor started")):
+                    runtime.bind_robot_command_dispatcher(owner.call)
+                return runtime._dispatch_robot_command
+
+            dispatch = owner.call(bind)
+            result = dispatch(
+                lambda runtime: (
+                    threading.get_ident(),
+                    runtime.store.is_owned_by_current_thread(),
+                )
+            )
+            assert result[0] != caller
+            assert result[1] is True
+        finally:
+            owner.close()
+
+
+def test_historical_paper_owner_arms_production_coverage():
+    import tempfile
+    from pathlib import Path
+    from tests.runtime_replay import (
+        _make_runtime, _ReplayHub, _OfflineRecoverySession,
+    )
+    from terminal.runtime.paper_http_server import (
+        SerializedPaperRuntime, RobotProtectionCoverageManager,
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        owner = SerializedPaperRuntime(
+            lambda: _make_runtime(Path(temp) / "paper.sqlite3")
+        )
+        manager = None
+        try:
+            hub = _ReplayHub()
+            manager = RobotProtectionCoverageManager(
+                hub, owner, resync_interval_s=3600.0,
+                recovery_session=_OfflineRecoverySession(),
+            )
+
+            def bind(runtime):
+                runtime.bind_robot_command_dispatcher(owner.call)
+                runtime.bind_robot_entry_coverage(
+                    manager.arm_entry_coverage,
+                    manager.release_entry_coverage,
+                    box_impulse_ready=manager.box_impulse_coverage_ready,
+                )
+                return runtime
+
+            runtime = owner.call(bind)
+            assert not manager.box_impulse_coverage_ready("AXISUSDT")
+            assert owner.call(
+                lambda current: current._arm_robot_entry_coverage("AXISUSDT")
+            ) is False
+            assert runtime._arm_robot_entry_coverage("AXISUSDT") is True
+            assert manager.box_impulse_coverage_ready("AXISUSDT")
+            context = hub.contexts["AXISUSDT"]
+            assert context._update_listeners
+            assert context._disconnect_listeners
+            runtime._release_robot_entry_coverage("AXISUSDT")
+        finally:
+            try:
+                if manager is not None:
+                    manager.close()
+            finally:
+                owner.close()

@@ -1372,8 +1372,14 @@ class PaperRuntime:
             except Exception as error:
                 LOGGER.warning("Optional wedge geometry observer disabled: %s",
                                type(error).__name__)
-        self._robot_command_dispatcher = dispatcher
+        self.bind_robot_command_dispatcher(dispatcher)
         self._robot_breakout_monitor.start()
+
+    def bind_robot_command_dispatcher(self, dispatcher):
+        """Bind the serialized command owner without starting background ticks."""
+        if not callable(dispatcher):
+            raise TypeError("Robot command dispatcher must be callable")
+        self._robot_command_dispatcher = dispatcher
 
     def bind_robot_entry_coverage(
         self, arm: Callable[[str], bool], release: Callable[[str], None],
@@ -1926,10 +1932,15 @@ class PaperRuntime:
         return result
 
     def _dispatch_boundary_impulse_entry_once(self, record, ready_epoch, *, wedge, l_shape=False,
-                                              mirror=False, head_shoulders=False, rejection):
+                                              mirror=False, head_shoulders=False, rejection,
+                                              clock_ms=None, wait=None):
         """Same bounded off-owner promotion, marks and serialized entry as Box."""
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         from terminal.application.ikigai_box_first_grid import _box_reject
+        if clock_ms is None:
+            clock_ms = lambda: int(time.time() * 1000)
+        if wait is None:
+            wait = time.sleep
         observer = self._triangle_impulse_observer
         if (observer is None or self._box_impulse_coverage_ready is None
                 or self.store.is_owned_by_current_thread()
@@ -1963,7 +1974,7 @@ class PaperRuntime:
             if not self._arm_robot_entry_coverage(symbol):
                 return _box_reject(rejection, "DISPATCH_ARM_REFUSED")
             armed = True
-            while int(time.time() * 1000) <= deadline:
+            while clock_ms() <= deadline:
                 if get_receipt(record) is None:
                     return _box_reject(rejection, "DISPATCH_PIN_AFTER_ARM_LOST")
                 if (self._box_impulse_coverage_ready(symbol) is True
@@ -1971,7 +1982,7 @@ class PaperRuntime:
                     book = self._streamed_book(record.symbol)
                     if book is not None and book.health is BookHealth.READY:
                         break
-                time.sleep(0.02)
+                wait(0.02)
             else:
                 return _box_reject(rejection, "DISPATCH_COVERAGE_DEADLINE")
             prepared = None
@@ -1989,7 +2000,7 @@ class PaperRuntime:
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
                 if hs_candles is None:
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
-                if get_receipt(record) is None or int(time.time() * 1000) > deadline:
+                if get_receipt(record) is None or clock_ms() > deadline:
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_DEADLINE")
             if mirror:
                 # The established MIRROR campaign replay may read candles;
@@ -1999,12 +2010,12 @@ class PaperRuntime:
                     current_receipt = get_receipt(record)
                     quote = build_mirror_impulse_limit_research(
                         record, current_receipt, book, tick_size=instrument.tick_size,
-                        now_ms=int(time.time() * 1000),
+                        now_ms=clock_ms(),
                         max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS)
                     prepared = self._robot_breakout_monitor.prepare_mirror_impulse_campaign(record, quote)
                 except RobotEntryLimitError:
                     return _box_reject(rejection, "DISPATCH_MIRROR_QUOTE_REFUSED")
-                if prepared is None or get_receipt(record) != current_receipt or int(time.time() * 1000) > deadline:
+                if prepared is None or get_receipt(record) != current_receipt or clock_ms() > deadline:
                     return _box_reject(rejection, "DISPATCH_MIRROR_CAMPAIGN_OR_SOURCE")
             prepared_portfolio = getattr(observer, "_prepared_native_portfolio", None)
             if prepared_portfolio is None:
@@ -2034,7 +2045,7 @@ class PaperRuntime:
                         record, ready_epoch, marks, instrument, rejection=rejection)
 
             def refresh_window_current():
-                return (int(time.time() * 1000) <= deadline
+                return (clock_ms() <= deadline
                         and get_receipt(record) == receipt
                         and self._box_impulse_coverage_ready(symbol) is True
                         and self._shadow_protection_health() is True)

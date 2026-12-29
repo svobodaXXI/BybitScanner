@@ -98,7 +98,7 @@ class HistoricalExecutionFlowReplay:
                 raise ValueError("historical execution bucket budget exceeded")
         return tuple(bucket)
 
-    def _deliver(self, bucket):
+    def _deliver(self, bucket, *, decide=True):
         books, trades = [], []
         stamp = bucket[0].tick // 10
         venue = self._robot.session.exchange
@@ -171,6 +171,8 @@ class HistoricalExecutionFlowReplay:
 
         cut = stamp + 1
         self._ingress.advance_decision_cut(cut)
+        if not decide:
+            return
         if self.candidate_id is None:
             # Feed protection before admission, without running any entry
             # decision pass or consuming the native observer's pass schedule.
