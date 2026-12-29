@@ -1681,6 +1681,82 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_rest_activity_capped_prefix_is_not_sparse(self):
+        now = 240_000
+        symbol = "ADAUSDT"
+        cases = (
+            ("old_sparse", (114532,), False),
+            ("bracketed_active", (21000, 15000, 1590), True),
+            ("capped_recent_half_only", tuple(i * 9 for i in range(1, 1001)), None),
+            ("capped_both_halves", tuple(i * 15 for i in range(1, 1001)), True),
+            ("capped_stale", tuple(6000 + i * 13 for i in range(1, 1001)), False),
+            ("capped_bracketed", tuple(i * 22 for i in range(1, 1001)), True),
+            ("empty", (), False),
+        )
+        for name, ages, expected in cases:
+            with self.subTest(case=name):
+                rest = _REST({"retCode": 0, "time": now, "result": {
+                    "category": "linear", "list": [
+                        {"symbol": symbol, "time": str(now - age)} for age in ages
+                    ],
+                }}, {}, {})
+                observer = PatternFlowObserver(
+                    SimpleNamespace(), rest, "unused", clock_ms=lambda: now,
+                    get_candidates=lambda: ())
+                observer.bind_native_monitor_selection(lambda candidates: ())
+                try:
+                    observer._native_activity_candidates = (symbol,)
+                    observer._probe_native_activity()
+                    self.assertIs(observer._native_activity[symbol][1], expected)
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(rest.requests[0][1]["limit"], 1000)
+                    observer._probe_native_activity()
+                    self.assertEqual(len(rest.requests), 1)
+                finally:
+                    observer.close()
+
+    def test_native_capped_rest_activity_yields_one_sparse_lease_only(self):
+        from terminal.market_data.pattern_flow_observer import RECENT_BOX_WINDOW_MS
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(symbols, capacity=2)
+
+        def response(symbol, step):
+            return {"retCode": 0, "time": clock[0], "result": {
+                "category": "linear", "list": [
+                    {"symbol": symbol, "time": str(clock[0] - i * step)}
+                    for i in range(1, 1001)
+                ],
+            }}
+
+        try:
+            with patches[0], patches[1], patches[2], patches[3]:
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts.copy()
+                clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertIs(observer._native_activity["BTCUSDT"][1], True)
+                self.assertIs(observer._native_activity["ETHUSDT"][1], False)
+
+                rest.recent = response("XRPUSDT", 9)
+                observer._probe_native_activity()
+                self.assertIsNone(observer._native_activity["XRPUSDT"][1])
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])
+                self.assertEqual(set(contexts), set(original))
+
+                clock[0] += 8000
+                rest.recent = response("ADAUSDT", 15)
+                observer._probe_native_activity()
+                self.assertIs(observer._native_activity["ADAUSDT"][1], True)
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, ["ETHUSDT"])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ADAUSDT"})
+                self.assertIs(contexts["BTCUSDT"], original["BTCUSDT"])
+                self.assertEqual(len(rest.requests), 2)
+        finally:
+            observer.close()
+
     def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
         clock = [240_000]
         rest = _REST({"retCode": 1}, {}, {})

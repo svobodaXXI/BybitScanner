@@ -1475,10 +1475,11 @@ class PatternFlowObserver:
         if previous is not None and 0 <= now - previous[0] < NATIVE_PROBE_TURN_MS:
             return
         active = None
+        limit = 1000
         self._native_stage("activity_probe")
         try:
             response = self._json("/v5/market/recent-trade", params={
-                "category": "linear", "symbol": symbol, "limit": 1000,
+                "category": "linear", "symbol": symbol, "limit": limit,
             })
             end = response["time"]
             decision = self._clock()
@@ -1488,7 +1489,7 @@ class PatternFlowObserver:
                     or type(end) is not int or not now - 2000 <= end <= decision
                     or decision - end > RECENT_BOX_MAX_AGE_MS
                     or result["category"] != "linear" or not isinstance(rows, list)
-                    or len(rows) > 1000):
+                    or len(rows) > limit):
                 raise ValueError("unproven activity response")
             stamps = []
             for row in rows:
@@ -1500,10 +1501,17 @@ class PatternFlowObserver:
                 stamps.append(int(stamp))
             start = end - RECENT_BOX_WINDOW_MS
             midpoint = start + RECENT_BOX_WINDOW_MS // 2
-            active = bool(stamps and decision - max(stamps) <= RECENT_BOX_MAX_AGE_MS
-                          and min(stamps) < start
-                          and any(start <= t < midpoint for t in stamps)
-                          and any(midpoint <= t < end for t in stamps))
+            fresh = bool(stamps and decision - max(stamps) <= RECENT_BOX_MAX_AGE_MS)
+            both_halves = (any(start <= t < midpoint for t in stamps)
+                           and any(midpoint <= t < end for t in stamps))
+            if fresh and len(stamps) == limit and min(stamps) >= start:
+                # The recent-trade limit can hide the prefix of a liquid
+                # symbol's window. Observed activity in both halves is enough
+                # for scheduling only; an absent half is unknown, not sparse.
+                # Native window/receipt proof remains unchanged.
+                active = True if both_halves else None
+            else:
+                active = bool(fresh and min(stamps) < start and both_halves)
         except Exception:
             pass  # An unavailable hint is never negative evidence or a veto.
         self._native_activity[symbol] = self._clock(), active
