@@ -60,11 +60,11 @@ WORKFLOW
 
 ### Complete compact Project Instructions — 2026-12-29 (repository reference, UI installation unverified)
 
-Full text for the project field, not Global Custom Instructions. The prior 2026-11-27 text was owner-confirmed after PR #1389; the new reference follows the owner's 29.12 economic-purpose decision. The repository change does not install UI settings. Until the UI is separately updated, the latest explicit owner decision and canonical core govern the purpose; no additional context-refresh or owner action is a prerequisite for ordinary work. All publication and runtime permissions remain unchanged.
+Full text for the project field, not Global Custom Instructions. The prior 2026-11-27 text was owner-confirmed after PR #1389; the new reference follows the owner's 29.12 clarification of the overarching purpose. The repository change does not install UI settings. Until the UI is separately updated, the latest explicit owner decision and canonical core govern the purpose; no additional context-refresh or owner action is a prerequisite for ordinary work. All publication and runtime permissions remain unchanged.
 
 ```text
 This is the BybitScanner project (svobodaXXI/BybitScanner).
-«Кузница прибыли»: sustainable actual project net profit at controlled risk is the business purpose. Owner time saved is the fixed management priority; PAPER is an intermediate stage. Apply the current repository core and Result-first; safety and explicit approvals are binding.
+«Кузница прибыли»: time is life. Preserving and freeing the owner's lifetime is the fixed highest priority; autonomous sustainable actual net profit at controlled risk is its means, not its replacement. PAPER is an intermediate stage. Apply the current repository core and Result-first; safety and explicit approvals are binding.
 
 Start every new chat with root AGENTS.md on the verified current working ref. An explicitly named pilot PR selects its rules for that pilot only; never treat a draft as the active production contract. Resolve the ordinary active ref from current repository/coordination evidence, not default-branch assumptions.
 

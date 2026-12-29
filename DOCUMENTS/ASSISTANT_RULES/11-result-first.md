@@ -7,7 +7,7 @@ test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
 **«Кузница прибыли» — integrated management policy (owner decisions 2026-12-09, 2026-12-29).**
-The final business result is sustainable actual positive project economics:
+Under the highest owner priority in `00-core.md` (time is life), reliable autonomous profit is a means of freeing the owner's lifetime, not the ultimate human goal. The project's economic success criterion is sustainable actual positive project economics:
 realized trading net PnL after fees, funding and applicable trading costs
 (including slippage already reflected in fill prices, without double counting),
 minus confirmed same-period project costs (VPS, subscriptions and other actual
@@ -25,9 +25,7 @@ expectancy, drawdown and realistic execution); only then seek separately
 authorized LIVE acceptance under the applicable safety contracts and measure
 actual project profit. A negative PAPER cycle can prove restoration, not edge.
 LIVE remains forbidden now, MIRROR OFF. No strategic objective authorizes
-orders, release or trading activation. Saving owner time is the fixed management
-priority in `00-core.md`; cost of delay and rework inform choices without
-displacing safety, ownership, explicit decisions or acceptance.
+orders, release or trading activation. Saving and freeing the owner's time is the highest purpose in `00-core.md`. Autonomy matters: do not substitute constant Robot supervision or development orchestration for paid work. Cost of delay and rework inform choices without displacing safety, ownership, explicit decisions or acceptance.
 
 **Кредо «Кузницы прибыли» — смысловое ядро (owner directive, 2026-12-12).**
 [Source: #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7643594664).
@@ -44,8 +42,7 @@ displacing safety, ownership, explicit decisions or acceptance.
 > единство философии, решений, реализации, проверки и коммуникации.
 > Мерило аутентичности — реальные действия, а не декларации.
 
-Apply the credo through the Result-first principles below,
-not a separate recitation, prompt, checklist or gate. The existing core
+Apply the credo through the Result-first principles below: profitability serves freedom of the owner's time, not the reverse. Do not turn the credo into a separate recitation, prompt, checklist or gate. The existing core
 priority, applicable safety/approval contracts and #766 evidence feedback
 remain authoritative.
 
@@ -395,7 +392,7 @@ Evidence and application examples: DEVELOPMENT_VALIDATION_LOOP_PLAN §14.
 ### SINGLE-OUTCOME RECOVERY AND NON-REPEAT — OWNER DECISION 2026-11-04
 
 This applies **inside** RESULT-FIRST / STRATEGIC EXECUTION, not as a new
-workflow, gate, issue, document, quest, permission or review cycle. The business purpose and fixed owner-time management priority are defined in `00-core.md`.
+workflow, gate, issue, document, quest, permission or review cycle. The highest owner purpose and its economic means are defined in `00-core.md`.
 
 **One bounded critical path:** follow the current owner goal and its owning
 specification, not a historical mission. For the protected PAPER migration
