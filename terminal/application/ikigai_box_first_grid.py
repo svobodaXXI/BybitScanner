@@ -343,15 +343,16 @@ def _build_box_impulse_limit_intent_for_account(
 
 def _box_impulse_account_limit(
     store, account, *, now_ms, daily_marks, portfolio_out: list[dict] | None = None,
+    rejection: list[str] | None = None,
 ):
     limit, portfolio = _box_impulse_account_limit_and_portfolio(
-        store, account, now_ms=now_ms, daily_marks=daily_marks)
+        store, account, now_ms=now_ms, daily_marks=daily_marks, rejection=rejection)
     if portfolio_out is not None:
         portfolio_out.append(portfolio)
     return limit
 
 
-def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks):
+def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks, rejection=None):
     """Reuse the existing account headroom and portfolio collectors.
 
     Pending Box and exactly owned standalone boundary LIMITs are bounded.
@@ -372,7 +373,12 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     prepared = getattr(store, "_prepared_native_portfolio", None)
     if prepared is not None:
         snapshot, changes = prepared
-        if not snapshot.current(store, changes):
+        version_state = snapshot.version_state(store, changes)
+        if version_state != "CURRENT":
+            if version_state == "INVALIDATED":
+                # Only a proven version change, before any mutation in this
+                # transaction, permits off-owner preparation of fresh facts.
+                _box_reject(rejection, "COMMIT_PREPARED_PORTFOLIO_STALE")
             return None, {}
         approved, candidates = snapshot.approved, snapshot.candidates
     else:

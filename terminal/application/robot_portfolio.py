@@ -324,14 +324,21 @@ class PreparedPortfolioVersion:
                 self.connection.close()
                 self.connection = None
 
-    def current(self, store, changes):
+    def version_state(self, store, changes):
+        """Distinguish a changed database version from unproven binding."""
         with self.lock:
-            return (self.connection is not None
-                    and store.path.resolve() == self.path
-                    and store.in_robot_admission_transaction()
-                    and store._connection.total_changes == changes
-                    and not self.connection.in_transaction
-                    and self.connection.execute("PRAGMA data_version").fetchone()[0] == self.version)
+            if (self.connection is None
+                    or store.path.resolve() != self.path
+                    or not store.in_robot_admission_transaction()
+                    or store._connection.total_changes != changes
+                    or self.connection.in_transaction):
+                return "UNPROVEN"
+            if self.connection.execute("PRAGMA data_version").fetchone()[0] != self.version:
+                return "INVALIDATED"
+            return "CURRENT"
+
+    def current(self, store, changes):
+        return self.version_state(store, changes) == "CURRENT"
 
 
 class PreparedNativePortfolio(PreparedPortfolioVersion):
