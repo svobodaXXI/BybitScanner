@@ -522,11 +522,22 @@ class ConnectedSimulationRobot:
         def dispatch(obligation, *, now_ms, recovery_book):
             if not venue.account_quote_protection_enabled:
                 return obligation
-            # This vertical slice supports reconciled venue orders only.
-            # Do not cancel native ledger orders before concurrent venue work
-            # has its own ordered owner-delivery contract.
-            if venue.pending is not None:
-                return obligation
+            # Only the single proven BOX impulse remainder may be retired by
+            # the native aggregate-close owner. All other concurrent work stays blocked.
+            pending = venue.pending
+            if pending is not None:
+                trade = self._store.get_robot_trade(obligation.trade_id)
+                record = self._store.get_robot_candidate(trade.candidate_id) if trade else None
+                order = self._store.get_paper_limit(pending.order_id, self.account_id)
+                if (obligation.winning_leg != "STOP" or trade is None
+                        or trade.pattern != "IKIGAI_BOX" or record is None
+                        or record.signal_snapshot.get("source_box_candidate_id") != self._source_candidate_id
+                        or venue.active_protection is None
+                        or not self._historical_box_pending_owner_current(
+                            record, order, protection_obligation=obligation)
+                        or tuple(self._store.load_active_paper_limits_for_account(
+                            self.account_id)) != (order,)):
+                    return obligation
 
             def validate_book(symbol, candidate):
                 if (candidate is None or candidate != book or symbol != book.symbol
@@ -542,6 +553,22 @@ class ConnectedSimulationRobot:
                         or order_link_id != obligation.obligation_id
                         or order_id != obligation.order_id or exec_id != obligation.exec_id):
                     raise SimulationExecutionNotConnected("foreign protection execution")
+                if pending is not None:
+                    # dispatch_account_protection_obligation has now reserved EXIT-0
+                    # and cancelled the owned ENTRY in the durable ledger.
+                    cancelled = self._store.get_paper_limit(pending.order_id, self.account_id)
+                    owners = self.order_ownership()
+                    if (cancelled is None or cancelled.status != "cancelled"
+                            or cancelled.updated_at_ms != now_ms
+                            or cancelled.filled_quantity != quantity.value
+                            or cancelled.quantity - cancelled.filled_quantity != pending.quantity
+                            or cancelled.price != pending.limit_price or cancelled.side.name != pending.side
+                            or owners.get(pending.order_id) != (self._source_candidate_id, "ENTRY")
+                            or owners.get(order_id.value) != (self._source_candidate_id, "EXIT")
+                            or self._store.load_active_paper_limits_for_account(self.account_id)):
+                        raise SimulationExecutionNotConnected("native BOX cancellation not proven")
+                    venue.reconcile_cancelled_historical_box_entry(
+                        pending, filled_quantity=cancelled.filled_quantity, cancelled_at_ms=now_ms)
                 receipt = venue.execute_account_protection_close(
                     order_id=order_id.value, exec_id=exec_id.value, side=side.name,
                     quantity=quantity.value, book=state,
@@ -1595,7 +1622,7 @@ class ConnectedSimulationRobot:
             and box_impulse_event_price_valid(record, self.market_book(state.symbol))
         )
 
-    def _historical_box_pending_owner_current(self, record, order):
+    def _historical_box_pending_owner_current(self, record, order, *, protection_obligation=None):
         """Prove the exact remaining ENTRY and protected cumulative native exposure."""
         venue = self.session.exchange
         pending, active = venue.pending, venue.active_protection
@@ -1629,7 +1656,8 @@ class ConnectedSimulationRobot:
             and protection is not None and protection.status == "confirmed_active"
             and protection.pending_command_id is None and protection.stop_loss is not None
             and protection.stop_loss == trade.stop_price
-            and not self._store.load_unresolved_paper_protection_obligations(self.account_id)
+            and tuple(self._store.load_unresolved_paper_protection_obligations(self.account_id))
+                == (() if protection_obligation is None else (protection_obligation,))
             and tuple(owner.role for owner in self._store.load_box_order_ownership(source_id)) == ("ENTRY",)
         )
 
@@ -2425,6 +2453,15 @@ class ConnectedSimulationRobot:
             for event in events[self._historical_cancel_event_index:]:
                 if event.kind != "CANCELLED":
                     continue
+                if event.order_id == venue._historical_box_quote_order_id:
+                    cancelled = self._store.get_paper_limit(event.order_id, self.account_id)
+                    if (cancelled is None or cancelled.status != "cancelled"
+                            or cancelled.updated_at_ms != event.virtual_time_ms
+                            or event.virtual_time_ms > self.virtual_clock_ms()
+                            or self.order_ownership().get(event.order_id)
+                                != (self._source_candidate_id, "ENTRY")):
+                        raise SimulationExecutionNotConnected("historical BOX cancellation not proven")
+                    continue
                 candidate = self._store.get_robot_candidate(self._source_candidate_id)
                 if (candidate is not None and candidate.status == "OPEN"
                         and (candidate.robot_state or {}).get("execution", {}).get("limit_order_id") == event.order_id
@@ -2456,7 +2493,23 @@ class ConnectedSimulationRobot:
                 )
             self._historical_cancel_event_index = len(events)
             self._release_retired_historical_wedge_pin()
+            self._release_retired_historical_box_pin()
         plan = venue._active_protection
+        if (venue.execution_mode == "HISTORICAL_L2" and plan is not None
+                and venue.pending is None and plan.entry.order_id == venue._historical_box_quote_order_id):
+            order = self._store.get_paper_limit(plan.entry.order_id, self.account_id)
+            trade = self._store.get_open_robot_trade_for_symbol(
+                self.account_id, Symbol(self.session.account.symbol))
+            obligations = self._store.load_unresolved_paper_protection_obligations(self.account_id)
+            if (order is not None and order.status == "cancelled"
+                    and order.filled_quantity == plan.entry.quantity
+                    and self.order_ownership().get(plan.entry.order_id) == (self._source_candidate_id, "ENTRY")
+                    and trade is not None and trade.pattern == "IKIGAI_BOX"
+                    and len(obligations) == 1 and obligations[0].trade_id == trade.trade_id
+                    and obligations[0].winning_leg == "STOP"
+                    and obligations[0].status == "DISPATCHING"
+                    and not self._store.load_active_paper_limits_for_account(self.account_id)):
+                return  # native STOP is latched; retry on the next original quote
         if venue.execution_mode == "HISTORICAL_L2" and plan is not None:
             candidate = self._store.get_robot_candidate(self._source_candidate_id)
             if (candidate is not None

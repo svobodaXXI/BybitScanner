@@ -966,11 +966,36 @@ class VirtualExchange:
                 or self._events[-1].kind != "PARTIALLY_FILLED"
                 or self._events[-1].order_id != order_id):
             raise ValueError("historical Wedge remainder identity or chronology unproven")
+        self._retire_historical_entry(order_id, cancelled_at_ms=cancelled_at_ms)
+
+    def reconcile_cancelled_historical_box_entry(
+        self, remaining: LimitRequest, *, filled_quantity: Decimal, cancelled_at_ms: int,
+    ) -> None:
+        """Project the native owner's cancellation before its protective sweep."""
+        if (self.execution_mode != "HISTORICAL_L2"
+                or not self.account_quote_protection_enabled
+                or self._pending is None or self._pending[0] != remaining
+                or remaining.order_id != self._historical_box_quote_order_id
+                or self._historical_quote_entry is None
+                or self._historical_quote_entry[0] != remaining.order_id
+                or self._pending_protection is None
+                or self._pending_protection.entry != remaining
+                or self._active_protection is None
+                or self._active_protection.entry.order_id != remaining.order_id
+                or self._active_protection.entry.quantity != filled_quantity
+                or filled_quantity <= 0
+                or self._l2_event_kind != "BOOK"
+                or cancelled_at_ms != self._l2_event_at_ms
+                or cancelled_at_ms < self._pending[1]
+                or self._robot_limits or self._robot_markets):
+            raise ValueError("historical BOX cancellation identity or chronology unproven")
+        self._retire_historical_entry(remaining.order_id, cancelled_at_ms=cancelled_at_ms)
+
+    def _retire_historical_entry(self, order_id: str, *, cancelled_at_ms: int) -> None:
         self._pending = None
         self._pending_protection = None
-        if self._historical_quote_entry is not None:
-            self._historical_quote_entry = None
-            self._historical_entry_expiry = None
+        self._historical_quote_entry = None
+        self._historical_entry_expiry = None
         self._events.append(OrderEvent(
             order_id, "CANCELLED", cancelled_at_ms, order_type="LIMIT",
         ))

@@ -1597,11 +1597,12 @@ class NativeRobotSandboxTests(unittest.TestCase):
         from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
         from tests.test_sustained_absorption import L200WindowTests
 
-        for direction in ("LONG", "SHORT"):
-            with self.subTest(direction=direction):
+        for direction, scenario in ((d, case) for d in ("LONG", "SHORT")
+                                    for case in ("TTL", "STOP", "STOP_RETRY")):
+            with self.subTest(direction=direction, scenario=scenario):
                 original, frozen, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
                 session = VirtualReplaySession(
-                    simulation_run_id="box-partial-" + direction.lower(), symbol=frozen.symbol.value,
+                    simulation_run_id="box-partial-" + direction.lower() + "-" + scenario.lower(), symbol=frozen.symbol.value,
                     initial_balance=D("5000"), execution_mode="HISTORICAL_L2",
                     ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
                 )
@@ -1689,6 +1690,56 @@ class NativeRobotSandboxTests(unittest.TestCase):
                             build_simulation_box_impulse_exit_spec(
                                 store, source, proof, order, account=TradingAccountId("paper"),
                                 created_at_ms=timestamp)
+
+                    if scenario != "TTL":
+                        self.assertGreaterEqual(expiry, now + 3)
+                        timestamp = now + 3
+                        robot.advance_historical_event_clock(timestamp)
+                        stop = D(intent["stop_price"])
+                        bid, ask = ((stop, stop + D("0.01")) if direction == "LONG"
+                                    else (stop - D("0.01"), stop))
+                        depth = D("0.5") if scenario == "STOP_RETRY" else D("10")
+                        crossing = replace(original_book, available_at_ms=timestamp,
+                                           engine_at_ms=timestamp, sequence=4, update_id=4,
+                                           bids=((bid, depth),), asks=((ask, depth),))
+                        self.assertIsNone(venue.on_historical_book(crossing))
+                        obligation = robot.after_historical_book_with_protection(
+                            crossing, source_generation=1, fills=(), events=())
+                        self.assertIsNotNone(obligation)
+                        self.assertEqual(obligation.winning_leg, "STOP")
+                        self.assertIsNone(venue.pending)
+                        cancelled = store.get_paper_limit(intent["order_id"], account)
+                        self.assertEqual(cancelled.status, "cancelled")
+                        self.assertEqual(cancelled.filled_quantity, D("1"))
+                        self.assertEqual(cancelled.updated_at_ms, timestamp)
+                        self.assertFalse(store.load_active_paper_limits_for_account(account))
+                        if scenario == "STOP_RETRY":
+                            self.assertEqual(obligation.status, "DISPATCHING")
+                            self.assertEqual(len(session.account.fills), 2)
+                            self.assertEqual(store.get_position_projection(key).quantity.value, D("1"))
+                            robot._synchronize_exchange()
+                            timestamp += 1
+                            robot.advance_historical_event_clock(timestamp)
+                            crossing = replace(crossing, available_at_ms=timestamp,
+                                               engine_at_ms=timestamp, sequence=5, update_id=5,
+                                               bids=((bid, D("10")),), asks=((ask, D("10")),))
+                            self.assertIsNone(venue.on_historical_book(crossing))
+                            obligation = robot.after_historical_book_with_protection(
+                                crossing, source_generation=1, fills=(), events=())
+                        self.assertEqual(obligation.status, "RESOLVED")
+                        self.assertEqual(len(session.account.fills), 3)
+                        self.assertEqual(session.account.fills[-1].quantity, D("1"))
+                        self.assertEqual(session.account.fills[-1].price, stop)
+                        self.assertEqual(store.get_position_projection(key).quantity.value, D("0"))
+                        self.assertIsNone(venue.active_protection)
+                        trade = store.get_robot_trade(obligation.trade_id)
+                        self.assertEqual(trade.exit_reason, "STOP")
+                        self.assertEqual(trade.exit_time_ms, timestamp)
+                        self.assertEqual([e.kind for e in venue.events
+                                          if e.order_id == intent["order_id"]].count("CANCELLED"), 1)
+                        robot._synchronize_exchange()
+                        self.assertFalse(store.load_unresolved_paper_protection_obligations(account))
+                        continue
 
                     robot.advance_historical_event_clock(expiry)
                     robot._monitor.process_authoritative_fill(source.symbol.value)
