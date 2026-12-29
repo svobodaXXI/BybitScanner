@@ -42,6 +42,7 @@ from terminal.market_data.passive_box_replay import (
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
     native_boundary_window_actionable, native_fixed_window_actionable, native_ack_bound,
+    native_box_liquidity_hint,
     native_window_failure_detail,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
@@ -1221,6 +1222,7 @@ class PatternFlowObserver:
                     self._native_pool_started.pop(symbol, None)
         self._native_stage("selected", len(selected))
         ready = []
+        deferred_boxes = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
             if pinned_context is not None and (
@@ -1390,6 +1392,18 @@ class PatternFlowObserver:
                                 window=window, reason=reason, labels=labels, directions=directions)
                     continue
                 self._native_stage("actionable")
+                if box and self._flow_account == _PAPER:
+                    hint = native_box_liquidity_hint(
+                        host, detached, cursor, window=window, decision_ms=decision)
+                    self._native_stage(hint or "box_liquidity_unproven")
+                    if hint in ("box_liquidity_adverse_quote_break",
+                                "box_liquidity_no_repeated_recovery"):
+                        # This exact local window cannot satisfy the existing
+                        # owner predicates. Prefer other ready peers; retain
+                        # the original opportunity if none exists. Reevaluate
+                        # every pass, never cache a negative scheduling hint.
+                        deferred_boxes.append((lease, checkpoint, box))
+                        continue
                 ready.append((lease, checkpoint, box))
             except Exception:
                 self._native_stage("pool_exception")
@@ -1399,6 +1413,11 @@ class PatternFlowObserver:
         self._native_pool_actionable = {
             checkpoint[0][:4] for _, checkpoint, _ in ready
         }
+        # A locally refused BOX is not actionable for lease retention. If no
+        # other peer is ready, keep its original REST opportunity and full
+        # recheck. The existing round-robin still owns ordering within a tier.
+        if not ready:
+            ready = deferred_boxes
         if not ready:
             # Probe only eligible, not currently watched symbols. An idle
             # REST slot may discover a liquid peer without evicting a warm or
@@ -1475,10 +1494,11 @@ class PatternFlowObserver:
         if previous is not None and 0 <= now - previous[0] < NATIVE_PROBE_TURN_MS:
             return
         active = None
+        limit = 1000
         self._native_stage("activity_probe")
         try:
             response = self._json("/v5/market/recent-trade", params={
-                "category": "linear", "symbol": symbol, "limit": 1000,
+                "category": "linear", "symbol": symbol, "limit": limit,
             })
             end = response["time"]
             decision = self._clock()
@@ -1488,7 +1508,7 @@ class PatternFlowObserver:
                     or type(end) is not int or not now - 2000 <= end <= decision
                     or decision - end > RECENT_BOX_MAX_AGE_MS
                     or result["category"] != "linear" or not isinstance(rows, list)
-                    or len(rows) > 1000):
+                    or len(rows) > limit):
                 raise ValueError("unproven activity response")
             stamps = []
             for row in rows:
@@ -1500,10 +1520,17 @@ class PatternFlowObserver:
                 stamps.append(int(stamp))
             start = end - RECENT_BOX_WINDOW_MS
             midpoint = start + RECENT_BOX_WINDOW_MS // 2
-            active = bool(stamps and decision - max(stamps) <= RECENT_BOX_MAX_AGE_MS
-                          and min(stamps) < start
-                          and any(start <= t < midpoint for t in stamps)
-                          and any(midpoint <= t < end for t in stamps))
+            fresh = bool(stamps and decision - max(stamps) <= RECENT_BOX_MAX_AGE_MS)
+            both_halves = (any(start <= t < midpoint for t in stamps)
+                           and any(midpoint <= t < end for t in stamps))
+            if fresh and len(stamps) == limit and min(stamps) >= start:
+                # The recent-trade limit can hide the prefix of a liquid
+                # symbol's window. Observed activity in both halves is enough
+                # for scheduling only; an absent half is unknown, not sparse.
+                # Native window/receipt proof remains unchanged.
+                active = True if both_halves else None
+            else:
+                active = bool(fresh and min(stamps) < start and both_halves)
         except Exception:
             pass  # An unavailable hint is never negative evidence or a veto.
         self._native_activity[symbol] = self._clock(), active

@@ -6,14 +6,26 @@ present, but task-to-task transitions were driven by the latest incidental
 test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
-**«Кузница прибыли» — integrated management policy (owner decision, 2026-12-09).**
-The strategic mission is a high-throughput, uninterrupted, continuously improving
-trading pipeline with sustainable positive net PnL per unit time at comparable
-capital, after all costs and within authorized risk. Saving owner time remains
-the fixed highest management priority under `00-core.md`; result before
-infrastructure, effectiveness before activity, one goal per assignment and
-evidence before assumption govern every decision. No method overrides safety,
-ownership, explicit owner decisions or acceptance.
+**«Кузница прибыли» — integrated management policy (owner decisions 2026-12-09, 2026-12-29).**
+Under the highest owner priority in `00-core.md` (time is life), reliable autonomous profit is a means of freeing the owner's lifetime, not the ultimate human goal. The project's economic success criterion is sustainable actual positive project economics:
+realized trading net PnL after fees, funding and applicable trading costs
+(including slippage already reflected in fill prices, without double counting),
+minus confirmed same-period project costs (VPS, subscriptions and other actual
+expenses), at controlled authorized risk. PAPER and SIMULATION results are
+engineering/strategy evidence, not actual revenue. The owner reports ongoing
+VPS and ChatGPT expenses without compensating autonomous trading revenue;
+amounts are not established. Do not invent economics or increase risk to
+recover overhead. Use existing Diary, replay and confirmed expense evidence
+when relevant, not a new ledger or recurring calculation prerequisite.
+
+Stage the shortest safe route: restore natural autonomous protected PAPER
+entries and complete the lifecycle; establish sustainable positive after-cost
+PAPER performance on independent comparable data (capital, risk, time,
+expectancy, drawdown and realistic execution); only then seek separately
+authorized LIVE acceptance under the applicable safety contracts and measure
+actual project profit. A negative PAPER cycle can prove restoration, not edge.
+LIVE remains forbidden now, MIRROR OFF. No strategic objective authorizes
+orders, release or trading activation. Saving and freeing the owner's time is the highest purpose in `00-core.md`. Autonomy matters: do not substitute constant Robot supervision or development orchestration for paid work. Cost of delay and rework inform choices without displacing safety, ownership, explicit decisions or acceptance.
 
 **Кредо «Кузницы прибыли» — смысловое ядро (owner directive, 2026-12-12).**
 [Source: #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7643594664).
@@ -30,8 +42,7 @@ ownership, explicit owner decisions or acceptance.
 > единство философии, решений, реализации, проверки и коммуникации.
 > Мерило аутентичности — реальные действия, а не декларации.
 
-Apply the credo through the Result-first principles below,
-not a separate recitation, prompt, checklist or gate. The existing core
+Apply the credo through the Result-first principles below: profitability serves freedom of the owner's time, not the reverse. Do not turn the credo into a separate recitation, prompt, checklist or gate. The existing core
 priority, applicable safety/approval contracts and #766 evidence feedback
 remain authoritative.
 
@@ -208,7 +219,7 @@ existing owner-readable status and next-action summary in 00-core.md.
 No new workflow, approval, reporting stage or duplicated diagnostic is
 introduced; all existing safety, scope and release gates remain binding.
 
-**Anti-drift test, performed internally before responding:** "Which
+**Anti-drift test, at material next-action decisions (not every message or routine operation):** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. For a discretionary diagnosis or improvement, identify
@@ -252,8 +263,7 @@ binding; this decision does not add a permission or require certainty about
 every cause before a bounded diagnosis. For MONOLITH under the current emergency P0, a successful restart does
 not justify a preventive release: establish the next missing evidence of a
 natural protected autonomous PAPER entry; repair only an evidenced blocker or
-mandatory safety failure. A legitimate absence of market opportunity is not a
-defect. Respect the owner's explicit goal, separate workstream ownership and
+mandatory safety failure. Distinguish no qualifying market opportunity, valid strategy/protection rejection, and a qualifying opportunity lost to a proven defect. Counts of candidates, triggers, joins or refusals alone cannot distinguish them. A legitimate absence of market opportunity is not a defect. Respect the owner's explicit goal, separate workstream ownership and
 all approval/safety boundaries. If a material deviation is identified, record
 the concrete choice, evidence and consequence once in the existing #766
 improvement record (or link its owning record); use the existing weekly audit
@@ -382,7 +392,7 @@ Evidence and application examples: DEVELOPMENT_VALIDATION_LOOP_PLAN §14.
 ### SINGLE-OUTCOME RECOVERY AND NON-REPEAT — OWNER DECISION 2026-11-04
 
 This applies **inside** RESULT-FIRST / STRATEGIC EXECUTION, not as a new
-workflow, gate, issue, document, quest, permission or review cycle. The fixed owner-time priority is defined in `00-core.md`.
+workflow, gate, issue, document, quest, permission or review cycle. The highest owner purpose and its economic means are defined in `00-core.md`.
 
 **One bounded critical path:** follow the current owner goal and its owning
 specification, not a historical mission. For the protected PAPER migration
