@@ -1758,6 +1758,11 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     robot._monitor.process_authoritative_fill(source.symbol.value)
                     self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 2)
 
+                    robot._synchronize_exchange()
+                    self.assertIsNone(venue.pending)
+                    self.assertEqual(venue.active_protection.entry.quantity, D("1"))
+                    self.assertEqual([e.kind for e in venue.events
+                                      if e.order_id == intent["order_id"]].count("CANCELLED"), 1)
                     timestamp = expiry + 2
                     robot.advance_historical_event_clock(timestamp)
                     take = D(intent["take_price"])
