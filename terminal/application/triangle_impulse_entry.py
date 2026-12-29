@@ -268,7 +268,7 @@ def _commit_boundary_impulse_entry(
             else:
                 maximum = _box_impulse_account_limit(
                     store, account, now_ms=clock_ms(), daily_marks=daily_marks,
-                    portfolio_out=portfolio_facts)
+                    portfolio_out=portfolio_facts, rejection=rejection)
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)

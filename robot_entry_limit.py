@@ -758,12 +758,7 @@ def _build_boundary_impulse_limit_research(
                     or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
                     or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
                            <= crossing.last_outside_print_at_ms < receipt.end_ms
-                    or not (
-                        (crossing.outside_print_at_ms
-                         if wedge and account != "paper"
-                         else crossing.last_outside_print_at_ms)
-                        < crossing.book_event_at_ms < receipt.end_ms
-                    )
+                    or not crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
                     or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
                 raise RobotEntryLimitError(f"{family} directional impulse not confirmed", code="COMMIT_QUOTE_IMPULSE")
             if head_shoulders:
@@ -1021,9 +1016,11 @@ def _boundary_impulse_protection(original, direction, price, tick, *, wedge, l_s
     return protection, net_rr, min_rr
 
 
-def wedge_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+def wedge_impulse_intent_matches_source(intent, original, receipt, *, ready_version,
+                                        simulation_account=None):
     return _boundary_impulse_intent_matches_source(
-        intent, original, receipt, ready_version=ready_version, wedge=True)
+        intent, original, receipt, ready_version=ready_version, wedge=True,
+        simulation_account=simulation_account)
 
 
 def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
@@ -1047,7 +1044,8 @@ def head_shoulders_impulse_intent_matches_source(intent, original, receipt, *, r
 
 
 def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge,
-                                            l_shape=False, mirror=False, head_shoulders=False):
+                                            l_shape=False, mirror=False, head_shoulders=False,
+                                            simulation_account=None):
     """Verify persisted identity and economics against the original live pin.
 
     Reconstruct the approved native protection at the original executable
@@ -1077,13 +1075,20 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
     try:
         if not isinstance(intent, Mapping) or not isinstance(receipt, PatternRecentPrintJoin):
             return False
+        if simulation_account is not None and (
+                not wedge or not isinstance(simulation_account, str)
+                or not simulation_account.startswith("simulation:")
+                or not simulation_account.removeprefix("simulation:")
+                or original.trading_account_id.value != simulation_account):
+            return False
+        account_kwargs = {"account": simulation_account} if simulation_account is not None else {}
         direction = receipt.absorption.direction
         decision = intent["decision_ms"]
         if head_shoulders:
             scope = head_shoulders_recent_scope(original, decision_ms=decision)
             allowed = (scope[1],) if scope is not None else ()
         else:
-            allowed = directions(original, decision_ms=decision)
+            allowed = directions(original, decision_ms=decision, **account_kwargs)
         if (intent["version"] != mode
                 or intent["candidate_id"] != original.candidate_id
                 or intent["candidate_revision"] != original.state_revision
@@ -1176,7 +1181,7 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
                 return False
             price_valid = price > current.price if long else price < current.price
         else:
-            bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision)
+            bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision, **account_kwargs)
             price_valid = bounds is not None and (
                 price > bounds[1] if direction == DIRECTION_LONG else price < bounds[0])
         if (not price_valid or intent["side"] != side.value

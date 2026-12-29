@@ -41,6 +41,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ((D("99"), D("2")),), ((D("101"), D("2")),),
         )
         robot = object.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._require_open = MagicMock()
         robot.session = SimpleNamespace(exchange=SimpleNamespace(_l2_book=book))
         robot.virtual_clock_ms = MagicMock(return_value=100)
@@ -99,6 +100,7 @@ class OrderedHistoricalProtectionBoundaryTests(unittest.TestCase):
             ((D("99"), D("2")),), ((D("101"), D("2")),),
         )
         robot = object.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._require_open = MagicMock()
         robot._source_candidate_id = "candidate"
         robot._historical_quote_owner_observed = False
@@ -600,9 +602,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
                 release_box_flow_handoff=lambda _: None,
             )
+            observer_clock = [now]
             observer = PatternFlowObserver(
                 hub, _REST(recent, None, None), robot._store_path,
-                clock_ms=lambda: now,
+                clock_ms=lambda: observer_clock[0],
                 get_candidates=lambda: (saved,),
                 simulation_account=robot.account_id,
             )
@@ -650,6 +653,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 ((D("101.5"), D("1000")),),
                 ((D("102"), depth), (D("103"), D("1000"))),
             ))
+            if session.exchange.account_quote_protection_enabled:
+                robot.after_historical_book_with_protection(
+                    ingress.current_book_state, source_generation=ingress.current_book_generation,
+                    fills=(), events=())
             ingress.advance_decision_cut(now)
             if exit_kind == "UNFILLED":
                 venue = session.exchange
@@ -674,6 +681,25 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertTrue(robot._dispatch_simulation_wedge(
                 observer, saved, runtime.version,
             ))
+            fill_ms = now
+            if session.exchange.account_quote_protection_enabled:
+                self.assertEqual(session.account.fills, ())
+                self.assertIsNotNone(session.exchange.pending)
+                fill_ms = now + 1
+                observer_clock[0] = fill_ms
+                ingress.publish(MarketEvent(fill_ms * 10, "L2", {
+                    "topic": "orderbook.200." + raw.symbol.value,
+                    "type": "delta", "ts": fill_ms, "cts": fill_ms,
+                    "data": {"s": raw.symbol.value, "u": 2, "seq": 2,
+                             "b": [["101.5", "1000"]], "a": [["102", str(depth)]]},
+                }))
+                book = ingress.current_book_state
+                next_fill = session.exchange.on_historical_book(book)
+                self.assertIsNotNone(next_fill)
+                robot.after_historical_book_with_protection(
+                    book, source_generation=ingress.current_book_generation,
+                    fills=(next_fill,), events=(session.exchange.events[-1],))
+                self.assertIsNone(robot._historical_wedge_entry_observer)
             self.assertFalse(robot._store.load_active_paper_limits_for_account(
                 robot.account_id))
             committed = robot._store.get_robot_candidate(saved.candidate_id)
@@ -682,8 +708,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             venue = session.exchange
             self.assertEqual(len(session.account.fills), 1)
             fill = session.account.fills[0]
-            fill_ms = now
-            self.assertEqual(fill.virtual_time_ms, now)
+            self.assertEqual(fill.virtual_time_ms, fill_ms)
             expected = depth if partial else D(intent["quantity"])
             self.assertEqual(fill.quantity, expected)
             self.assertEqual(fill.price, D(intent["price"]))
@@ -739,13 +764,13 @@ class NativeRobotSandboxTests(unittest.TestCase):
                         fills=(), events=(),
                     )
 
-                first = observe(fill_ms + 10, 2, crossed, fill.quantity / 2)
+                first = observe(fill_ms + 10, 3, crossed, fill.quantity / 2)
                 self.assertEqual(first.status, "DISPATCHING")
                 self.assertEqual(first.winning_leg, leg)
                 self.assertEqual(session.account.fills, (fill,))
                 self.assertIsNone(robot._store.get_robot_trade(trade.trade_id).exit_time_ms)
                 retreat = trigger + D("0.1") if leg == "STOP" else trigger - D("0.1")
-                resolved = observe(fill_ms + 20, 3, retreat, fill.quantity / 2, extra=True)
+                resolved = observe(fill_ms + 20, 4, retreat, fill.quantity / 2, extra=True)
                 self.assertEqual(resolved.status, "RESOLVED")
                 self.assertEqual(resolved.order_id, first.order_id)
                 self.assertEqual(resolved.exec_id, first.exec_id)
@@ -774,10 +799,10 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     side="SELL", quantity=fill.quantity, book=ingress.current_book_state,
                 ), exit_fill)
                 self.assertEqual(len(session.account.fills), 2)
-                self.assertIsNone(observe(fill_ms + 30, 4, retreat, fill.quantity))
+                self.assertIsNone(observe(fill_ms + 30, 5, retreat, fill.quantity))
                 self.assertEqual(len(session.account.fills), 2)
                 metrics = robot.protection_ingress_recent(1)
-                self.assertEqual(metrics["recent_samples"], 3)
+                self.assertEqual(metrics["recent_samples"], 5)
                 self.assertEqual(metrics["current_pending"], 0)
                 return
 
@@ -1023,6 +1048,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         applied = []
         processed = []
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
@@ -1096,6 +1122,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         store.get_execution.return_value = object()
 
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
@@ -1208,6 +1235,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         store.get_execution.return_value = object()
 
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._historical_wedge_entry_observer = None
         robot._closed = False
         robot._source_candidate_id = "source"
         robot.account_id = TradingAccountId("simulation:history")
@@ -1524,6 +1552,37 @@ class NativeRobotSandboxTests(unittest.TestCase):
         self.assertEqual(
             len(store.load_executions_for_symbol(account_id, symbol)), 2,
         )
+    def test_box_commit_uses_paper_quote_age_policy_and_releases_pin_on_refusal(self):
+        from terminal.application.robot_breakout_monitor import (
+            DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+        )
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot.account_id = TradingAccountId("simulation:box-age")
+        robot._store = MagicMock()
+        robot._store.get_robot_runtime_state.return_value = SimpleNamespace(
+            version=3, mode="ROBOT_RUNNING", recovery_status="READY",
+        )
+        record = SimpleNamespace(
+            trading_account_id=robot.account_id, candidate_id="box",
+            state_revision=1,
+        )
+        robot._simulation_impulse_instrument = MagicMock(return_value=object())
+        robot._submit_simulation_impulse_intent = MagicMock()
+        observer = MagicMock()
+        observer.pin_box_recent_for_entry.return_value = True
+        with patch(
+            "terminal.application.ikigai_box_first_grid.commit_simulation_box_impulse_entry",
+            return_value=None,
+        ) as commit:
+            self.assertFalse(robot._commit_simulation_impulse(observer, record, 3))
+
+        self.assertEqual(commit.call_count, 1)
+        self.assertEqual(commit.call_args.kwargs["max_book_age_ms"],
+                         DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS)
+        robot._submit_simulation_impulse_intent.assert_not_called()
+        observer.release_box_entry_pin.assert_called_once_with()
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []

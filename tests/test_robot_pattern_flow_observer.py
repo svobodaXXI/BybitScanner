@@ -3902,6 +3902,20 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     dispatch_delay_ms=5001, dispatch_expect_refusal=True)
 
+    def test_wedge_prepared_dispatch_refreshes_unrelated_committed_write(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    unrelated_portfolio_write=True, partial_exit="STOP")
+
+    def test_wedge_prepared_dispatch_refuses_second_stale_version(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_expect_refusal=True, unrelated_portfolio_write=True,
+                                    portfolio_refresh_failure="stale")
+
+    def test_wedge_prepared_dispatch_refuses_expired_refresh(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
+                                    dispatch_expect_refusal=True, unrelated_portfolio_write=True,
+                                    portfolio_refresh_failure="expired")
+
     def test_wedge_prepared_dispatch_unfilled_order_expires_without_late_fill(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True, prepared_dispatch=True,
                                     no_liquidity_expiry=True)
@@ -3953,7 +3967,8 @@ class ObserverTests(unittest.TestCase):
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
                                hs_retire=False, prepared_dispatch=False, stale_portfolio=False,
                                dispatch_delay_ms=0, dispatch_expect_refusal=False,
-                               no_liquidity_expiry=False, partial_exit=None):
+                               no_liquidity_expiry=False, partial_exit=None,
+                               unrelated_portfolio_write=False, portfolio_refresh_failure=None):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -4352,6 +4367,19 @@ class ObserverTests(unittest.TestCase):
                 self.assertTrue(observer.recent_once())
                 if prepared_dispatch:
                     from terminal.application.robot_portfolio import read_native_monitor_selection
+                    if unrelated_portfolio_write:
+                        # Only this disposable test DB owns this unrelated table.
+                        # Establish it BEFORE taking the real portfolio witness.
+                        from contextlib import closing
+                        with closing(__import__("sqlite3").connect(db)) as external, external:
+                            external.execute("CREATE TABLE test_unrelated_write (value INTEGER)")
+                            external.execute("INSERT INTO test_unrelated_write VALUES (1)")
+                        def reservation_state(owner):
+                            return (
+                                owner.store.get_robot_reentry_attempt_index(account, record.candidate_id),
+                                owner.store.get_robot_reentry_attempt_risk(account, record.candidate_id),
+                            )
+                        reservation_before = runtime.call(reservation_state)
                     read_native_monitor_selection(
                         db, (record,), on_prepared=lambda value: setattr(
                             observer, "_prepared_native_portfolio", value))
@@ -4492,6 +4520,14 @@ class ObserverTests(unittest.TestCase):
 
                         def delayed_arm(symbol):
                             result = original_arm(symbol)
+                            if unrelated_portfolio_write:
+                                self.assertTrue(result)
+                                # An unrelated committed write changes SQLite's
+                                # database-wide version, not the candidate or risk.
+                                with closing(__import__("sqlite3").connect(db)) as external, external:
+                                    changed = external.execute(
+                                        "UPDATE test_unrelated_write SET value=2 WHERE value=1")
+                                    self.assertEqual(changed.rowcount, 1)
                             clock[0] += dispatch_delay_ms
                             if dispatch_delay_ms and not dispatch_expect_refusal:
                                 current_book[0] = book("101.5", "102")
@@ -4503,19 +4539,54 @@ class ObserverTests(unittest.TestCase):
 
                         stages = []
                         committed = None
+                        from terminal.application import robot_portfolio
+                        actual_reader = robot_portfolio.read_native_monitor_selection
+                        refreshes = []
+                        refresh_snapshots = []
+                        def refresh(*args, **kwargs):
+                            self.assertFalse(owner.store.is_owned_by_current_thread())
+                            refreshes.append(clock[0])
+                            publish = kwargs["on_prepared"]
+                            def capture(snapshot):
+                                if snapshot is not None:
+                                    refresh_snapshots.append(snapshot)
+                                publish(snapshot)
+                            kwargs["on_prepared"] = capture
+                            selected = actual_reader(*args, **kwargs)
+                            if portfolio_refresh_failure == "stale":
+                                with closing(__import__("sqlite3").connect(db)) as external, external:
+                                    changed = external.execute(
+                                        "UPDATE test_unrelated_write SET value=3 WHERE value=2")
+                                    self.assertEqual(changed.rowcount, 1)
+                            elif portfolio_refresh_failure == "expired":
+                                clock[0] += 5001
+                            else:
+                                clock[0] += 200
+                                current_book[0] = book("101.5", "102")
+                            return selected
                         def dispatch(host, epoch):
                             nonlocal committed
                             committed = owner._dispatch_wedge_impulse_entry(host, epoch)
                             return committed is not None
                         with patch.object(owner, "_arm_robot_entry_coverage", side_effect=delayed_arm), patch.object(
                                 owner, "_release_robot_entry_coverage", side_effect=release), patch.object(
-                                observer, "_native_stage", side_effect=stages.append):
+                                observer, "_native_stage", side_effect=stages.append), patch.object(
+                                robot_portfolio, "read_native_monitor_selection", side_effect=refresh):
                             observer._notify_boundary_owner(dispatch, record, started.version)
+                        self.assertEqual(len(refreshes), 1 if unrelated_portfolio_write else 0)
+                        self.assertEqual(len(refresh_snapshots), len(refreshes))
+                        self.assertTrue(all(item.connection is None for item in refresh_snapshots))
                         if dispatch_expect_refusal:
                             self.assertEqual(stages[:2], ["boundary_owner_notified", "boundary_owner_refused"])
                             self.assertEqual(len(stages), 3)
                             self.assertTrue(stages[2].startswith("boundary_reject_"))
                             self.assertNotEqual(stages[2], "boundary_reject_unproven")
+                            if unrelated_portfolio_write:
+                                reason = ("boundary_reject_commit_prepared_portfolio_stale"
+                                          if portfolio_refresh_failure == "stale"
+                                          else "boundary_reject_dispatch_portfolio_refresh_window")
+                                self.assertEqual(stages[2], reason)
+                                self.assertEqual(runtime.call(reservation_state), reservation_before)
                             self.assertIsNone(committed)
                             self.assertEqual(released, [symbol.value])
                             self.assertIsNone(observer.get_pinned_wedge_recent(record))
@@ -4531,6 +4602,10 @@ class ObserverTests(unittest.TestCase):
                         committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native fixed-direction first-reservation entry refused")
                     intent = committed.robot_state["execution"][intent_key]
+                    if unrelated_portfolio_write:
+                        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+                        self.assertEqual(intent["flow_end_ms"], window[1])
+                        self.assertEqual(intent["expires_at_ms"], window[1] + RECENT_BOX_MAX_AGE_MS)
                     self.assertEqual(committed.robot_state["phase"],
                                      "MIRROR_IMPULSE_ENTRY" if mirror else
                                      "L_SHAPE_IMPULSE_ENTRY" if l_shape else "WEDGE_IMPULSE_ENTRY")

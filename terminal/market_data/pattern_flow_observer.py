@@ -2328,13 +2328,18 @@ class PatternFlowObserver:
             return False
         original, cached = pin
         try:
+            account = self._flow_account.value if wedge else "paper"
+            if account != "paper" and (not account.startswith("simulation:")
+                    or not account.removeprefix("simulation:")):
+                return False
             execution = record.robot_state["execution"]
             intent = execution["head_shoulders_impulse_intent" if head_shoulders else
                                "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             if (original.signal_snapshot.get("pattern") not in patterns
                     or record.status not in {"APPROVED", "OPEN"}
-                    or record.trading_account_id.value != "paper"
+                    or record.trading_account_id.value != account
+                    or original.trading_account_id.value != account
                     or record.candidate_id != original.candidate_id
                     or record.snapshot_sha256 != original.snapshot_sha256
                     or record.signal_snapshot != original.signal_snapshot
@@ -2351,7 +2356,8 @@ class PatternFlowObserver:
                          mirror_impulse_intent_matches_source if mirror else l_shape_impulse_intent_matches_source if l_shape else
                          wedge_impulse_intent_matches_source if wedge else triangle_impulse_intent_matches_source)
             return len(results) == 1 and validator(
-                intent, original, results[0], ready_version=ready_version)
+                intent, original, results[0], ready_version=ready_version,
+                **({"simulation_account": account} if account != "paper" else {}))
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             return False
 

@@ -155,6 +155,36 @@ class NextQuoteWitness:
         }
 
 
+def compare_entry_receipts(fills, quote_result):
+    """Compare actual SIMULATION entry fills with conditional PAPER matching.
+
+    This is execution parity only, not source/dispatch/protection authority.
+    Zero fills is evidence only when the original deadline was observed.
+    """
+    historical = [
+        {"quote_ms": fill.virtual_time_ms, "quantity": str(fill.quantity),
+         "vwap": str(fill.price)}
+        for fill in fills
+    ]
+    status = quote_result["status"]
+    if status == "NO_MATCH_WITHIN_DEADLINE":
+        verdict = "DIVERGENCE" if historical else "CONDITIONAL_NO_FILL_AGREEMENT"
+    elif status != "CONDITIONAL_MATCH":
+        verdict = "UNPROVEN"
+    elif len(historical) != 1:
+        verdict = "DIVERGENCE"
+    else:
+        actual = historical[0]
+        equal = (
+            actual["quote_ms"] == quote_result["quote_ms"]
+            and Decimal(actual["quantity"]) == Decimal(quote_result["quantity"])
+            and Decimal(actual["vwap"]) == Decimal(quote_result["vwap"])
+        )
+        verdict = "CONDITIONAL_FILL_AGREEMENT" if equal else "DIVERGENCE"
+    return {"status": verdict, "simulation_entry_fills": historical,
+            "conditional_paper": quote_result}
+
+
 class _BoundedEntryComplete(Exception):
     """Stop only the isolated archive runner after the original entry deadline."""
 
@@ -252,6 +282,7 @@ def main():
     if not {"--paper-auto", "--quote-owner"}.issubset(argv):
         raise SystemExit("preflight requires --paper-auto and --quote-owner")
     witnesses = []
+    entry_accounts = {}
     captures = []
     original_join = []
     join = observer_module.join_wedge_recent_prints
@@ -300,6 +331,9 @@ def main():
                 raise RuntimeError("archive witness requires SIMULATION account")
             intent = committed.robot_state["execution"]["wedge_impulse_intent"]
             order = robot._store.get_paper_limit(intent["order_id"], robot.account_id)
+            if intent["order_id"] in entry_accounts:
+                raise RuntimeError("duplicate historical entry identity")
+            entry_accounts[intent["order_id"]] = robot.session.account
             if not wedge_owned_order_identity_valid(
                     committed, order, account=robot.account_id):
                 raise RuntimeError("archive durable Wedge order is unproven")
@@ -363,11 +397,23 @@ def main():
             else:
                 if output is not None:
                     raise SystemExit("original entry deadline not observed; no witness written")
-    reports = [w.report() for w in witnesses]
+    reports = []
+    for witness in witnesses:
+        report = witness.report()
+        if witness.additional_wait_ms == 0:
+            order_id = witness.intent["order_id"]
+            fills = tuple(fill for fill in entry_accounts[order_id].fills
+                          if fill.fill_id == order_id + "_fill")
+            report["entry_execution_comparison"] = compare_entry_receipts(
+                fills, report["result"])
+        reports.append(report)
     if output is not None:
         write_bounded_entry_witness(output, captures[0], reports)
     print("PAPER_NEXT_QUOTE_PREFLIGHT", json.dumps(reports, sort_keys=True), flush=True)
     baseline = [r for r in reports if r["additional_wait_ms"] == 0]
+    if any(r["entry_execution_comparison"]["status"] == "DIVERGENCE"
+           for r in baseline):
+        raise SystemExit("SIMULATION/PAPER entry execution divergence; do not infer readiness")
     if not baseline or any(r["result"]["status"] != "CONDITIONAL_MATCH" for r in baseline):
         raise SystemExit("no conditional PAPER next-quote match; do not infer readiness")
     if any(r["paper_crossing_chronology"]["status"] != "STRICT_BOOK_AFTER_LAST_PRINT"

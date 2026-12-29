@@ -220,6 +220,7 @@ class VirtualExchange:
         self._account_quote_closes: dict[str, tuple[str, VirtualFill]] = {}
         # Execution depth remaining after native orders on the original book.
         self._native_l2_residual: tuple[BookState, dict[str, tuple]] | None = None
+        self._historical_quote_entry = None
 
     @property
     def account_quote_protection_enabled(self) -> bool:
@@ -746,16 +747,114 @@ class VirtualExchange:
         self._l2_event_at_ms = submitted_at_ms
         self._l2_event_kind = "SUBMIT"
 
+    def arm_historical_wedge_quote_entry(
+        self, order_id: str, *, expires_at_ms: int, quote_eligible,
+    ) -> None:
+        """Arm one isolated quote-owner entry; external source/owner gate is mandatory.
+
+        Public prints can carry source evidence but cannot settle this LIMIT.
+        A subsequent eligible received book is matched by the PAPER matcher.
+        """
+        if (not self._account_quote_protection
+                or self._historical_quote_entry is not None
+                or self._active_protection is not None
+                or self._pending_protection is None
+                or self._l2_event_kind != "SUBMIT"
+                or not callable(quote_eligible)):
+            raise ValueError("isolated Wedge quote entry requires owner authorization")
+        self.set_historical_entry_expiry(order_id, expires_at_ms=expires_at_ms)
+        self._historical_quote_entry = (order_id, quote_eligible)
+
+    def _match_historical_wedge_quote(self, book: BookState) -> VirtualFill | None:
+        """Match one new original L2 quote with the existing PAPER matcher."""
+        from dataclasses import replace
+        from terminal.domain.models import OrderSide, Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.matching import match_limit_order
+
+        order_id, eligible = self._historical_quote_entry
+        if (self._pending is None or self._pending_protection is None
+                or self._active_protection is not None
+                or self._pending[0].order_id != order_id
+                or self._historical_entry_expiry is None
+                or self._historical_entry_expiry[0] != order_id
+                or self._robot_limits or self._robot_markets or self._robot_stop is not None):
+            raise ValueError("historical quote entry ownership unproven")
+        entry, submitted = self._pending
+        at = book.available_at_ms
+        expires = self._historical_entry_expiry[1]
+        if at > expires:
+            raise ValueError("historical quote entry expiry must precede matching")
+        match = None
+        if at > submitted and eligible(book) is True:
+            normalized = NormalizedOrderBook(
+                symbol=Symbol(book.symbol),
+                bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in book.bids),
+                asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in book.asks),
+                health=BookHealth.READY, received_at_ms=at,
+                available_depth=min(len(book.bids), len(book.asks)),
+                source_sequence=book.sequence, source_update_id=book.update_id,
+                source_event_at_ms=at, source_matching_engine_cts_ms=book.engine_at_ms,
+            )
+            match = match_limit_order(
+                normalized, side=OrderSide[entry.side], limit_price=Price(entry.limit_price),
+                remaining_quantity=Quantity(entry.quantity))
+        if match is None:
+            self._l2_book = book
+            self._l2_event_at_ms = at
+            self._l2_event_kind = "BOOK"
+            self._native_l2_residual = None
+            return None
+        price = match.vwap.value
+        quantity = match.filled_quantity.value
+        protection = self._pending_protection
+        if entry.side == "BUY":
+            valid = protection.stop_price < min(price, book.best_bid[0]) and (
+                protection.take_price > max(price, book.best_bid[0]))
+        else:
+            valid = protection.take_price < min(price, book.best_ask[0]) and (
+                protection.stop_price > max(price, book.best_ask[0]))
+        if not valid:
+            raise ValueError("historical quote entry protection does not straddle execution")
+        residual = {"BUY": book.asks, "SELL": book.bids}
+        residual[entry.side] = self._l2_remaining_levels(
+            residual[entry.side], tuple((f.price.value, f.quantity.value) for f in match.fills))
+        active = replace(protection, entry=replace(entry, quantity=quantity))
+        partial = not match.fully_filled
+        fill = self._l2_receipt(
+            order_id, event_at_ms=at, side=entry.side, quantity=quantity,
+            price=price, fee_rate=self.taker_fee_rate, suffix="_fill")
+        self.account.append(fill)
+        self._active_protection = active
+        self._l2_book = book  # original quote remains the protection event
+        self._l2_event_at_ms = at
+        self._l2_event_kind = "BOOK"
+        self._native_l2_residual = (book, residual)
+        if partial:
+            remainder = replace(entry, quantity=match.remaining_quantity.value)
+            self._pending = (remainder, at)
+            self._pending_protection = replace(protection, entry=remainder)
+        else:
+            self._pending = None
+            self._pending_protection = None
+            self._historical_entry_expiry = None
+            self._historical_quote_entry = None
+        self._events.append(OrderEvent(
+            order_id, "PARTIALLY_FILLED" if partial else "FILLED", at, order_type="LIMIT"))
+        return fill
+
     def match_historical_wedge_submission(
         self, order_id: str,
     ) -> tuple[VirtualFill, OrderEvent] | None:
         from dataclasses import replace
 
         if (self.execution_mode != "HISTORICAL_L2"
+                or self._account_quote_protection
                 or self._pending is None
                 or self._pending_protection is None
                 or self._active_protection is not None
                 or self._l2_event_kind != "SUBMIT"
+                or self._historical_quote_entry is not None
                 or self._l2_book is None):
             raise ValueError("isolated historical Wedge submission required")
         entry, stamp = self._pending
@@ -822,7 +921,7 @@ class VirtualExchange:
                 or self._active_protection is None
                 or self._pending[0].order_id != order_id
                 or self._active_protection.entry.order_id != order_id
-                or self._l2_event_kind != "SUBMIT"
+                or self._l2_event_kind != ("BOOK" if self._historical_quote_entry is not None else "SUBMIT")
                 or cancelled_at_ms != self._l2_event_at_ms
                 or cancelled_at_ms != self._pending[1]
                 or not self._events
@@ -831,6 +930,9 @@ class VirtualExchange:
             raise ValueError("historical Wedge remainder identity or chronology unproven")
         self._pending = None
         self._pending_protection = None
+        if self._historical_quote_entry is not None:
+            self._historical_quote_entry = None
+            self._historical_entry_expiry = None
         self._events.append(OrderEvent(
             order_id, "CANCELLED", cancelled_at_ms, order_type="LIMIT",
         ))
@@ -1025,7 +1127,7 @@ class VirtualExchange:
             if (len(books) != 1 or self._l2_pending_stop is not None
                     or self._l2_pending_native_stop is not None):
                 raise ValueError("quote protection requires per-book owner delivery")
-            if self._pending is None:
+            if self._pending is None or self._historical_quote_entry is not None:
                 self.on_historical_book(books[0])
                 return
             # Legacy resting LIMITs can still trade through; retain the
@@ -1662,14 +1764,18 @@ class VirtualExchange:
         order_id, expires = fence
         if self._pending is None:
             self._historical_entry_expiry = None
+            self._historical_quote_entry = None
             return
         if self._pending[0].order_id != order_id:
             raise ValueError("historical entry expiry ownership mismatch")
         if event_ms <= expires:
             return
+        if self._historical_quote_entry is not None and self._active_protection is not None:
+            raise ValueError("historical partial entry must be reconciled before expiry")
         self._pending = None
         self._pending_protection = None
         self._historical_entry_expiry = None
+        self._historical_quote_entry = None
         self._events.append(OrderEvent(
             order_id, "CANCELLED", event_ms, order_type="LIMIT",
         ))
@@ -1694,6 +1800,8 @@ class VirtualExchange:
             if position:
                 raise ValueError("quote protection requires ordered concurrent venue work")
         self._expire_historical_entry(book.available_at_ms)
+        if self._historical_quote_entry is not None:
+            return self._match_historical_wedge_quote(book)
         if (self._robot_limits or self._robot_markets or self._robot_stop is not None
                 or self._l2_pending_native_stop is not None):
             if self._l2_pending_native_stop is not None:
@@ -1793,6 +1901,12 @@ class VirtualExchange:
             return self.on_historical_trade(trades[0])
         self._require_l2_event(stamp, kind="TRADE", submission_trades=trades)
         self._expire_historical_entry(stamp)
+        if self._historical_quote_entry is not None:
+            if self._active_protection is not None:
+                raise ValueError("historical partial entry must be reconciled before further events")
+            self._l2_event_at_ms = stamp
+            self._l2_event_kind = "TRADE"
+            return None
         if self._account_quote_protection and (
             self._active_protection is not None or self._robot_stop is not None
             or self._robot_limits or self._robot_markets
@@ -1909,6 +2023,12 @@ class VirtualExchange:
             raise ValueError("original same-symbol taker execution required")
         self._require_l2_event(trade.event_ms, kind="TRADE", submission_trades=(trade,))
         self._expire_historical_entry(trade.event_ms)
+        if self._historical_quote_entry is not None:
+            if self._active_protection is not None:
+                raise ValueError("historical partial entry must be reconciled before further events")
+            self._l2_event_at_ms = trade.event_ms
+            self._l2_event_kind = "TRADE"
+            return None
         if self._account_quote_protection and (
             self._active_protection is not None or self._robot_stop is not None
             or self._robot_limits or self._robot_markets

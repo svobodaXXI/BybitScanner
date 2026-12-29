@@ -1950,6 +1950,7 @@ class PaperRuntime:
         symbol = record.symbol.value
         armed = dispatch_started = False
         result = None
+        refreshed_portfolio = None
         try:
             receipt = get_receipt(record)
             if receipt is None:
@@ -2009,38 +2010,76 @@ class PaperRuntime:
             if prepared_portfolio is None:
                 return _box_reject(rejection, "DISPATCH_PORTFOLIO_UNAVAILABLE")
 
-            def dispatch(operation):
+            def dispatch(operation, portfolio):
                 def invoke(owner):
-                    with prepared_portfolio.bind(owner.store):
+                    with portfolio.bind(owner.store):
                         return operation(owner)
                 return self._dispatch_robot_command(invoke)
 
-            dispatch_started = True
             if head_shoulders:
-                result = dispatch(
-                    lambda owner: owner._robot_commit_head_shoulders_impulse_entry(
+                def operation(owner):
+                    return owner._robot_commit_head_shoulders_impulse_entry(
                         record, ready_epoch, marks, instrument, hs_candles=hs_candles,
-                        rejection=rejection))
+                        rejection=rejection)
             elif mirror:
-                result = dispatch(
-                    lambda owner: owner._robot_commit_mirror_impulse_entry(
+                def operation(owner):
+                    return owner._robot_commit_mirror_impulse_entry(
                         record, ready_epoch, marks, instrument, prepared_campaign=prepared,
-                        rejection=rejection))
+                        rejection=rejection)
             else:
-                result = dispatch(
-                    lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
-                                   owner._robot_commit_wedge_impulse_entry if wedge
-                                   else owner._robot_commit_triangle_impulse_entry)(
-                        record, ready_epoch, marks, instrument, rejection=rejection))
-            dispatch_started = False
-            return result
+                def operation(owner):
+                    return (owner._robot_commit_l_shape_impulse_entry if l_shape else
+                            owner._robot_commit_wedge_impulse_entry if wedge
+                            else owner._robot_commit_triangle_impulse_entry)(
+                        record, ready_epoch, marks, instrument, rejection=rejection)
+
+            def refresh_window_current():
+                return (int(time.time() * 1000) <= deadline
+                        and get_receipt(record) == receipt
+                        and self._box_impulse_coverage_ready(symbol) is True
+                        and self._shadow_protection_health() is True)
+
+            for attempt in range(2):
+                dispatch_started = True
+                result = dispatch(operation, prepared_portfolio)
+                dispatch_started = False
+                # No retry of a real risk refusal or uncertain dispatch. Only
+                # the completed, pre-mutation version refusal permits a retry.
+                if (result is not None or attempt
+                        or rejection != ["COMMIT_PREPARED_PORTFOLIO_STALE"]):
+                    return result
+                rejection.clear()
+                if not refresh_window_current():
+                    return _box_reject(rejection, "DISPATCH_PORTFOLIO_REFRESH_WINDOW")
+                from terminal.application.robot_portfolio import read_native_monitor_selection
+
+                def retain_refresh(snapshot):
+                    nonlocal refreshed_portfolio
+                    refreshed_portfolio = snapshot
+
+                # Reuse the canonical off-owner reader; this private witness
+                # is never published as the observer's selection cache.
+                selected = read_native_monitor_selection(
+                    self.store.path, (record,), on_prepared=retain_refresh)
+                if refreshed_portfolio is None or record.candidate_id not in selected:
+                    return _box_reject(rejection, "DISPATCH_PORTFOLIO_REFRESH_UNAVAILABLE")
+                if not refresh_window_current():
+                    return _box_reject(rejection, "DISPATCH_PORTFOLIO_REFRESH_WINDOW")
+                marks = self._prepare_autopilot_daily_marks()
+                if not refresh_window_current():
+                    return _box_reject(rejection, "DISPATCH_PORTFOLIO_REFRESH_WINDOW")
+                prepared_portfolio = refreshed_portfolio
         finally:
-            if result is None and not dispatch_started:
-                release_pin()
-                if armed:
-                    self._release_robot_entry_coverage(symbol)
-            # Keep committed/uncertain ownership and its original deadline.
-            # Coverage resync adopts the durable order or retires an orphan arm.
+            try:
+                if result is None and not dispatch_started:
+                    release_pin()
+                    if armed:
+                        self._release_robot_entry_coverage(symbol)
+                # Keep committed/uncertain ownership and its original deadline.
+                # Coverage resync adopts the durable order or retires an orphan arm.
+            finally:
+                if refreshed_portfolio is not None:
+                    refreshed_portfolio.close()
 
     def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument, *, rejection=None):
         return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=False, rejection=rejection)
