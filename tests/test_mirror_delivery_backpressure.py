@@ -10,6 +10,7 @@ from mirror_levels.levels import LevelRegistry, horizontal_level, SOURCE_SWING_Z
 
 
 def test_gateway_photo_failure_cools_down_without_losing_pending(monkeypatch):
+    monkeypatch.setenv(mirror.ENV_FLAG, "1")
     import notification
     import telegram_bot
     import mirror_event_chart
@@ -85,6 +86,7 @@ def test_gateway_photo_failure_cools_down_without_losing_pending(monkeypatch):
 
 
 def test_legacy_pending_mirror_does_not_send_text_or_claim_success(monkeypatch):
+    monkeypatch.setenv(mirror.ENV_FLAG, "1")
     import notification
 
     config = SimpleNamespace(TELEGRAM_ENABLED=True, TELEGRAM_TOKEN="test")
@@ -120,6 +122,7 @@ def test_legacy_pending_mirror_does_not_send_text_or_claim_success(monkeypatch):
 
 def test_mirror_owner_card_without_frozen_geometry_never_links_to_live_editor(monkeypatch):
     """MIRROR PNG delivery can be valid when exact Editor geometry is not."""
+    monkeypatch.setenv(mirror.ENV_FLAG, "1")
     import notification
     import telegram_bot
     import mirror_event_chart
