@@ -4016,7 +4016,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         # be loaded/deserialized by the live fill callback's selection.
         historical = []
         for i in range(32):
-            old = self._create_candidate(f"old-terminal-{i}")
+            old = self._create_candidate(f"old-terminal-{i}", reference_price=101.0 + i)
             historical.append(self.store.save_robot_candidate_state(
                 old.candidate_id, status="INVALIDATED", robot_state={},
                 expected_revision=old.state_revision, updated_at_ms=self.clock(),
