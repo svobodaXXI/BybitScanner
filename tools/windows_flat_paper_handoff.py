@@ -19,12 +19,12 @@ import time
 
 from terminal.domain.models import TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore, SCHEMA_VERSION
-from tools.flat_paper_recovery_transition import _assert, _frozen_snapshot, get_snapshots
+from tools.flat_paper_recovery_transition import _assert, _frozen_snapshot, get_snapshots, PAPER_HTTP
 from tools.flat_paper_recovery_gate import FlatRecoveryBlocked
 from tools.legacy_runtime_process import (
     BACKEND, ProcessInfo, _query_listener_chain, select_legacy_chain,
 )
-from tools.runtime_intent import expected_database_identity
+from tools.runtime_intent import expected_database_identity, http_get
 from tools.stop_robot_runtime import _assert_legacy_paper_quiescence
 
 PAPER = TradingAccountId("paper")
@@ -149,10 +149,17 @@ def _pin_owner(owner: Owner):
         yield tuple(pins)
 
 
+def _get_windows_snapshots():
+    response = http_get(PAPER_HTTP + "/api/robot/state", 5)
+    _assert(response.status == 200, "robot_api_unavailable")
+    robot = response.json()
+    return dict(get_snapshots(), robot=robot)
+
+
 def _validate_snapshots(snapshots, identity, instance, build):
     health = snapshots["backend"]
     _assert(all(isinstance(snapshots[key], dict) and snapshots[key].get("ok") is True
-                for key in ("backend", "scanner", "autopilot", "protection")),
+                for key in ("backend", "scanner", "autopilot", "protection", "robot")),
             "api_evidence_unproven")
     _assert(health.get("component") == "paper_backend" and health.get("mode") == "paper"
             and health.get("paper_live_safe") is True
@@ -164,6 +171,15 @@ def _validate_snapshots(snapshots, identity, instance, build):
             "scanner_worker_not_proven_stopped")
     _assert(snapshots["autopilot"].get("mode") == "OFF",
             "autopilot_not_off")
+    _assert(snapshots["robot"].get("mode") == "ROBOT_STOPPED"
+            and snapshots["robot"].get("recovery_status") == "ROBOT_STOPPED",
+            "robot_not_fully_stopped")
+    for key in ("robot", "scanner", "autopilot"):
+        state = snapshots[key]
+        _assert(state.get("trading_account_id") == {"value": "paper"}
+                and type(state.get("version")) is int and state["version"] > 0
+                and type(state.get("updated_at_ms")) is int and state["updated_at_ms"] >= 0,
+                "runtime_epoch_unproven")
     protection = snapshots["protection"]
     _assert(protection.get("healthy") is True
             and protection.get("covered_symbols") == []
@@ -172,7 +188,7 @@ def _validate_snapshots(snapshots, identity, instance, build):
             and protection.get("unhealthy_symbols") == {}, "protection_not_quiescent")
 
 
-def _prove_recoverable_copy(path, held, deadline):
+def _prove_recoverable_copy(path, held, deadline, snapshots):
     """Reuse the actual owner repair on an ephemeral SQLite backup, never source."""
     opened = [row[2] for row in held.execute("PRAGMA database_list") if row[1] == "main"]
     _assert(held.in_transaction and held.execute("PRAGMA query_only").fetchone()[0] == 1
@@ -202,6 +218,18 @@ def _prove_recoverable_copy(path, held, deadline):
         # current schema. Reuse SQLiteStore's owner methods without open().
         SQLiteStore._validate_required_tables(copy, version=SCHEMA_VERSION)
         store = SQLiteStore(copy, Path(":memory:"), 3000)
+        # The stopped API epoch must be the same epoch held durably, not
+        # a STOP → START → STOP sequence between observation and reservation.
+        for key, state in (
+            ("robot", store.get_robot_runtime_state(PAPER)),
+            ("scanner", store.get_scanner_runtime_state(PAPER)),
+            ("autopilot", store.get_robot_autopilot_state(PAPER)),
+        ):
+            observed = snapshots[key]
+            _assert(state is not None and
+                    (state.mode, state.version, state.updated_at_ms) ==
+                    (observed["mode"], observed["version"], observed["updated_at_ms"]),
+                    "runtime_epoch_changed_before_barrier")
         _assert(store.paper_shutdown_blocker(PAPER) == BLOCKER, "not_legacy_flat_blocker")
         journal = store.load_executions()
         before = [dict(row) for row in copy.execute(
@@ -247,13 +275,14 @@ def _handoff(*, root, path, expected_identity, expected_pid, expected_start,
     with pin_owner(owner) as pins:
         _assert(len(pins) == len(owner.chain), "process_chain_pins_missing")
         # All HTTP queries before the SQLite writer barrier.
-        _validate_snapshots(snapshots(), expected_identity, expected_instance, expected_build)
+        observed = snapshots()
+        _validate_snapshots(observed, expected_identity, expected_instance, expected_build)
         _assert(resolve(root) == owner and all(not p.exited() for p in pins),
                 "backend_owner_changed_before_barrier")
         deadline = time.monotonic() + PROOF_SECONDS
         with _frozen_snapshot(path) as held:
             _assert(os.path.samestat(initial_file, path.stat()), "source_database_replaced")
-            recovered = _prove_recoverable_copy(path, held, deadline)
+            recovered = _prove_recoverable_copy(path, held, deadline, observed)
             _assert(resolve(root) == owner and all(not p.exited() for p in pins)
                     and os.path.samestat(initial_file, path.stat())
                     and time.monotonic() < deadline, "owner_or_database_changed_during_proof")
@@ -278,10 +307,12 @@ def _handoff(*, root, path, expected_identity, expected_pid, expected_start,
             return "EXACT_OWNER_EXIT_OBSERVED", recovered
 
 
-def execute_windows_handoff(**kwargs):
+def execute_windows_handoff(*, exclusive_maintenance=False, **kwargs):
     _assert(os.name == "nt", "windows_handoff_unavailable")
+    _assert(not kwargs.get("execute") or exclusive_maintenance is True,
+            "exclusive_maintenance_not_confirmed")
     return _handoff(**kwargs, resolve=_resolve_owner, pin_owner=_pin_owner,
-                    snapshots=get_snapshots, inventory=_strict_inventory)
+                    snapshots=_get_windows_snapshots, inventory=_strict_inventory)
 
 
 def main(argv=None):
@@ -310,7 +341,7 @@ def main(argv=None):
             expected_pid=args.expected_pid, expected_start=args.expected_start_filetime,
             expected_instance=args.expected_instance,
             expected_build="" if args.legacy_unversioned else args.expected_build_sha,
-            execute=args.execute,
+            execute=args.execute, exclusive_maintenance=args.exclusive_maintenance,
         )
     except Exception as exc:
         print(f"BLOCKED_OR_UNKNOWN: {type(exc).__name__}: {exc}; do not retry or deploy")
