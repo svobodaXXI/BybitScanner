@@ -36,6 +36,11 @@ from notification import (
 )
 
 
+# Owner pause 2026-12-30 (#1077): do not discover or publish either H&S family.
+# Retain geometry, historical records and existing Robot lifecycle untouched.
+HEAD_SHOULDERS_OBSERVATION_ENABLED = False
+
+
 def build_scan_started_message(
     mode,
     min_score,
@@ -177,8 +182,10 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
     head_shoulders_sent_count = 0
     error_count = 0
 
-    from head_shoulders_scanner import HeadShouldersScan
-    head_shoulders_scan = HeadShouldersScan(test_mode=config.TELEGRAM_TEST_MODE)
+    head_shoulders_scan = None
+    if HEAD_SHOULDERS_OBSERVATION_ENABLED:
+        from head_shoulders_scanner import HeadShouldersScan
+        head_shoulders_scan = HeadShouldersScan(test_mode=config.TELEGRAM_TEST_MODE)
 
     symbols = get_symbols()
 
@@ -284,7 +291,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, timeframe, status="INTERRUPTED",
                                 log=False, notify=False)
-                head_shoulders_scan.flush()
+                if head_shoulders_scan is not None:
+                    head_shoulders_scan.flush()
                 print("[SCANNER] current pass stopped by owner")
                 return
             horn = l_shape = None
@@ -323,7 +331,7 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
 
                 # Independent H&S on the same fetched M5 candles. No Wedge
                 # result, new REST request or candle-derived entry is required.
-                if analysis_result.get("data") is not None:
+                if head_shoulders_scan is not None and analysis_result.get("data") is not None:
                     try:
                         found, sent = head_shoulders_scan.process(
                             symbol, analysis_result["data"], timeframe=timeframe,
@@ -622,7 +630,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, "5", status="INTERRUPTED",
                                 log=False, notify=False)
-                head_shoulders_scan.flush()
+                if head_shoulders_scan is not None:
+                    head_shoulders_scan.flush()
                 print("[SCANNER] current pass stopped by owner")
                 return
             found, sent, failed = observe_mirror_symbol(symbol, mirror_inputs)
@@ -635,7 +644,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
         report_progress(position, symbol, "5",
                         status="COMPLETE" if position == len(symbols) else "RUNNING")
 
-    head_shoulders_scan.flush()
+    if head_shoulders_scan is not None:
+        head_shoulders_scan.flush()
 
     if not symbols:
         report_progress(0, "", "", status="COMPLETE", log=False, notify=False)
