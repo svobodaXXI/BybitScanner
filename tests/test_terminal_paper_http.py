@@ -2641,6 +2641,45 @@ def test_disconnect_barrier_cannot_refence_after_durable_ready_recovery():
             runtime.close()
 
 
+def test_robot_protection_coverage_manager_reads_native_roles_once_per_resync():
+    from terminal.runtime.paper_runtime import PaperRuntime
+
+    class NativeCoverageRuntime(_FakeCoverageRuntime):
+        # Same exact native relationship: symbols are the keys of roles.
+        robot_protection_coverage_symbols = PaperRuntime.robot_protection_coverage_symbols
+
+        def __init__(self):
+            super().__init__()
+            self.roles = {"BTCUSDT": "EXPOSURE", "ETHUSDT": "ENTRY_PENDING"}
+            self.role_reads = 0
+
+        def robot_protection_coverage_roles(self):
+            self.role_reads += 1
+            return dict(self.roles)
+
+    runtime = NativeCoverageRuntime()
+    hub = MarketDataHub(
+        _CoverageRegistry(["BTCUSDT", "ETHUSDT"]), _coverage_context,
+        connection_factory=lambda *args, **kwargs: None,
+    )
+    manager = RobotProtectionCoverageManager(hub, runtime, resync_interval_s=60)
+    try:
+        manager.resync()
+        assert runtime.role_reads == 1
+        assert manager.health()["coverage_roles"] == runtime.roles
+        assert hub.has_context("BTCUSDT")
+        assert hub.has_context("ETHUSDT")
+
+        runtime.roles = {"ETHUSDT": "OBLIGATION"}
+        manager.resync()
+        assert runtime.role_reads == 2
+        assert manager.health()["coverage_roles"] == runtime.roles
+        assert not hub.has_context("BTCUSDT")
+        assert hub.has_context("ETHUSDT")
+    finally:
+        manager.close()
+
+
 def test_robot_protection_coverage_manager_subscribes_and_forwards_updates():
     hub = MarketDataHub(
         _CoverageRegistry(["BTCUSDT"]), _coverage_context,

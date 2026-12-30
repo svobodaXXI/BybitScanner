@@ -1737,17 +1737,16 @@ class ShutdownArmRetirementTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 f = ShutdownArmFixture()
                 if failure == "read":
-                    reads = 0
-                    def symbols():
-                        nonlocal reads
-                        reads += 1
-                        if reads > 1:
-                            raise RuntimeError("resync unavailable")
-                        return ()
-                    f.owner.robot_protection_coverage_symbols = symbols
+                    # Retire's symbol proof succeeds; strict resync's canonical
+                    # role projection fails. It must not report quiescence.
+                    f.owner.robot_protection_coverage_roles = mock.Mock(
+                        side_effect=RuntimeError("resync unavailable"),
+                    )
                 else:
                     f.hub.discard.side_effect = RuntimeError("unsubscribe unavailable")
                 result = f.runtime.orchestrator().run("all")
+                if failure == "read":
+                    f.owner.robot_protection_coverage_roles.assert_called_once_with()
                 self.assertFalse(result.ok)
                 self.assertEqual(f.runtime.calls, ["scanner:stop", "protection:retire-entry-arms"])
                 self.assertTrue(f.manager.health()["covered_symbols"])

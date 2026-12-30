@@ -2517,12 +2517,14 @@ class RobotProtectionCoverageManager:
             self._retire_orphan_entry_arms()
 
         def _coverage_state(runtime):
-            symbols = runtime.robot_protection_coverage_symbols()
-            roles = (
-                runtime.robot_protection_coverage_roles()
-                if hasattr(runtime, "robot_protection_coverage_roles")
-                else {symbol: "UNKNOWN" for symbol in symbols}
-            )
+            # The native runtime's symbols are exactly the keys of its roles.
+            # Read the durable coverage projection once on the serialized owner.
+            if hasattr(runtime, "robot_protection_coverage_roles"):
+                roles = runtime.robot_protection_coverage_roles()
+                symbols = tuple(roles)
+            else:
+                symbols = runtime.robot_protection_coverage_symbols()
+                roles = {symbol: "UNKNOWN" for symbol in symbols}
             durable_loss = (
                 runtime.robot_protection_continuity_loss()
                 if hasattr(runtime, "robot_protection_continuity_loss")
