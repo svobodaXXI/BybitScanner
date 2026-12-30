@@ -2501,6 +2501,68 @@ def test_robot_protection_coverage_manager_retains_released_arm_until_canonical_
             manager.close()
 
 
+def test_overflow_fence_survives_retirement_of_pre_limit_arm():
+    """AVAAIUSDT fence-377: released entry arm must not orphan a durable fence."""
+    from tests.test_continuity_recovery_candidate_snapshot import (
+        ACCOUNT, _book, _runtime,
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        runtime = SerializedPaperRuntime(lambda: _runtime(temp))
+        hub = MarketDataHub(
+            _CoverageRegistry(["AAVEUSDT"]), _coverage_context,
+            connection_factory=lambda *args, **kwargs: None,
+        )
+        manager = RobotProtectionCoverageManager(hub, runtime, resync_interval_s=60)
+
+        def state():
+            return runtime.call(lambda owner: owner.store.get_robot_runtime_state(ACCOUNT))
+
+        try:
+            assert manager.arm_entry_coverage("AAVEUSDT")
+            context = hub.get("AAVEUSDT")
+            original_enqueue = runtime.enqueue
+
+            def saturated(*_args, **_kwargs):
+                raise ProtectionIngressOverflow("synthetic saturation")
+
+            runtime.enqueue = saturated
+            try:
+                _apply_book_snapshot(context.public_orderbook, bid="100", ask="101", update_id=1)
+            finally:
+                runtime.enqueue = original_enqueue
+
+            fenced = state()
+            assert fenced.recovery_status == "RECONCILIATION_REQUIRED"
+            assert fenced.reason == "ROBOT_PROTECTION_COVERAGE_LOST symbol=AAVEUSDT reason=ingress_overflow"
+
+            # Failed pre-LIMIT caller releases its temporary subscription.
+            # No durable order or position exists, but the fence still needs
+            # authoritative recovery, not a cosmetic healthy flag.
+            manager.release_entry_coverage("AAVEUSDT")
+            manager._load_authoritative_recovery_snapshot = lambda *_: None
+            manager.resync()
+            assert hub.has_context("AAVEUSDT")
+            assert manager.health()["unhealthy_symbols"] == {"AAVEUSDT": "ingress_overflow"}
+            assert state().version == fenced.version
+            assert not manager.is_healthy()
+
+            manager._load_authoritative_recovery_snapshot = (
+                lambda *_: ("AAVEUSDT:rest-recovery:1:1", _book("AAVEUSDT"))
+            )
+            manager.resync()
+            assert state().recovery_status == "READY"
+            assert manager.is_healthy()
+            manager.resync()
+            assert not hub.has_context("AAVEUSDT")
+            assert runtime.call(
+                lambda owner: owner.store.load_robot_trades_with_events_since(ACCOUNT, 0)
+            ) == ()
+        finally:
+            manager.close()
+            runtime.close()
+
+
 def test_disconnect_barrier_cannot_refence_after_durable_ready_recovery():
     """The disconnect publication and its ordered barrier must be atomic.
 
