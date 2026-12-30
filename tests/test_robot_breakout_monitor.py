@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from itertools import chain, repeat
 import os
 from decimal import Decimal
 import io
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import robot_l_shape
 import robot_protection
@@ -1182,15 +1183,22 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         )
         self.assertEqual(self.store.robot_account_quarantines(ACCOUNT_ID), {})
 
+    def _stale_authoritative_fill_read(self, stale):
+        # Only the initial callback snapshot is stale. Subsequent ownership
+        # proofs must use the real, current indexed active-candidate query.
+        return patch.object(
+            self.store, "load_active_robot_candidates_for_symbol",
+            wraps=self.store.load_active_robot_candidates_for_symbol,
+            side_effect=chain(((stale,),), repeat(DEFAULT)),
+        )
+
     def test_stale_fill_callback_after_settled_stop_keeps_peer_ready(self):
         """True late Wedge OPEN attestation has no matching OPEN trade after STOP."""
         stale, trade_id, obligation = self._prove_real_closed_wedge_stop_for_stale_fill()
         peer = self._create_candidate("peer-b", symbol="OTHERUSDT")
         old_trade = self.store.get_robot_trade(trade_id)
         old_obligation = self.store.get_paper_protection_obligation(obligation.obligation_id)
-        with patch.object(
-            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
-        ):
+        with self._stale_authoritative_fill_read(stale):
             self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ())
         self.assertEqual(
             self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
@@ -1215,9 +1223,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             side=OrderSide.BUY, price=Decimal("80"), quantity=Decimal("1"),
             created_at_ms=7000,
         )
-        with patch.object(
-            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
-        ):
+        with self._stale_authoritative_fill_read(stale):
             self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ())
         self.assertEqual(
             self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
@@ -1230,9 +1236,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
     def test_stale_fill_callback_does_not_mask_unrelated_runtime_error(self):
         """A generic exception still fences, even with a perfectly settled STOP."""
         stale, _, _ = self._prove_real_closed_wedge_stop_for_stale_fill()
-        with patch.object(
-            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
-        ), patch.object(
+        with self._stale_authoritative_fill_read(stale), patch.object(
             self.monitor, "_refresh_open_trade_entry_attestation",
             side_effect=RuntimeError("shared ledger failure"),
         ):
@@ -4008,9 +4012,28 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.executor.fill_resting_limit(
             order_id, SYMBOL, OrderSide.BUY, Decimal("0.6"), Decimal("81"),
         )
+        # Inert historical ideas remain in the durable ledger but must not
+        # be loaded/deserialized by the live fill callback's selection.
+        historical = []
+        for i in range(32):
+            old = self._create_candidate(f"old-terminal-{i}")
+            historical.append(self.store.save_robot_candidate_state(
+                old.candidate_id, status="INVALIDATED", robot_state={},
+                expected_revision=old.state_revision, updated_at_ms=self.clock(),
+            ))
         feed_calls_before = len(self.feed.calls)
-
-        advanced = self.monitor.process_authoritative_fill(SYMBOL)
+        with patch.object(
+            self.store, "load_robot_candidates_for_symbol",
+            wraps=self.store.load_robot_candidates_for_symbol,
+        ) as history, patch.object(
+            self.store, "load_active_robot_candidates_for_symbol",
+            wraps=self.store.load_active_robot_candidates_for_symbol,
+        ) as active:
+            advanced = self.monitor.process_authoritative_fill(SYMBOL)
+        history.assert_not_called()
+        active.assert_any_call(ACCOUNT_ID, Symbol(SYMBOL))
+        self.assertEqual([self.store.get_robot_candidate(old.candidate_id)
+                          for old in historical], historical)
 
         self.assertEqual(advanced, ("candidate-1",))
         self.assertEqual(len(self.feed.calls), feed_calls_before)
