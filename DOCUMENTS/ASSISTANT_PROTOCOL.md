@@ -671,6 +671,21 @@ Terminal commands are acceptable only for bounded diagnosis or a one-time repair
 desktop path itself is broken or its local target must be established. Such diagnosis is
 not a replacement owner workflow.
 
+### Verified owner controls — no invented UI (2026-12-30)
+
+Owner-confirmed Telegram Menu commands: `/robot` (Робот), `/robot_start`
+(Запустить робота), `/all` (Запустить всё), `/scanner` (state-aware Scanner
+control). The desktop `Запуск робота.lnk` remains the canonical PC launch surface.
+Robot runtime start and PAPER_AUTO activation are distinct operations. The owner
+explicitly reports that there is no PAPER_AUTO button in the Telegram menu.
+Do not instruct the owner to press such a button or infer any UI control from
+an API endpoint, enum, or historical chat. Before recommending a control, verify
+its actual current UI registration and handler, or use an owner-confirmed control
+for its proven purpose. For authorized PAPER_AUTO restoration, trace the existing
+owner-authorized API/control path and preserve confirmation, readiness and all
+trading gates; do not restart the runtime merely to change Autopilot mode.
+This rule creates no new UI, trading permission or runtime mutation authority.
+
 ### Unified Signal / Robot integration — HARD UX CONTRACT (OWNER RULE 2026-09-27)
 
 The owner operates all Scanner patterns through one Telegram/Robot product surface.
