@@ -2501,7 +2501,7 @@ def test_robot_protection_coverage_manager_retains_released_arm_until_canonical_
             manager.close()
 
 
-def test_overflow_fence_survives_retirement_of_pre_limit_arm():
+def test_robot_protection_coverage_manager_overflow_fence_survives_retirement_of_pre_limit_arm():
     """AVAAIUSDT fence-377: released entry arm must not orphan a durable fence."""
     from tests.test_continuity_recovery_candidate_snapshot import (
         ACCOUNT, _book, _runtime,
