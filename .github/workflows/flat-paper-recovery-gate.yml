@@ -4,6 +4,9 @@ on:
     paths:
       - 'tools/flat_paper_recovery_gate.py'
       - 'tools/flat_paper_recovery_transition.py'
+      - 'tools/windows_flat_paper_handoff.py'
+      - 'tests/test_windows_flat_paper_handoff.py'
+      - 'tests/test_legacy_flat_paper_recovery.py'
       - 'tools/jasmy_flat_handoff_proof.py'
       - 'tools/paper_two_orphan_proof.py'
       - 'tests/test_flat_paper_recovery_gate.py'
@@ -31,3 +34,19 @@ jobs:
         run: python -m py_compile tools/flat_paper_recovery_gate.py tools/flat_paper_recovery_transition.py tools/jasmy_flat_handoff_proof.py tools/paper_two_orphan_proof.py tests/test_paper_two_orphan_proof.py tests/test_jasmy_flat_handoff_proof.py tests/test_flat_paper_recovery_gate.py tests/test_flat_paper_recovery_transition.py
       - name: Run fail-closed synthetic tests
         run: python -m unittest -v tests.test_flat_paper_recovery_gate tests.test_flat_paper_recovery_transition tests.test_jasmy_flat_handoff_proof tests.test_paper_two_orphan_proof
+
+  windows-legacy-flat-handoff:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing runtime import dependencies
+        run: >-
+          python -m pip install pytest requests==2.34.2 PySocks==1.7.1
+          websocket-client==1.9.0 pandas==3.0.5 numpy==2.5.1
+          matplotlib==3.11.1 mplfinance==0.12.10b0 six==1.17.0
+      - name: Run isolated store and exact Windows process regressions
+        run: python -m pytest -q tests/test_legacy_flat_paper_recovery.py tests/test_windows_flat_paper_handoff.py
