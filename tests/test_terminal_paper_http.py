@@ -3849,3 +3849,97 @@ def test_runtime_shutdown_seals_only_on_complete_evidence(outcome):
             assert ended.wait(3)
     finally:
         server.server_close()
+
+
+@pytest.mark.parametrize("case", ("converged", "still_blocked", "worker", "coverage", "robot", "identity"))
+def test_runtime_shutdown_legacy_flat_recovery(case):
+    """Repair must be behind all real route guards; its return is not proof."""
+    from contextlib import nullcontext
+
+    blocker = "paper_position_not_flat_and_synced"
+
+    class Owner:
+        def __init__(self):
+            self.repaired = 0
+            self.reads = 0
+
+        def live_limit_acceptance_diagnostics(self):
+            return {"database_identity": "wrong" if case == "identity" else "synthetic-paper-db"}
+
+        def robot_runtime_state(self):
+            return SimpleNamespace(
+                mode="ROBOT_RUNNING" if case == "robot" else "ROBOT_STOPPED",
+                recovery_status="ROBOT_STOPPED",
+            )
+
+        def scanner_status(self):
+            return SimpleNamespace(mode="SCANNER_STOPPED")
+
+        def scanner_worker_quiescent(self):
+            return case != "worker"
+
+        def paper_shutdown_blocker(self):
+            self.reads += 1
+            if self.repaired and case == "converged":
+                return None
+            return blocker
+
+        def reconcile_legacy_flat_paper_positions(self):
+            self.repaired += 1
+            return ("BTCUSDT",)
+
+    class Runtime:
+        def __init__(self):
+            self.owner = Owner()
+            self.seals = 0
+
+        def call(self, callback):
+            return callback(self.owner)
+
+        def seal_shutdown(self):
+            self.seals += 1
+
+    class Coverage:
+        def shutdown_idle_guard(self):
+            return nullcontext()
+
+        def health(self):
+            return {"healthy": case != "coverage", "covered_symbols": (),
+                    "armed_symbols": (), "coverage_roles": {}, "unhealthy_symbols": {}}
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.runtime = Runtime()
+    server.robot_protection_coverage = Coverage()
+    ended = threading.Event()
+    server.shutdown = ended.set
+    response = {}
+
+    def post():
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/runtime/shutdown",
+            data=b'{"database_identity":"synthetic-paper-db"}',
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request) as answer:
+                response["status"] = answer.status
+        except urllib.error.HTTPError as error:
+            response["status"] = error.code
+
+    client = threading.Thread(target=post)
+    client.start()
+    try:
+        server.handle_request()
+        client.join(timeout=5)
+        assert not client.is_alive()
+        owner = server.runtime.owner
+        attempted = case in ("converged", "still_blocked")
+        assert owner.repaired == int(attempted)
+        assert owner.reads == (0 if case == "identity" else 2 if attempted else 1)
+        assert server.runtime.seals == int(case == "converged")
+        if case == "converged":
+            assert response["status"] == 200 and ended.wait(3)
+        else:
+            assert response["status"] == 409 and not ended.is_set()
+    finally:
+        server.server_close()
