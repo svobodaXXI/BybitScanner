@@ -885,7 +885,9 @@ class RobotBreakoutMonitor:
 
         advanced: list[str] = []
         symbol_value = Symbol(normalized)
-        for record in self._store().load_robot_candidates_for_symbol(
+        # Only APPROVED/OPEN records can advance here. Reuse the indexed
+        # active query; terminal history is not part of this fill callback.
+        for record in self._store().load_active_robot_candidates_for_symbol(
             self._account_id, symbol_value,
         ):
             if record.status == "OPEN":
