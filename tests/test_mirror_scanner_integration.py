@@ -1775,3 +1775,14 @@ def test_standalone_handoff_skips_only_proven_completed_entry(
             "TESTUSDT", reloaded, root, now_ms=now, source_frames=frames,
         ) == []
         assert not calls
+
+
+@pytest.mark.parametrize("value, expected", [(None, False), ("0", False), ("1", True), ("", False), ("invalid", False)])
+def test_mirror_level_observation_requires_explicit_opt_in(monkeypatch, value, expected):
+    monkeypatch.delenv(ms.ENV_FLAG, raising=False)
+    env = {}
+    if value is not None:
+        monkeypatch.setenv(ms.ENV_FLAG, value)
+        env[ms.ENV_FLAG] = value
+    assert ms.mirror_observation_enabled(env) is expected
+    assert ms.mirror_observation_enabled() is expected
