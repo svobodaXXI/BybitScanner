@@ -2466,6 +2466,15 @@ class PaperRuntime:
     def robot_runtime_state(self):
         return self.store.get_robot_runtime_state(self._paper_account_id)
 
+    def reconcile_legacy_flat_paper_positions(self) -> tuple[str, ...]:
+        """Only the canonical shutdown's guarded serialized owner invokes this."""
+        repaired = self.store.reconcile_legacy_flat_paper_positions(
+            self._paper_account_id, updated_at_ms=int(time.time() * 1000),
+        )
+        if repaired:
+            LOGGER.info("PAPER_LEGACY_FLAT_RECONCILED symbols=%s", repaired)
+        return repaired
+
     def paper_shutdown_blocker(self) -> str | None:
         # Called on the existing PAPER owner thread, with no external I/O.
         return self.store.paper_shutdown_blocker(self._paper_account_id)
