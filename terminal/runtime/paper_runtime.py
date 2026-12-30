@@ -7271,8 +7271,13 @@ class PaperRuntime:
                 item.symbol for item in candidates if item.status in {"APPROVED", "OPEN"}
             }, key=lambda item: item.value)
             for symbol in symbols:
+                # Reuse the active-state projection loaded for the pre-dispatch
+                # gate: re-reading and re-parsing the whole active set per
+                # symbol made this loop quadratic in covered symbols and kept
+                # the owner busy behind queued STOP/TAKE events.
                 owners = active_robot_owner_candidate_ids(
                     self.store, self._paper_account_id, symbol,
+                    records=candidates,
                 )
                 if len(owners) > 1:
                     unresolved_candidate_ids.update(owners)
