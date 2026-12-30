@@ -2,11 +2,11 @@
 
 Version:
 
-4.69
+4.70
 
 Date:
 
-2026-12-29
+2026-12-30
 
 Document Type:
 
@@ -401,6 +401,46 @@ than cycling through unchanged checks or implying ongoing work. Use the
 existing owner-readable status and next-action summary in 00-core.md.
 No new workflow, approval, reporting stage or duplicated diagnostic is
 introduced; all existing safety, scope and release gates remain binding.
+
+**«Кузница прибыли» — operational economic pull (owner directive, 2026-12-30).**
+Apply within steps 1–5, not a new process or mandatory report. Choose the next
+material work item by its expected contribution to sustainable after-cost
+profit and owner's time, in this order within the current authorized objective:
+(1) mandatory safety/integrity and an evidenced interruption of an otherwise
+valid protected trade; (2) qualified opportunity-to-protected-fill or
+fill-to-terminal-close conversion with a traced technical blocker;
+(3) after-cost strategy/execution improvement supported by comparable,
+independent evidence. Defer subsystem polish, broader pattern coverage and
+infrastructure unless they are a necessary dependency. Never count an
+unfilled ALLOW, emergency exit, faster benchmark or additional trade as a
+financial gain without a supported economic comparison.
+
+For each material discretionary choice, use the existing checkpoint to name
+one outcome, its current evidence, the next smallest discriminating action,
+and the result that changes the next decision. Default to one bounded
+diagnostic comparison per hypothesis before implementation; if inconclusive,
+do not repeat equivalent probes, tests or owner handoffs. Continue only on
+new decision-changing evidence or a genuinely different causal hypothesis;
+otherwise record the unknown and pull the next independently authorized
+outcome. Mandatory safety verification is not capped by this heuristic and
+uncertainty about safety never authorizes continued unsafe operation.
+Finish routine authorized steps without owner micro-approvals, reuse already
+passed evidence, and keep independently proven safe operation running.
+Choose one complete minimal change and its focused regression rather than
+a speculative batch of fixes; reassess at the product edge after delivery.
+
+Use existing canonical Diary/Robot ledger and independent replay cohorts for
+economic feedback: realized net after applicable trading costs, net per
+comparable elapsed time, expectancy per closed trade, drawdown and authorized
+risk; distinguish ordinary STOP/TAKE, abnormal exits, unresolved economics
+and proven missed opportunities. Compare like-for-like capital, risk and
+execution, separate modeled from actual PAPER and actual trading revenue.
+Subtract confirmed project expenses only when assessing actual project
+economics. Do not invent baseline, savings, time or profit targets; a small
+sample is not evidence of sustainable edge. Do not wait for every pattern
+to be implemented before learning from already executed cycles, and do not
+promote economic comparison into a new release, trading or safety gate.
+No new dashboard, ledger, metric requirement, permission or approval.
 
 **Anti-drift test, at material next-action decisions (not every message or routine operation):** "Which
 observable edge will the proposed next step advance, or which evidenced
@@ -1989,6 +2029,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.70` operationalizes the owner's 30.12.2026 profit focus inside Result-first: rank evidenced safety and protected-cycle interruptions, qualified conversion constraints, then comparable after-cost performance; default to one decision-changing bounded diagnostic per hypothesis, stop equivalent probes, and reuse existing ledger/replay evidence. Updates current P0 execution order in BACKLOG. No new report, gate, acceptance, merge/release, runtime or trading authority.
 
 `4.69` aligns the existing core and Result-first with the owner's 29.12.2026 purpose: time is life; freedom of owner time is the highest priority, sustainable actual project net profit and autonomy are means, protected PAPER is an intermediate step, controlled risk and explicit LIVE prohibition remain. Removes contradictory local-only workflow and owner command granularity; routes material decisions, not routine operations, and simplifies existing maintenance. No change to trading code, contracts, merge/release/acceptance rights or mandatory checks.
 

@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.70` operationalizes the owner's 30.12.2026 profit focus inside Result-first: rank evidenced safety and protected-cycle interruptions, qualified conversion constraints, then comparable after-cost performance; default to one decision-changing bounded diagnostic per hypothesis, stop equivalent probes, and reuse existing ledger/replay evidence. Updates current P0 execution order in BACKLOG. No new report, gate, acceptance, merge/release, runtime or trading authority.
+
 `4.69` aligns the existing core and Result-first with the owner's 29.12.2026 purpose: time is life; freedom of owner time is the highest priority, sustainable actual project net profit and autonomy are means, protected PAPER is an intermediate step, controlled risk and explicit LIVE prohibition remain. Removes contradictory local-only workflow and owner command granularity; routes material decisions, not routine operations, and simplifies existing maintenance. No change to trading code, contracts, merge/release/acceptance rights or mandatory checks.
 
 `4.68` makes functional approval/confirmation delivery part of mandatory new-chat entry and the existing user-action preflight (owner decision 2026-12-16, #1077). Generic copy-ready instructions cannot displace supported reply controls; exact scope, decline, explicit text fallback and all existing authority remain unchanged. No new gate, runtime or trading authority.
