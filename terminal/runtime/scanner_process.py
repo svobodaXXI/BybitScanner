@@ -43,8 +43,30 @@ _active_lock = threading.Lock()
 _active_process = None
 
 
+# Fixed diagnostic labels; raw child text never reaches durable runtime state.
+_CHILD_ERROR_TYPES = frozenset({
+    "AttributeError", "BrokenPipeError", "ConnectionError", "EOFError",
+    "FileNotFoundError", "HTTPError", "ImportError", "IntegrityError",
+    "JSONDecodeError", "KeyError", "ModuleNotFoundError", "OperationalError",
+    "OSError", "PermissionError", "ReadTimeout", "RuntimeError",
+    "ScannerProcessError", "TimeoutError", "TypeError", "ValueError",
+})
+_FAILURE_CODES = frozenset({
+    "child_lifetime_binding_failed", "child_teardown_unproven",
+    "bybit_read_timeout_after_work", "child_reported_error",
+    "child_progress_before_start", "child_exit_without_completion",
+}) | frozenset("child_reported_error_" + name for name in _CHILD_ERROR_TYPES)
+
+
 class ScannerProcessError(RuntimeError):
     """The Scanner pass process ended without a proven completion."""
+
+    def __init__(self, *args, failure_code=None):
+        super().__init__(*args)
+        self.failure_code = (
+            failure_code if isinstance(failure_code, str)
+            and failure_code in _FAILURE_CODES else None
+        )
 
 
 class ScannerReadTimeout(ScannerProcessError):
@@ -119,7 +141,9 @@ def run_scan_pass_in_child_process(
                     job = _bind_child_to_backend_lifetime(process)
                 except OSError as error:
                     raise ScannerProcessError(
-                        f"Scanner child cannot be bound to the backend lifetime: {error}") from error
+                        f"Scanner child cannot be bound to the backend lifetime: {error}",
+                        failure_code="child_lifetime_binding_failed",
+                    ) from error
             _serve(
                 parent_end,
                 process,
@@ -140,7 +164,9 @@ def run_scan_pass_in_child_process(
             # Never grant a retry if termination could not be established.
             # Retain the process handle so even a new owner START is fenced.
             if process.exitcode is None:
-                raise ScannerProcessError("scanner_child_teardown_unproven")
+                raise ScannerProcessError(
+                    "scanner_child_teardown_unproven", failure_code="child_teardown_unproven",
+                )
             _active_process = None
     finally:
         _active_lock.release()
@@ -282,9 +308,17 @@ def _serve(
         if kind == "bybit_read_timeout":
             if started and not first_progress and not effect_requested:
                 raise ScannerReadTimeout("Bybit read timeout before Scanner progress")
-            raise ScannerProcessError("Bybit read timeout after Scanner work began")
+            raise ScannerProcessError(
+                "Bybit read timeout after Scanner work began",
+                failure_code="bybit_read_timeout_after_work",
+            )
         if kind == "error":
-            raise ScannerProcessError(f"Scanner pass process failed: {payload}")
+            error_type = payload.partition(":")[0] if isinstance(payload, str) else ""
+            code = ("child_reported_error_" + error_type
+                    if error_type in _CHILD_ERROR_TYPES else "child_reported_error")
+            raise ScannerProcessError(
+                f"Scanner pass process failed: {payload}", failure_code=code,
+            )
         if kind == "started":
             accepted = child_started is None or bool(child_started(int(payload)))
             try:
@@ -299,7 +333,10 @@ def _serve(
             continue
         if kind == "progress":
             if not started:
-                raise ScannerProcessError("Scanner child reported progress before start")
+                raise ScannerProcessError(
+                    "Scanner child reported progress before start",
+                    failure_code="child_progress_before_start",
+                )
             first_progress = True
             try:
                 connection.send(True)
@@ -314,7 +351,9 @@ def _serve(
             break
     process.join(1.0)
     raise ScannerProcessError(
-        f"Scanner pass process ended without completion; exitcode={process.exitcode}")
+        f"Scanner pass process ended without completion; exitcode={process.exitcode}",
+        failure_code="child_exit_without_completion",
+    )
 
 
 def _answer(kind, payload, box_plan_preparer, control_checkpoint, observer):
