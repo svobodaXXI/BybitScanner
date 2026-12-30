@@ -81,7 +81,7 @@ def test_legacy_flat_refuses_entire_batch_if_any_evidence_unproven(store, bad):
     if bad == "checkpoint":
         store.begin_reconciliation(
             other, generation=1, exchange_snapshot_at_ms=250, exchange_sequence=None,
-            started_at_ms=250, expected_version=2, updated_at_ms=250,
+            started_at_ms=250, expected_version=None, updated_at_ms=250,
         )
     before = [store.get_position_projection(k) for k in (good, other)]
     journal = store.load_executions()
