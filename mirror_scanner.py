@@ -114,8 +114,8 @@ class MirrorStateError(RuntimeError):
 
 
 def mirror_observation_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """On by default (observation only); BYBITSCANNER_MIRROR_OBSERVATION=0 switches it off."""
-    return (os.environ if environ is None else environ).get(ENV_FLAG, "1") != "0"
+    """Observation is disabled unless explicitly enabled by the owner profile."""
+    return (os.environ if environ is None else environ).get(ENV_FLAG) == "1"
 
 
 def evidence_root(root=None) -> Path:
