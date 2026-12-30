@@ -620,5 +620,101 @@ class RobotRecoveryCoordinatorTests(unittest.TestCase):
         self.assertEqual(recovered.state_revision, original.state_revision + 1)
 
 
+    def test_staged_targeting_reconcile_proof_cost_and_batch_subset(self):
+        """Measure the missing APPROVED workload, with fixed causal time.
+
+        Existing one-record proofs are the authority. The batch result is
+        compared within a read snapshot only; it does not authorize recovery.
+        Do not introduce a machine-specific elapsed-time acceptance threshold.
+        """
+        from copy import deepcopy
+        import json
+        import time
+        from unittest.mock import patch
+
+        from robot_state_machine import initialize_triangle_from_m5
+        from tests.test_robot_state_machine import AscendingNativeTargetingTests
+
+        template, _, now = AscendingNativeTargetingTests().fixture()
+        self.clock.value = now
+        originals = {}
+        for index in range(120):
+            candidate = deepcopy(template)
+            symbol = f"PROBE{index:03d}USDT"
+            candidate_id = f"staged-probe-{index:03d}"
+            candidate.update(candidate_id=candidate_id, symbol=symbol)
+            candidate["signal_snapshot"]["symbol"] = symbol
+            record, created = self.store.create_robot_candidate(
+                candidate_id=candidate_id,
+                trading_account_id=ACCOUNT_ID,
+                symbol=Symbol(symbol),
+                status="APPROVED",
+                signal_snapshot=candidate["signal_snapshot"],
+                approved_at_ms=self.clock(),
+                updated_at_ms=self.clock(),
+            )
+            self.assertTrue(created)
+            state, _ = initialize_triangle_from_m5(candidate)
+            originals[candidate_id] = self.store.save_robot_candidate_state(
+                candidate_id, status="APPROVED", robot_state=state,
+                expected_revision=record.state_revision, updated_at_ms=self.clock(),
+            )
+
+        running = self._initialize_running()
+        self.store.update_robot_runtime_state(
+            ACCOUNT_ID, mode="ROBOT_RUNNING",
+            recovery_status="RECONCILIATION_REQUIRED", reason="staged workload",
+            expected_version=running.version, updated_at_ms=self.clock(),
+        )
+        coordinator = RobotRecoveryCoordinator(
+            self.store, ACCOUNT_ID, clock_ms=self.clock,
+        )
+        canonical = self.store.prove_approved_candidate_never_traded
+        proof_ms = []
+
+        def measured(record):
+            started = time.perf_counter()
+            try:
+                return canonical(record)
+            finally:
+                proof_ms.append((time.perf_counter() - started) * 1000)
+
+        with patch.object(self.store, "prove_approved_candidate_never_traded",
+                          side_effect=measured):
+            started = time.perf_counter()
+            result = coordinator.reconcile_required()
+            reconcile_ms = (time.perf_counter() - started) * 1000
+        self.assertEqual(result.runtime_state.recovery_status, RECONCILING)
+        self.assertFalse(result.admission_ready)
+        self.assertEqual(len(result.decisions), len(originals))
+        self.assertTrue(all(d.status == "RESUME_WAITING" for d in result.decisions))
+        for candidate_id, original in originals.items():
+            current = self.store.get_robot_candidate(candidate_id)
+            self.assertEqual(current.state_revision, original.state_revision)
+            self.assertEqual(current.robot_state, original.robot_state)
+        self.assertEqual(len(proof_ms), len(originals))
+
+        # In a common snapshot, compare the pre-existing strict batch proof
+        # against every canonical staged-candidate proof. No fallback is
+        # removed by this baseline test.
+        with self.store.read_snapshot():
+            started = time.perf_counter()
+            batch = {p.candidate_id: p for p in
+                     self.store.load_pristine_targeting_proofs(ACCOUNT_ID)}
+            batch_ms = (time.perf_counter() - started) * 1000
+            self.assertEqual(set(batch), set(originals))
+            self.assertTrue(all(p.attempt_index is None for p in batch.values()))
+            self.assertTrue(all(canonical(c) for c in originals.values()))
+
+        print("STAGED_RECONCILE_PROBE " + json.dumps({
+            "candidates": len(originals),
+            "canonical_calls": len(proof_ms),
+            "canonical_proof_ms": round(sum(proof_ms), 3),
+            "coordinator_ms": round(reconcile_ms, 3),
+            "batch_proof_ms": round(batch_ms, 3),
+            "batch_covered": len(batch),
+        }), flush=True)
+
+
 if __name__ == "__main__":
     unittest.main()
