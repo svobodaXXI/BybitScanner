@@ -8218,6 +8218,9 @@ class SQLiteStore:
         except (ArithmeticError, TypeError, ValueError):
             return "paper_position_evidence_invalid"
 
+        return self._paper_shutdown_nonposition_blocker_locked(account)
+
+    def _paper_shutdown_nonposition_blocker_locked(self, account: TradingAccountId) -> str | None:
         # Every condition is account-scoped and fails closed for unknown
         # statuses; no terminal-state inference from coverage alone.
         checks = (
@@ -8272,6 +8275,84 @@ class SQLiteStore:
             ).fetchone() is not None:
                 return "active_robot_candidate"
         return None
+
+    def reconcile_legacy_flat_paper_positions(
+        self, account: TradingAccountId, *, updated_at_ms: int,
+    ) -> tuple[str, ...]:
+        """Repair only pre-sync-label PAPER FLAT rows from their own journal.
+
+        Call on the serialized owner with shutdown coverage/worker guards held.
+        The durable STOP predicate remains strict; no external snapshot is made
+        up. All evidence is checked in one writer transaction before any write.
+        A projection version is also an ownership fence: never rewrite a
+        symbol that has an existing Box baseline, even a historical one.
+        """
+        from terminal.paper.box_ownership import (
+            LEGACY_UNSYNCED_STATE, legacy_flat_row_is_provably_clean,
+        )
+
+        self._assert_owner()
+        if account.value != "paper" or type(updated_at_ms) is not int:
+            return ()
+        with self._transaction():
+            robot = self.get_robot_runtime_state(account)
+            scanner = self.get_scanner_runtime_state(account)
+            auto = self.get_robot_autopilot_state(account)
+            if (robot is None or (robot.mode, robot.recovery_status) !=
+                    ("ROBOT_STOPPED", "ROBOT_STOPPED")
+                    or scanner is None or scanner.mode != "SCANNER_STOPPED"
+                    or auto is None or auto.mode != "OFF"
+                    or self._paper_shutdown_blocker_locked(account) !=
+                    "paper_position_not_flat_and_synced"
+                    or self._paper_shutdown_nonposition_blocker_locked(account) is not None):
+                return ()
+
+            updates = []
+            rows = self._connection.execute(
+                "SELECT * FROM position_projections WHERE trading_account_id=? ORDER BY symbol",
+                (account.value,),
+            ).fetchall()
+            for row in rows:
+                position = _projection_from_row(row)
+                key = position.position_key
+                if position.side is not PositionSide.FLAT or position.quantity.value != 0:
+                    return ()
+                if position.sync_state in {"synced", "synchronized"}:
+                    continue
+                if (position.sync_state != LEGACY_UNSYNCED_STATE
+                        or key.category is not Category.LINEAR or key.position_idx != 0
+                        or position.engaged_notional.value != 0
+                        or updated_at_ms <= position.updated_at_ms
+                        or self.get_reconciliation_checkpoint(key) is not None):
+                    return ()
+                for table in ("protection_projections", "box_attempt_ownership"):
+                    if self._connection.execute(
+                        f"SELECT 1 FROM {table} WHERE trading_account_id=? AND symbol=? LIMIT 1",
+                        (account.value, key.symbol.value),
+                    ).fetchone() is not None:
+                        return ()
+                fills = self.load_executions_for_symbol(account, key.symbol)
+                if (not fills or any(
+                        f.dedup_key.category is not Category.LINEAR
+                        or f.exchange_timestamp_ms <= 0 or f.quantity.value <= 0
+                        or f.side not in (OrderSide.BUY, OrderSide.SELL)
+                        for f in fills)
+                        or not legacy_flat_row_is_provably_clean(position, fills)):
+                    return ()
+                updates.append(PositionProjectionUpdate(
+                    position_key=key, side=position.side, quantity=position.quantity,
+                    average_entry=position.average_entry, realized_pnl=position.realized_pnl,
+                    accumulated_fee=position.accumulated_fee,
+                    engaged_notional=position.engaged_notional, sync_state="synced",
+                    expected_version=position.version, updated_at_ms=updated_at_ms,
+                ))
+
+            for update in updates:
+                self._write_projection(update)
+            # If any unexpected durable condition survives, roll back repairs.
+            if self._paper_shutdown_blocker_locked(account) is not None:
+                raise PersistenceError("legacy PAPER FLAT recovery did not converge")
+            return tuple(update.position_key.symbol.value for update in updates)
 
     def paper_shutdown_blocker(self, account: TradingAccountId) -> str | None:
         """One owner-thread, read-only durable quiescence proof for full PAPER stop.
