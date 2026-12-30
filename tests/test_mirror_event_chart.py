@@ -181,6 +181,7 @@ def test_initial_mirror_card_is_concise_and_provenance_driven():
 
 def test_old_pending_retest_is_retired_without_telegram_send(tmp_path, monkeypatch):
     import mirror_scanner as scanner
+    monkeypatch.setenv(scanner.ENV_FLAG, "1")
     state = scanner.empty_state("TESTUSDT", "5")
     state["pending_notifications"] = [{"level_id": "old", "kind": "first_retest"}]
     monkeypatch.setattr(scanner, "load_state", lambda *a, **kw: state)

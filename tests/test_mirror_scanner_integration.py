@@ -1786,3 +1786,21 @@ def test_mirror_level_observation_requires_explicit_opt_in(monkeypatch, value, e
         env[ms.ENV_FLAG] = value
     assert ms.mirror_observation_enabled(env) is expected
     assert ms.mirror_observation_enabled() is expected
+
+
+@pytest.mark.parametrize("value", [None, "0", "", "invalid"])
+@pytest.mark.parametrize("test_mode", [False, True])
+def test_mirror_level_observation_off_blocks_pending_delivery(root, fixed_levels, monkeypatch, value, test_mode):
+    fixed_levels["levels"] = [level_at(101.0, 5 * M)]
+    observe(frame(breakout_bars()), root)
+    assert ms.load_state("TESTUSDT", "1", root)["pending_notifications"]
+    path = ms.state_path("TESTUSDT", "1", root)
+    before = path.read_bytes()
+    monkeypatch.delenv(ms.ENV_FLAG, raising=False)
+    if value is not None:
+        monkeypatch.setenv(ms.ENV_FLAG, value)
+    def forbidden(*args, **kwargs):
+        pytest.fail("OFF must stop delivery before reading the queue")
+    monkeypatch.setattr(ms, "load_state", forbidden)
+    assert ms.send_mirror_notifications("TESTUSDT", "1", root=root, test_mode=test_mode) == 0
+    assert path.read_bytes() == before

@@ -1485,6 +1485,8 @@ def send_mirror_notifications(symbol: str, timeframe: str, *, test_mode: bool = 
     Legacy cards without frozen evidence are retired without text-only spam.
     Only image-backed cards count as delivered; failed uploads stay pending.
     """
+    if not mirror_observation_enabled():
+        return 0
 
     import config
     from notification import (
