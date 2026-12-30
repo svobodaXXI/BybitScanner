@@ -4004,6 +4004,98 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             ["create_stop", "create_take"],
         )
 
+    def test_p0_fill_selector_ab_evidence_only(self):
+        """Temporary CI probe; no timing thresholds or production changes."""
+        import inspect
+        import json
+        import statistics
+        import textwrap
+
+        after = RobotBreakoutMonitor.process_authoritative_fill
+        source = textwrap.dedent(inspect.getsource(after))
+        needle = "self._store().load_active_robot_candidates_for_symbol("
+        self.assertEqual(source.count(needle), 1)
+        namespace = dict(after.__globals__)
+        exec(source.replace(
+            needle, "self._store().load_robot_candidates_for_symbol("
+        ), namespace)
+        before = namespace["process_authoritative_fill"]
+        funcs = {"before": before, "after": after}
+
+        def seed(t):
+            t._create_candidate()
+            for i in range(128):
+                r = t._create_candidate(
+                    f"ab-history-{i}", reference_price=101.0 + i,
+                )
+                t.store.save_robot_candidate_state(
+                    r.candidate_id, status="INVALIDATED", robot_state={},
+                    expected_revision=r.state_revision, updated_at_ms=t.clock(),
+                )
+
+        seed(self)
+        samples = {label: [] for label in funcs}
+        for i in range(55):
+            order = ("before", "after") if i % 2 == 0 else ("after", "before")
+            for label in order:
+                start = time.perf_counter_ns()
+                result = funcs[label](self.monitor, SYMBOL)
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                self.assertEqual(result, ())
+                if i >= 5:
+                    samples[label].append(elapsed)
+
+        report = {
+            label: {
+                "noop_callback_median_ms": statistics.median(values),
+                "noop_callback_p95_ms": statistics.quantiles(values, n=20)[18],
+            }
+            for label, values in samples.items()
+        }
+
+        def fill(t, label):
+            t._drive_to_retest_detected()
+            t.monitor.tick()
+            order_id = t.store.get_robot_candidate(
+                "candidate-1",
+            ).robot_state["execution"]["limit_order_id"]
+            t.executor.fill_resting_limit(
+                order_id, SYMBOL, OrderSide.BUY, Decimal("0.6"), Decimal("81"),
+            )
+            start = time.perf_counter_ns()
+            result = funcs[label](t.monitor, SYMBOL)
+            report[label]["first_fill_callback_ms"] = (
+                time.perf_counter_ns() - start
+            ) / 1e6
+            self.assertEqual(result, ("candidate-1",))
+            record = t.store.get_robot_candidate("candidate-1")
+            trade = t.store.get_robot_trade("robot-trade-candidate-1")
+            self.assertEqual(record.status, "OPEN")
+            self.assertEqual(trade.entry_quantity, Decimal("0.6"))
+            self.assertEqual(
+                [name for name, _ in t.executor.protection_calls],
+                ["create_stop", "create_take"],
+            )
+            return (trade.entry_quantity, trade.average_entry,
+                    trade.stop_price, trade.take_price)
+
+        original = fill(self, "before")
+        peer = RobotBreakoutMonitorTests()
+        peer.setUp()
+        try:
+            seed(peer)
+            revised = fill(peer, "after")
+        finally:
+            peer.tearDown()
+        self.assertEqual(original, revised)
+        report["historical_candidates"] = 128
+        report["protected_fill_parity"] = True
+        report["noop_median_speedup"] = (
+            report["before"]["noop_callback_median_ms"] /
+            report["after"]["noop_callback_median_ms"]
+        )
+        print("P0_FILL_AB " + json.dumps(report), flush=True)
+
     def test_event_driven_authoritative_fill_finalizes_without_periodic_tick_or_candle(self):
         self._create_candidate()
         self._drive_to_retest_detected()
