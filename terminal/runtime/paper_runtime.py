@@ -702,7 +702,12 @@ class ScannerControlRuntime:
             "scanner_stop_requested",
         }:
             return text
-        return f"scanner_process_error:{type(error).__name__}"
+        from terminal.runtime.scanner_process import ScannerProcessError, _FAILURE_CODES
+
+        reason = f"scanner_process_error:{type(error).__name__}"
+        if isinstance(error, ScannerProcessError) and error.failure_code in _FAILURE_CODES:
+            return f"{reason}:{error.failure_code}"
+        return reason
 
     def _control_checkpoint(self) -> bool:
         """Block a live pass while PAUSED; return False when it must stop."""
