@@ -100,3 +100,34 @@ def test_legacy_recovery_refused_while_autopilot_not_off(store):
     assert repair(store) == ()
     assert store.get_position_projection(key) == original
     assert store.paper_shutdown_blocker(PAPER) == "autopilot_not_durably_off"
+
+
+def test_legacy_flat_preserves_existing_box_baseline(store):
+    from tests.test_box_plan_persistence import snapshot
+
+    key = historical_flat(store)
+    plan, _ = store.save_box_plan_only(snapshot=snapshot(), created_at_ms=3001)
+    assert plan.symbol == key.symbol
+    assert store.begin_box_attempt_ownership(plan.candidate_id)
+    before = store.get_position_projection(key)
+    assert repair(store) == ()
+    assert store.get_position_projection(key) == before
+    assert store.paper_shutdown_blocker(PAPER) == BLOCKER
+
+
+def test_legacy_flat_version_gap_is_not_repaired(store):
+    key = historical_flat(store)
+    original = store.get_position_projection(key)
+    # Model an unexplained historical projection revision through the same
+    # fixture-level writer used by existing Box ownership regression tests.
+    with store._transaction():
+        store._write_projection(PositionProjectionUpdate(
+            position_key=key, side=original.side, quantity=original.quantity,
+            average_entry=original.average_entry, realized_pnl=original.realized_pnl,
+            accumulated_fee=original.accumulated_fee, engaged_notional=original.engaged_notional,
+            sync_state=original.sync_state, expected_version=original.version, updated_at_ms=300,
+        ))
+    before = store.get_position_projection(key)
+    assert before.version == 3 and len(store.load_executions()) == 2
+    assert repair(store) == ()
+    assert store.get_position_projection(key) == before
