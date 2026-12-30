@@ -4022,12 +4022,13 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
                 expected_revision=old.state_revision, updated_at_ms=self.clock(),
             ))
         feed_calls_before = len(self.feed.calls)
+        monitor_store = self.monitor._store()
         with patch.object(
-            self.store, "load_robot_candidates_for_symbol",
-            wraps=self.store.load_robot_candidates_for_symbol,
+            monitor_store, "load_robot_candidates_for_symbol",
+            wraps=monitor_store.load_robot_candidates_for_symbol,
         ) as history, patch.object(
-            self.store, "load_active_robot_candidates_for_symbol",
-            wraps=self.store.load_active_robot_candidates_for_symbol,
+            monitor_store, "load_active_robot_candidates_for_symbol",
+            wraps=monitor_store.load_active_robot_candidates_for_symbol,
         ) as active:
             advanced = self.monitor.process_authoritative_fill(SYMBOL)
         history.assert_not_called()
