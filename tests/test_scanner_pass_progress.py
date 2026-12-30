@@ -62,6 +62,16 @@ class ScannerProgressCompletionTests(unittest.TestCase):
             main.run_scan_pass(control_checkpoint=checkpoint, progress_observer=observer)
         return json.loads(self.progress_file.read_text(encoding="utf-8"))
 
+    def test_head_shoulders_owner_pause_skips_producer_without_stopping_scan(self):
+        with patch("head_shoulders_scanner.HeadShouldersScan") as hs:
+            final = self._run(mirror=lambda *_: (1, 1, 0))
+        hs.assert_not_called()
+        self.assertEqual(final["status"], "COMPLETE")
+        self.assertEqual(final["head_shoulders_found"], 0)
+        self.assertEqual(final["head_shoulders_sent"], 0)
+        self.assertEqual(final["mirror_candidates"], 1)
+        self.assertEqual(final["sent_to_telegram"], 1)
+
     def test_mirror_runs_before_a_symbol_can_be_marked_complete(self):
         events = []
         def inspect_mirror(symbol, snapshots):
