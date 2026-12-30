@@ -219,6 +219,46 @@ existing owner-readable status and next-action summary in 00-core.md.
 No new workflow, approval, reporting stage or duplicated diagnostic is
 introduced; all existing safety, scope and release gates remain binding.
 
+**«Кузница прибыли» — operational economic pull (owner directive, 2026-12-30).**
+Apply within steps 1–5, not a new process or mandatory report. Choose the next
+material work item by its expected contribution to sustainable after-cost
+profit and owner's time, in this order within the current authorized objective:
+(1) mandatory safety/integrity and an evidenced interruption of an otherwise
+valid protected trade; (2) qualified opportunity-to-protected-fill or
+fill-to-terminal-close conversion with a traced technical blocker;
+(3) after-cost strategy/execution improvement supported by comparable,
+independent evidence. Defer subsystem polish, broader pattern coverage and
+infrastructure unless they are a necessary dependency. Never count an
+unfilled ALLOW, emergency exit, faster benchmark or additional trade as a
+financial gain without a supported economic comparison.
+
+For each material discretionary choice, use the existing checkpoint to name
+one outcome, its current evidence, the next smallest discriminating action,
+and the result that changes the next decision. Default to one bounded
+diagnostic comparison per hypothesis before implementation; if inconclusive,
+do not repeat equivalent probes, tests or owner handoffs. Continue only on
+new decision-changing evidence or a genuinely different causal hypothesis;
+otherwise record the unknown and pull the next independently authorized
+outcome. Mandatory safety verification is not capped by this heuristic and
+uncertainty about safety never authorizes continued unsafe operation.
+Finish routine authorized steps without owner micro-approvals, reuse already
+passed evidence, and keep independently proven safe operation running.
+Choose one complete minimal change and its focused regression rather than
+a speculative batch of fixes; reassess at the product edge after delivery.
+
+Use existing canonical Diary/Robot ledger and independent replay cohorts for
+economic feedback: realized net after applicable trading costs, net per
+comparable elapsed time, expectancy per closed trade, drawdown and authorized
+risk; distinguish ordinary STOP/TAKE, abnormal exits, unresolved economics
+and proven missed opportunities. Compare like-for-like capital, risk and
+execution, separate modeled from actual PAPER and actual trading revenue.
+Subtract confirmed project expenses only when assessing actual project
+economics. Do not invent baseline, savings, time or profit targets; a small
+sample is not evidence of sustainable edge. Do not wait for every pattern
+to be implemented before learning from already executed cycles, and do not
+promote economic comparison into a new release, trading or safety gate.
+No new dashboard, ledger, metric requirement, permission or approval.
+
 **Anti-drift test, at material next-action decisions (not every message or routine operation):** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
