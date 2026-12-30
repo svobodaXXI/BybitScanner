@@ -32,6 +32,7 @@ from terminal.persistence.source_terminal_events import (
 from terminal.persistence.sqlite_store import (
     PersistenceError,
     RobotCandidateRecord,
+    RobotCandidateStateRecord,
     SQLiteStore,
 )
 
@@ -580,6 +581,7 @@ def active_robot_owner_candidate_ids(
     symbol: Symbol,
     *,
     excluding_candidate_id: str | None = None,
+    records: tuple[RobotCandidateStateRecord, ...] | None = None,
 ) -> tuple[str, ...]:
     """Return candidate ids that already own exposure on ``symbol``.
 
@@ -587,10 +589,17 @@ def active_robot_owner_candidate_ids(
     belongs to an OPEN lifecycle, or to an APPROVED lifecycle whose own entry
     LIMIT has authoritative non-zero fill evidence. Unfilled APPROVED
     candidates are not owners and remain recoverable.
+
+    ``records`` lets a caller that already holds the active-state projection
+    (e.g. one reconcile pass checking every covered symbol) reuse it instead
+    of re-reading and re-parsing the whole active set per symbol; ownership
+    semantics are identical either way.
     """
     owners: list[str] = []
     # Only APPROVED/OPEN can own exposure; skip snapshots and finished history.
-    for record in store.load_active_robot_candidate_states(trading_account_id):
+    if records is None:
+        records = store.load_active_robot_candidate_states(trading_account_id)
+    for record in records:
         if record.symbol != symbol or record.candidate_id == excluding_candidate_id:
             continue
         if record.status == "OPEN":
