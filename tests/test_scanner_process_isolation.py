@@ -198,13 +198,20 @@ class ChildProcessBoundaryTests(unittest.TestCase):
         self.assertEqual(parent.calls, [])
 
     def test_child_crash_raises_and_releases_the_single_flight_slot(self):
-        with self.assertRaisesRegex(ScannerProcessError, "exitcode=3"):
+        with self.assertRaisesRegex(ScannerProcessError, "exitcode=3") as caught:
             _Parent().run("_pass_crashes")
+        self.assertEqual(caught.exception.failure_code, "child_exit_without_completion")
         _Parent(checkpoints=(False,)).run("_pass_until_stopped")  # a fresh pass may start
 
     def test_child_exception_is_reported_to_the_backend(self):
-        with self.assertRaisesRegex(ScannerProcessError, "ValueError: analysis failed"):
+        with self.assertRaisesRegex(ScannerProcessError, "ValueError: analysis failed") as caught:
             _Parent().run("_pass_raises")
+        reason = paper_runtime.ScannerControlRuntime._process_failure_reason(caught.exception)
+        self.assertEqual(reason, "scanner_process_error:ScannerProcessError:child_reported_error_ValueError")
+        self.assertNotIn("analysis failed", reason)
+        unknown = ScannerProcessError("token=secret", failure_code="token=secret")
+        self.assertEqual(paper_runtime.ScannerControlRuntime._process_failure_reason(unknown),
+                         "scanner_process_error:ScannerProcessError")
 
     def test_typed_bybit_timeout_is_distinct_and_child_reaped(self):
         with self.assertRaises(ScannerReadTimeout):
@@ -221,9 +228,11 @@ class ChildProcessBoundaryTests(unittest.TestCase):
                 require_progress=True, target=f"{ME}:_pass_timeout_after_progress",
             )
         self.assertNotIsInstance(late.exception, ScannerReadTimeout)
+        self.assertEqual(late.exception.failure_code, "bybit_read_timeout_after_work")
         with self.assertRaises(ScannerProcessError) as effect:
             _Parent().run("_pass_timeout_after_candidate")
         self.assertNotIsInstance(effect.exception, ScannerReadTimeout)
+        self.assertEqual(effect.exception.failure_code, "bybit_read_timeout_after_work")
 
     def test_unreaped_child_fences_new_spawn_and_quiescence(self):
         class Unreaped:
@@ -457,6 +466,8 @@ class CoordinatorIntegrationTests(unittest.TestCase):
         runtime.start()
         runtime.start_scanner()
         self.wait_for(runtime, SCANNER_STOPPED)
+        self.assertEqual(runtime.status().reason,
+                         "scanner_process_error:ScannerProcessError:child_exit_without_completion")
         self.assertEqual(multiprocessing.active_children(), [])
 
 
