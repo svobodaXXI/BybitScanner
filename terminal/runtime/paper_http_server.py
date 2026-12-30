@@ -5274,13 +5274,10 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 )
                 durable_blocker = runtime.paper_shutdown_blocker()
                 protection = coverage.health()
-                # Preserve the existing durable refusal code; do not hide it
-                # behind the generic runtime-still-required response.
-                if isinstance(durable_blocker, str) and durable_blocker:
-                    return "runtime_still_required:" + durable_blocker
-                if (
-                    durable_blocker is not None
-                    or worker_settled is not True
+                # All existing non-durable STOP guards must be proven before
+                # any recovery writes. Preserve the original refusal priority.
+                quiescent = not (
+                    worker_settled is not True
                     or robot is None
                     or (robot.mode, robot.recovery_status) != ("ROBOT_STOPPED", "ROBOT_STOPPED")
                     or scanner != "SCANNER_STOPPED"
@@ -5294,14 +5291,23 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     or protection.get("armed_symbols") not in ((), [])
                     or protection.get("coverage_roles") != {}
                     or protection.get("unhealthy_symbols") != {}
-                ):
-                    return "runtime_still_required"
+                )
                 # Atomic with owner-call admission. Reject every later owner
                 # request (even one already queued behind this proof) before
                 # responding success and scheduling serve_forever() exit.
                 with commit_lock:
                     if cancelled:
                         return "runtime_shutdown_cancelled"
+                    repair = getattr(runtime, "reconcile_legacy_flat_paper_positions", None)
+                    if (quiescent and callable(worker_probe) and callable(repair)
+                            and durable_blocker == "paper_position_not_flat_and_synced"):
+                        repair()
+                        # Never treat repair's return value as shutdown proof.
+                        durable_blocker = runtime.paper_shutdown_blocker()
+                    if isinstance(durable_blocker, str) and durable_blocker:
+                        return "runtime_still_required:" + durable_blocker
+                    if durable_blocker is not None or not quiescent:
+                        return "runtime_still_required"
                     self.server.runtime.seal_shutdown()
                     sealed = True
                 return None
