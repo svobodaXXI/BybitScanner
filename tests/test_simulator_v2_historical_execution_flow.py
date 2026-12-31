@@ -1,5 +1,8 @@
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from research.simulator_v2.causal_timeline import MarketEvent
 from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
@@ -81,6 +84,46 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(calls[3], ("DECIDE", 1001))
         self.assertEqual(replay.decisions, [{"decision_ms": 1001}])
         self.assertEqual(replay.processed, 2)
+
+    def test_performance_is_opt_in_and_does_not_change_delivery(self):
+        def run(enabled):
+            calls = []
+            exchange = _Exchange(calls)
+            robot = SimpleNamespace(
+                current_candidate_id="candidate",
+                virtual_clock_ms=lambda: 1000,
+                session=SimpleNamespace(exchange=exchange, account=SimpleNamespace(
+                    symbol="BTCUSDT", fills=())),
+            )
+            robot.create_passive_flow_driver = (
+                lambda ingress, *, history=None: _Driver(ingress, calls))
+            robot.after_historical_events = lambda fills, events: None
+            book = MarketEvent(10000, "L2", {
+                "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+                "ts": 1000, "cts": 999,
+                "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                         "b": [["99", "2"]], "a": [["100", "2"]]},
+            })
+            output = StringIO()
+            with patch.dict("os.environ", {"REPLAY_PERFORMANCE": enabled}), redirect_stderr(output):
+                replay = HistoricalExecutionFlowReplay((book,), end_ms=2000)
+                replay.begin(robot, SimpleNamespace(symbol="BTCUSDT"))
+                replay.advance_before(1001)
+                replay.advance_wait_before(1500)
+                replay.close()
+                final_output = output.getvalue()
+                replay.close()
+                self.assertEqual(output.getvalue(), final_output)
+            return [call[0] for call in calls], replay.decisions, replay.processed, output.getvalue()
+
+        off = run("0")
+        on = run("1")
+        self.assertEqual(off[:3], on[:3])
+        self.assertEqual(on[:3], (["INGEST", "BOOK", "DECIDE", "CLOSE"],
+                                  [{"decision_ms": 1001}], 1))
+        self.assertEqual(off[3], "")
+        self.assertTrue(on[3].splitlines()[-1].startswith("[REPLAY L2]"))
+        self.assertIn("progress=50.00%", on[3].splitlines()[-1])
 
     def test_opt_in_discards_decision_payload_but_counts_decisions(self):
         calls = []
