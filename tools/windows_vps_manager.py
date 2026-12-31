@@ -875,7 +875,7 @@ class VPSManager(tk.Tk):
         for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
             button = ttk.Radiobutton(
                 selector, text=label, value=value,
-                variable=self.target
+                variable=self.target, command=self.target_changed
             )
             button.pack(side="left", padx=8)
             self.target_buttons.append(button)
@@ -977,9 +977,14 @@ class VPSManager(tk.Tk):
         pending_id, pending_action, _ = recover_pending_request()
         if pending_id and pending_action:
             # Same local UUID, read-only status. Never replay submit on relaunch.
-            self.after(200, lambda: self.run_control("resume"))
+            self.after(200, lambda: self.run_control("resume") if self.target.get() == "VPS" else None)
         else:
-            self.after(200, lambda: self.run_control("preflight"))
+            self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
+
+    def target_changed(self) -> None:
+        """Invalidate the previous contour's observation."""
+        self.status.set(self.target.get() + " · состояние неизвестно")
+        self.write("Контур: " + self.target.get() + " · требуется новое наблюдение")
 
     def update_desktop(self) -> None:
         """Update ONLY this local manager, never call owner VPS monolith."""
