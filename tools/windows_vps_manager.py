@@ -909,7 +909,7 @@ class VPSManager(tk.Tk):
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
         groups = {}
-        for category in ("Монолит", "GitHub", "Диагностика", "Настройки"):
+        for category in ("Монолит", "Робот", "Сканер", "GitHub", "Диагностика", "Настройки"):
             frame = ttk.Frame(tabs, padding=8)
             tabs.add(frame, text=category)
             groups[category] = frame
@@ -990,6 +990,10 @@ class VPSManager(tk.Tk):
         ):
             add_button("Диагностика", label,
                        lambda selected=mode: self.run_control(selected))
+        add_button("Робот", "Запустить Робота (ПК)",
+                   lambda: self.run_component_start("ROBOT"))
+        add_button("Сканер", "Запустить Сканер (ПК)",
+                   lambda: self.run_component_start("SCANNER"))
         add_button("Настройки", "Обновление приложения", self.update_desktop)
         ttk.Label(self, text="Журнал (только чтение)", padding=(12, 3)).pack(anchor="w")
         frame = ttk.Frame(self, padding=(12, 0, 12, 12))
@@ -1210,9 +1214,19 @@ class VPSManager(tk.Tk):
             return "break"
         return None
 
+    def run_component_start(self, intent: str) -> None:
+        if self.busy:
+            return
+        if self.target.get() != "PC" or intent not in ("ROBOT", "SCANNER"):
+            messagebox.showinfo("PAPER", "Команда доступна только для ПК.")
+            return
+        self.run_local_control("start-" + intent.lower())
+
     def run_local_control(self, mode: str) -> None:
         launchers = {
             "start": ("start_robot_runtime.bat", "ALL"),
+            "start-robot": ("start_robot_runtime.bat", "ROBOT"),
+            "start-scanner": ("start_robot_runtime.bat", "SCANNER"),
             "stop": ("stop_robot_runtime.bat",),
         }
         if mode not in launchers:
