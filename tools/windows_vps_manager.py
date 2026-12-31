@@ -126,6 +126,71 @@ EXACT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
+LOCAL_ROOT = Path(r"C:\BybitScanner")
+LOCAL_ORIGINS = {
+    "https://github.com/svobodaXXI/BybitScanner.git",
+    "https://github.com/svobodaXXI/BybitScanner",
+    "git@github.com:svobodaXXI/BybitScanner.git",
+    "ssh://git@github.com/svobodaXXI/BybitScanner.git",
+}
+
+
+def local_git_observation(root: Path, *, preflight=False, sha="", run=None) -> str:
+    """Read the canonical PC worktree; never fetch, stage, merge or start runtime."""
+    run = subprocess.run if run is None else run
+    if preflight and sha and EXACT_SHA.fullmatch(sha) is None:
+        raise ValueError("INVALID_EXACT_SHA")
+    # Do not let inherited Git environment redirect observation to another worktree
+    # or consult an external fsmonitor. Disable optional index writes.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+              "-C", str(root)]
+
+    def git(*args, allowed=(0,)):
+        result = run(prefix + list(args), env=env, stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True, errors="replace",
+                     timeout=15, creationflags=NO_WINDOW, check=False)
+        if result.returncode not in allowed:
+            raise ValueError("GIT_OBSERVATION_UNPROVEN")
+        return result.returncode, result.stdout.strip()
+
+    _, top = git("rev-parse", "--show-toplevel")
+    if Path(top).resolve() != root.resolve():
+        raise ValueError("UNEXPECTED_WORKTREE")
+    _, head = git("rev-parse", "--verify", "HEAD")
+    if EXACT_SHA.fullmatch(head) is None:
+        raise ValueError("UNPROVEN_HEAD")
+    branch_rc, branch = git("symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
+    _, changes = git("status", "--porcelain=v1", "--untracked-files=normal")
+    rows = changes.splitlines()
+    report = ["CONTOUR=PC", "GIT_WORKTREE=PRESENT", "HEAD=" + head,
+              "BRANCH=" + (branch if branch_rc == 0 else "DETACHED"),
+              "GIT_STATUS=" + ("DIRTY" if rows else "CLEAN_OBSERVED"),
+              "CHANGED_ROWS=" + str(len(rows)), *rows[:100]]
+    if len(rows) > 100:
+        report.append("MORE_CHANGED_ROWS=" + str(len(rows) - 100))
+    if preflight:
+        origin_rc, origin = git("config", "--get", "remote.origin.url", allowed=(0, 1))
+        known = origin_rc == 0 and origin in LOCAL_ORIGINS
+        report.append("ORIGIN=" + ("EXPECTED" if known else "UNPROVEN"))
+        report.append("TARGET_SHA=" + (sha or "NOT_SPECIFIED"))
+        if sha and known:
+            rc, kind = git("cat-file", "-t", sha, allowed=(0, 128))
+            if rc == 0 and kind == "commit":
+                rc, _ = git("merge-base", "--is-ancestor", head, sha, allowed=(0, 1))
+                report.append("TARGET_ANCESTRY=" + ("FAST_FORWARD_OR_EQUAL" if rc == 0 else "NOT_FAST_FORWARD"))
+            else:
+                report.append("TARGET_ANCESTRY=UNKNOWN (commit not available locally)")
+        # This is not a release authorization, live runtime stop proof or installer.
+        report.append("DEPLOY_PREFLIGHT=NOT_PROVEN (read-only local Git evidence)")
+    _, after = git("rev-parse", "--verify", "HEAD")
+    if after != head:
+        raise ValueError("HEAD_CHANGED_DURING_OBSERVATION")
+    return "\n".join(report)
+
+
 def manager_version() -> str:
     """Show the version of this EXE, not the potentially different VPS release."""
     if not getattr(sys, "frozen", False):
@@ -1060,7 +1125,7 @@ class VPSManager(tk.Tk):
             add_button(control_groups[mode], label,
                        lambda selected=mode: self.run_control(selected))
         for label, mode in (
-            ("Автопроверка VPS (только чтение)", "preflight"),
+            ("Предпроверка контура (только чтение)", "preflight"),
             ("Статус по ID операции", "status"),
             ("Все операции монолита", "list"),
         ):
@@ -1231,7 +1296,7 @@ class VPSManager(tk.Tk):
         if self.busy:
             return
         if self.target.get() == "PC":
-            if name == "\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435":
+            if name in ("Состояние", "Диагностика PAPER"):
                 self.busy = True
                 self.command_target = "PC"
                 self.status.set("PC: collecting runtime status")
@@ -1240,6 +1305,10 @@ class VPSManager(tk.Tk):
                 threading.Thread(
                     target=self.worker_local_status, daemon=True
                 ).start()
+            elif name == "Git / локальные изменения":
+                self.run_local_git(preflight=False)
+            elif name == "Предпроверка обновления":
+                self.run_local_git(preflight=True)
             else:
                 messagebox.showinfo("PC", "Local operation not connected.")
             return
@@ -1318,7 +1387,42 @@ class VPSManager(tk.Tk):
             return "break"
         return None
 
+    def run_local_git(self, *, preflight: bool) -> None:
+        if self.busy:
+            return
+        sha = self.sha.get().strip() if preflight else ""
+        if sha and EXACT_SHA.fullmatch(sha) is None:
+            messagebox.showerror("ПК", "Введите точный SHA (40 hex символов)")
+            return
+        self.busy = True
+        self.command_target = None  # observation never mutates runtime
+        self.status.set("ПК: Git · только чтение")
+        for button in self.buttons:
+            button.state(["disabled"])
+        threading.Thread(target=self.worker_local_git,
+                         args=(preflight, sha), daemon=True).start()
+
+    def worker_local_git(self, preflight, sha) -> None:
+        try:
+            result = local_git_observation(LOCAL_ROOT, preflight=preflight, sha=sha)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
+                "INVALID_EXACT_SHA", "GIT_OBSERVATION_UNPROVEN", "UNEXPECTED_WORKTREE",
+                "UNPROVEN_HEAD", "HEAD_CHANGED_DURING_OBSERVATION",
+            } else type(exc).__name__
+            self.events.put(("unproven", "PC Git: " + reason))
+            return
+        self.events.put(("local-git-observed", result))
+
     def run_local_control(self, mode: str) -> None:
+        if mode == "preflight":
+            self.run_local_git(preflight=True)
+            return
+        if mode in ("update", "update-and-start"):
+            messagebox.showinfo("ПК", "Локальная поставка не подключена: нет штатного "
+                                "Windows-координатора. Обновление не выполнялось. "
+                                "Доступна read-only предпроверка в Диагностике.")
+            return
         launchers = {
             "start": ("start_robot_runtime.bat", "ALL"),
             "start-robot": ("start_robot_runtime.bat", "ROBOT"),
@@ -1340,7 +1444,7 @@ class VPSManager(tk.Tk):
             "PAPER", warning or f"Execute {mode} on local PC?"
         ):
             return
-        root = Path(r"C:\BybitScanner")
+        root = LOCAL_ROOT
         launcher, *args = launchers[mode]
         if mode == "robot-close-all":
             args.append(uuid.uuid4().hex)
@@ -1625,6 +1729,7 @@ class VPSManager(tk.Tk):
                 self.busy = False
                 labels = {
                     "local-observed": "PC: status collected; readiness unproven",
+                    "local-git-observed": "ПК: Git-данные получены · поставка не подтверждена",
                     "local-exited": "PC: launcher exited; runtime readiness unproven",
                     "component-observed": "ПК: состояние компонента подтверждено",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",

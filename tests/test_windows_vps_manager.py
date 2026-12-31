@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tools.windows_vps_manager import (ACTIONS, VPSManager, OverviewTracker, control_ssh_command,
+from tools.windows_vps_manager import (ACTIONS, VPSManager, OverviewTracker, local_git_observation, control_ssh_command,
                                        preferred_route, parse_args, ssh_command,
                                        remember_request_id, recover_last_request_id, run_cli,
                                        known_windows_device, preferred_key, PREFLIGHT,
@@ -675,6 +675,78 @@ class TestWindowsVpsManager(unittest.TestCase):
         VPSManager.target_changed(fake)
         fake.status.set.assert_called_once_with("Управление: PC")
         self.assertEqual(fake.overview.mock_calls, [])
+
+    def test_pc_git_observation_is_read_only_and_exact_sha(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            head, sha = "a" * 40, "b" * 40
+            outputs = [(0, str(root)), (0, head), (1, ""),
+                       (0, " M tests/file.py\n?? private.txt"), (0, "https://github.com/svobodaXXI/BybitScanner.git"),
+                       (0, "commit"), (0, ""), (0, head)]
+            run = Mock(side_effect=[SimpleNamespace(returncode=rc, stdout=value)
+                                    for rc, value in outputs])
+            result = local_git_observation(root, preflight=True, sha=sha, run=run)
+            self.assertIn("GIT_STATUS=DIRTY", result)
+            self.assertIn("BRANCH=DETACHED", result)
+            self.assertIn("TARGET_ANCESTRY=FAST_FORWARD_OR_EQUAL", result)
+            self.assertIn("DEPLOY_PREFLIGHT=NOT_PROVEN", result)
+            commands = [c.args[0][6:] for c in run.call_args_list]
+            self.assertEqual(commands, [["rev-parse", "--show-toplevel"],
+                ["rev-parse", "--verify", "HEAD"], ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                ["status", "--porcelain=v1", "--untracked-files=normal"],
+                ["config", "--get", "remote.origin.url"], ["cat-file", "-t", sha],
+                ["merge-base", "--is-ancestor", head, sha], ["rev-parse", "--verify", "HEAD"]])
+            for call in run.call_args_list:
+                self.assertIn("--no-optional-locks", call.args[0])
+                self.assertEqual(call.kwargs["env"]["GIT_OPTIONAL_LOCKS"], "0")
+
+    def test_pc_git_wrong_root_invalid_sha_and_moving_head_fail_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            run = Mock(return_value=SimpleNamespace(returncode=0, stdout=str(root.parent)))
+            with self.assertRaisesRegex(ValueError, "UNEXPECTED_WORKTREE"):
+                local_git_observation(root, run=run)
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "INVALID_EXACT_SHA"):
+                local_git_observation(root, preflight=True, sha="--help", run=run)
+            run.assert_not_called()
+            run.side_effect = [SimpleNamespace(returncode=0, stdout=value)
+                               for value in (str(root), "a"*40, "branch", "", "b"*40)]
+            with self.assertRaisesRegex(ValueError, "HEAD_CHANGED"):
+                local_git_observation(root, run=run)
+
+    def test_pc_git_preflight_unproven_origin_never_checks_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            head = "a" * 40
+            run = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=value)
+                                   for value in (str(root), head, "branch", "", "https://other.invalid/repo", head)])
+            result = local_git_observation(root, preflight=True, sha="b"*40, run=run)
+            self.assertIn("ORIGIN=UNPROVEN", result)
+            self.assertNotIn("FAST_FORWARD", result)
+            self.assertIn("DEPLOY_PREFLIGHT=NOT_PROVEN", result)
+            self.assertNotIn("other.invalid", result)
+            self.assertEqual(run.call_count, 6)
+
+    def test_pc_git_routes_never_use_ssh(self):
+        fake = SimpleNamespace(busy=False, target=Mock(get=Mock(return_value="PC")),
+                               run_local_git=Mock())
+        with patch("tools.windows_vps_manager.ssh_command") as ssh:
+            VPSManager.run_action(fake, "Git / локальные изменения")
+            fake.run_local_git.assert_called_once_with(preflight=False)
+            fake.run_local_git.reset_mock()
+            VPSManager.run_local_control(fake, "preflight")
+            fake.run_local_git.assert_called_once_with(preflight=True)
+            ssh.assert_not_called()
+
+    def test_pc_update_explicitly_refuses_without_installer(self):
+        fake = SimpleNamespace()
+        with (patch("tools.windows_vps_manager.messagebox.showinfo") as info,
+              patch("tools.windows_vps_manager.threading.Thread") as thread):
+            for mode in ("update", "update-and-start"):
+                VPSManager.run_local_control(fake, mode)
+            self.assertEqual(info.call_count, 2)
+            thread.assert_not_called()
 
     def test_local_status_reuses_existing_observer(self):
         fake = SimpleNamespace(events=Mock())
