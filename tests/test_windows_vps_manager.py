@@ -238,6 +238,8 @@ class TestWindowsVpsManager(unittest.TestCase):
                 fake = SimpleNamespace(
                     events=queue.Queue(), write_result=Mock(), status=status,
                     buttons=[button], after=Mock(), drain=Mock(), busy=True,
+                    target=Mock(get=Mock(return_value="VPS")),
+                    overview={"PC": {"robot": Mock()}, "VPS": {"robot": Mock()}},
                 )
                 fake.events.put((kind, "diagnostic output"))
                 VPSManager.drain(fake)
@@ -245,6 +247,8 @@ class TestWindowsVpsManager(unittest.TestCase):
                 self.assertTrue(status.set.call_args.args[0].startswith(expected))
                 button.state.assert_called_with(["!disabled"])
                 fake.write_result.assert_called_once_with("diagnostic output")
+                fake.overview["VPS"]["robot"].set.assert_called_once_with("UNKNOWN")
+                fake.overview["PC"]["robot"].set.assert_not_called()
 
     def test_git_actions_are_safe_directory_scoped(self) -> None:
         for action, remote in ACTIONS.items():
