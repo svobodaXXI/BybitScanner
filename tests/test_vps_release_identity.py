@@ -206,3 +206,29 @@ def test_non_windows_paper_or_live_configuration_preserves_existing_identity(pla
          mock.patch("tools.vps_release_identity.windows_checkout_sha") as witness:
         assert paper_backend_build_sha() == "existing"
         witness.assert_not_called()
+
+
+@pytest.mark.parametrize("data,attribute,accepted", [
+    (b"caf\xe9\n", None, True),  # legacy 8-bit text (not UTF-8)
+    (b"\x01\x02\n", None, False),  # NUL-free binary according to Git
+    (b"caf\xe9\n", "-text", False),  # explicit binary attribute
+])
+def test_windows_crlf_uses_git_text_classification(windows_checkout, data, attribute, accepted):
+    from tools.vps_release_identity import windows_checkout_sha
+    root, _, _ = windows_checkout
+    legacy = root / "legacy.dat"
+    legacy.write_bytes(data)
+    if attribute:
+        (root / ".gitattributes").write_bytes(("legacy.dat " + attribute + "\n").encode())
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root)
+    git("add", ".")
+    git("commit", "-qm", "legacy fixture")
+    sha = git("rev-parse", "HEAD").decode().strip()
+    legacy.write_bytes(data.replace(b"\n", b"\r\n"))
+    assert windows_checkout_sha(root) == (sha if accepted else "")
+    if accepted:
+        with pytest.raises(ReleaseIdentityBlocked, match="staging_tracked_content_mismatch"):
+            create_manifest(root, sha)
+        legacy.write_bytes(b"changed\r\n")
+        assert windows_checkout_sha(root) == ""
