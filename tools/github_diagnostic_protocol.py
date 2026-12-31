@@ -108,7 +108,14 @@ def _request(payload: dict, audience: str, now: int) -> None:
     operation = payload.get("operation")
     if operation == "palantir_native_entry" and audience == VPS_DIAGNOSTIC_AUDIENCE:
         raise ValueError("separate PC audience required")
-    if operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
+    if operation == "palantir_bundle":
+        # The full diagnostic bundle is sealed-only and recipient-bound.
+        if RECIPIENT_FIELD not in payload:
+            raise ValueError("bundle requires recipient binding")
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD}
+        if "bundle_page" in payload:
+            fields = fields | {"bundle_page"}
+    elif operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
@@ -125,6 +132,9 @@ def _request(payload: dict, audience: str, now: int) -> None:
             or (RECIPIENT_FIELD in payload
                 and (type(payload[RECIPIENT_FIELD]) is not str
                      or not _HEX64.fullmatch(payload[RECIPIENT_FIELD])))
+            or ("bundle_page" in payload
+                and (type(payload["bundle_page"]) is not int
+                     or not 0 <= payload["bundle_page"] < BUNDLE_MAX_PAGES))
             or type(now) is not int
             or type(payload["issued_at"]) is not int
             or type(payload["expires_at"]) is not int
@@ -302,6 +312,111 @@ NATIVE_QUOTE_REASONS = frozenset("commit_quote_" + suffix for suffix in (
 )) | {"commit_reservation_quote_unproven"}
 
 
+# Full bounded diagnostic bundle from the existing read-only sources. Every
+# source appears exactly once across pages; pages never split a source and
+# never truncate, so an over-limit source fails closed instead of degrading.
+# One page must fit the sealed-envelope plaintext bound (envelope wrapper
+# plus AES-GCM/HPKE overhead stay within MAX_WIRE and the journal state).
+BUNDLE_SOURCES = ("paper_activity", "palantir_box_summary",
+                  "palantir_pin_status", "palantir_native_entry")
+BUNDLE_MAX_PAGES = 8
+BUNDLE_MAX_PAGE = 1344
+
+
+def assemble_bundle(*, paper_activity=None, palantir_box_summary=None,
+                    palantir_pin_status=None, native_entry=None):
+    """Collect each existing source exactly once; readers stay unvalidated
+    here because paper/native snapshots are request- and time-bound."""
+    readers = (paper_activity, palantir_box_summary, palantir_pin_status,
+               native_entry)
+    if any(reader is None for reader in readers):
+        raise ValueError("bundle reader unavailable")
+    sources = {}
+    for name, reader in zip(BUNDLE_SOURCES, readers):
+        sources[name] = reader()
+    return {"version": 1, "sources": sources}
+
+
+def split_bundle(bundle, *, max_page=BUNDLE_MAX_PAGE):
+    """Whole-source greedy paging; no truncation, no duplicated source."""
+    if (type(bundle) is not dict
+            or set(bundle) != {"version", "sources"}
+            or bundle["version"] != 1
+            or type(bundle["sources"]) is not dict
+            or set(bundle["sources"]) != set(BUNDLE_SOURCES)):
+        raise ValueError("invalid diagnostic bundle")
+    pages, current, current_len = [], {}, len('{"page":0,"sources":{},"total":0,"version":1}')
+    for name in BUNDLE_SOURCES:
+        source = _canonical({name: bundle["sources"][name]})
+        entry_len = len(source) + 1
+        if entry_len + 1 > max_page:
+            raise ValueError("diagnostic source exceeds page bound")
+        if current and current_len + entry_len > max_page:
+            pages.append(current)
+            current, current_len = {}, len('{"page":0,"sources":{},"total":0,"version":1}')
+        current[name] = bundle["sources"][name]
+        current_len += entry_len
+    if current:
+        pages.append(current)
+    total = len(pages)
+    if not 1 <= total <= BUNDLE_MAX_PAGES:
+        raise ValueError("diagnostic bundle exceeds page bound")
+    return [{"version": 1, "page": index, "total": total, "sources": sources}
+            for index, sources in enumerate(pages)]
+
+
+def merge_bundle_pages(pages):
+    """Reconstruct the full bundle; duplicate or missing sources fail closed."""
+    if (type(pages) is not list or not 1 <= len(pages) <= BUNDLE_MAX_PAGES
+            or any(type(page) is not dict for page in pages)):
+        raise ValueError("invalid bundle pages")
+    merged, seen_pages, total = {}, set(), None
+    for page in pages:
+        if (set(page) != {"version", "page", "total", "sources"}
+                or page["version"] != 1
+                or type(page["page"]) is not int or type(page["total"]) is not int
+                or not 0 <= page["page"] < page["total"] <= BUNDLE_MAX_PAGES
+                or type(page["sources"]) is not dict or not page["sources"]):
+            raise ValueError("invalid bundle page")
+        if total is None:
+            total = page["total"]
+        elif page["total"] != total:
+            raise ValueError("inconsistent bundle page count")
+        if page["page"] in seen_pages:
+            raise ValueError("duplicate bundle page")
+        seen_pages.add(page["page"])
+        for name, snapshot in page["sources"].items():
+            if name not in BUNDLE_SOURCES or name in merged:
+                raise ValueError("duplicated or unknown bundle source")
+            merged[name] = snapshot
+    if seen_pages != set(range(total)) or set(merged) != set(BUNDLE_SOURCES):
+        raise ValueError("incomplete diagnostic bundle")
+    return {"version": 1, "sources": {name: merged[name] for name in BUNDLE_SOURCES}}
+
+
+def _safe_bundle_page(raw, request, observed_at):
+    """Validate one bundle page through the existing per-source validators."""
+    if (type(raw) is not dict
+            or set(raw) != {"version", "page", "total", "sources"}
+            or raw["version"] != 1
+            or type(raw["page"]) is not int or type(raw["total"]) is not int
+            or not 0 <= raw["page"] < raw["total"] <= BUNDLE_MAX_PAGES
+            or type(raw["sources"]) is not dict or not raw["sources"]
+            or any(name not in BUNDLE_SOURCES for name in raw["sources"])
+            or len(_canonical(raw)) > BUNDLE_MAX_PAGE):
+        raise ValueError("unsafe bundle page")
+    for name, snapshot in raw["sources"].items():
+        if name == "paper_activity":
+            _safe_paper_activity(snapshot, request, observed_at)
+        elif name == "palantir_box_summary":
+            _safe_palantir_box_summary(snapshot)
+        elif name == "palantir_pin_status":
+            _safe_pin_status(snapshot)
+        else:
+            _safe_native_entry(snapshot, observed_at)
+    return raw
+
+
 def _safe_native_entry(raw, observed_at):
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
@@ -339,6 +454,8 @@ def _safe_reply(snapshot, request, observed_at=None):
         return _safe_pin_status(snapshot)
     if request["operation"] == "palantir_native_entry":
         return _safe_native_entry(snapshot, observed_at)
+    if request["operation"] == "palantir_bundle":
+        return _safe_bundle_page(snapshot, request, observed_at)
     return _safe_owner_snapshot(snapshot, request)
 
 
@@ -387,6 +504,20 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         if native_entry is None:
             raise ValueError("native entry reader unavailable")
         snapshot = native_entry()
+    elif request["operation"] == "palantir_bundle":
+        if any(reader is None for reader in (
+                paper_activity, palantir_box_summary, palantir_pin_status,
+                native_entry)):
+            raise ValueError("bundle reader unavailable")
+        bundle = assemble_bundle(paper_activity=lambda: paper_activity(),
+                                 palantir_box_summary=lambda: palantir_box_summary(),
+                                 palantir_pin_status=lambda: palantir_pin_status(),
+                                 native_entry=lambda: native_entry())
+        bundle_pages = split_bundle(bundle)
+        page = request.get("bundle_page", 0)
+        if page >= len(bundle_pages):
+            raise ValueError("bundle page unproven")
+        snapshot = bundle_pages[page]
     else:
         if owner_status is None:
             raise ValueError("owner status reader unavailable")
@@ -398,6 +529,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         snapshot = _safe_paper_activity(snapshot, request, observed_at)
     if request["operation"] == "palantir_native_entry":
         snapshot = _safe_native_entry(snapshot, observed_at)
+    if request["operation"] == "palantir_bundle":
+        snapshot = _safe_bundle_page(snapshot, request, observed_at)
     payload = {
         "version": 1, "operation": request["operation"], "audience": audience,
         "request_id": request["request_id"], "request_digest": digest,
@@ -414,6 +547,10 @@ def verify_response(wire: bytes, *, expected_request: bytes, issuer_public: EccK
         raise ValueError("request and response keys must differ")
     request = _verify("request", expected_request, issuer_public)
     _request(request, audience, now)
+    if RECIPIENT_FIELD in request:
+        # Recipient-bound answers exist only as sealed HPKE envelopes; a
+        # plaintext response is never accepted for them at protocol level.
+        raise ValueError("recipient-bound request requires sealed envelope")
     data = _verify("response", wire, responder_public)
     if (set(data) != _RESPONSE_FIELDS
             or type(data["version"]) is not int or data["version"] != 1

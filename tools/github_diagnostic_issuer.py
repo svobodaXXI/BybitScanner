@@ -33,7 +33,7 @@ def make_request(public, request, seed, now):
             or type(seed) is not str or not HEX64.fullmatch(seed)
             or type(request) is not dict):
         raise ValueError("invalid issuer configuration")
-    base_fields = set(request) - {protocol.RECIPIENT_FIELD}
+    base_fields = set(request) - {protocol.RECIPIENT_FIELD, "bundle_page"}
     if base_fields not in ({"request_id", "issued_at", "expires_at"},
                            {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
                            {"request_id", "issued_at", "expires_at", "operation"}):
@@ -42,7 +42,14 @@ def make_request(public, request, seed, now):
             and (type(request[protocol.RECIPIENT_FIELD]) is not str
                  or not HEX64.fullmatch(request[protocol.RECIPIENT_FIELD]))):
         raise ValueError("invalid issuer configuration")
-    if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary", "palantir_native_entry"):
+    if "bundle_page" in request:
+        if (request.get("operation") != "palantir_bundle"
+                or type(request["bundle_page"]) is not int
+                or not 0 <= request["bundle_page"] < protocol.BUNDLE_MAX_PAGES):
+            raise ValueError("invalid issuer configuration")
+    if "operation" in request and request["operation"] not in (
+            "paper_activity", "palantir_box_summary", "palantir_native_entry",
+            "palantir_bundle"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
