@@ -143,6 +143,18 @@ class ComponentControlTests(TestCase):
                 execute("autopilot-paper-auto", sha=SHA, database_identity=DB, token=token, fetch=fetch)
             self.assertTrue(all(len(x.args) == 1 for x in fetch.call_args_list))
 
+    def test_paper_auto_refuses_admission_loss_at_last_identity_probe(self):
+        ready = {**health(), "robot_admission_ready": True, "scanner_acceptance_ready": True}
+        fetch = Mock(side_effect=[
+            ready, ready, {"ok": True, "mode": "SCANNER_RUNNING"},
+            {"ok": True, "healthy": True},
+            {"ok": True, "mode": "OFF", "trading_account_id": {"value": "paper"}},
+            {**ready, "robot_admission_ready": False},
+        ])
+        with self.assertRaises(ControlBlocked):
+            execute("autopilot-paper-auto", sha=SHA, database_identity=DB, token="t"*40, fetch=fetch)
+        self.assertTrue(all(len(x.args) == 1 for x in fetch.call_args_list))
+
     def test_close_all_uses_bound_uuid_and_preserves_manual_positions(self):
         state = {"ok": True, "mode": "ROBOT_RUNNING", "recovery_status": "READY"}
         response = {"ok": True, "client_action_id": "cc-" + "1"*32,

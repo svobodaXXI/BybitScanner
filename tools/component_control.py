@@ -56,7 +56,7 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
     if (action not in ACTIONS or not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(database_identity, str) or not IDENTITY.fullmatch(database_identity)):
         raise ControlBlocked("invalid_target")
-    def health():
+    def health(require_admission=False):
         body = fetch("/api/health")
         if (body.get("ok") is not True or body.get("component") != "paper_backend"
                 or body.get("mode") != "paper" or body.get("paper_live_safe") is not True
@@ -64,6 +64,9 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
                 or type(body.get("process_instance_id")) is not str
                 or not body["process_instance_id"]):
             raise ControlBlocked("paper_owner_identity_unproven")
+        if require_admission and (body.get("robot_admission_ready") is not True
+                                  or body.get("scanner_acceptance_ready") is not True):
+            raise ControlBlocked("paper_admission_changed_before_dispatch")
         return body["process_instance_id"]
 
     if action == "robot-close-all":
@@ -77,7 +80,7 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
 
         def guarded_fetch(path, *, data=None, token=None):
             if data is not None:
-                if health() != instance:
+                if health(require_admission=True) != instance:
                     raise ControlBlocked("owner_changed_before_dispatch")
                 return fetch(path, data, token=token)
             return fetch(path)
