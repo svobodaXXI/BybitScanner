@@ -175,7 +175,7 @@ def recover_last_request_context(
     if (len(rows) not in (3, 4) or rows[1] not in CONTROL_ACTIONS.values()
             or (len(rows) == 4 and rows[3] not in ("PENDING", "DONE"))
             or (EXACT_SHA.fullmatch(rows[2]) is None
-                and not (rows[2] == "installed" and rows[1] in ("start", "stop")))):
+                and not (rows[2] == "installed" and rows[1] in INSTALLED_ACTIONS))):
         return rows[0], "", ""  # malformed context cannot authorize a postcheck
     return rows[0], rows[1], rows[2]
 
@@ -219,7 +219,7 @@ def remember_request_id(
         raise ValueError("invalid_request_id")
     if action and (action not in CONTROL_ACTIONS.values()
                    or (EXACT_SHA.fullmatch(sha) is None
-                       and not (sha == "installed" and action in ("start", "stop")))):
+                       and not (sha == "installed" and action in INSTALLED_ACTIONS))):
         raise ValueError("invalid_owner_context")
     target = path if path is not None else request_id_store()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -235,7 +235,11 @@ CONTROL_ACTIONS = {
     "Остановить PAPER-ядро": "stop",
     "Обновить и запустить PAPER": "update-and-start",
     "Сопрячь один ПК (EDITOR_ONLY)": "provision-owner-pc",
+    "Остановить Робота": "robot-stop",
+    "Выключить Автопилот": "autopilot-off",
 }
+COMPONENT_ACTIONS = ("robot-stop", "autopilot-off")
+INSTALLED_ACTIONS = ("start", "stop", *COMPONENT_ACTIONS)
 CONTROL_MODULE = "cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -m tools.vps_owner_control"
 
 
@@ -514,7 +518,7 @@ def control_ssh_command(host: str, user: str, key: str, operation: str,
                         origin: str = "", verify_start_sha: str = "") -> list[str]:
     argv = ssh_command(host, user, "Состояние", key)
     if operation in CONTROL_ACTIONS.values():
-        if sha == "installed" and operation in ("start", "stop"):
+        if sha == "installed" and operation in INSTALLED_ACTIONS:
             pass
         elif EXACT_SHA.fullmatch(sha) is None:
             raise ValueError("Нужен точный SHA релиза (40 символов)")
@@ -725,7 +729,7 @@ def run_cli(options: argparse.Namespace) -> int:
     req = options.request_id or (uuid.uuid4().hex if options.operation in
                                   CONTROL_ACTIONS.values() else
                                   recover_last_request_id() if options.operation == "status" else "")
-    sha = options.sha or ("installed" if options.operation in ("start", "stop") else "")
+    sha = options.sha or ("installed" if options.operation in INSTALLED_ACTIONS else "")
     verify_start_sha = ""
     if options.operation == "status":
         saved_id, saved_action, saved_sha = recover_last_request_context()
@@ -979,6 +983,8 @@ class VPSManager(tk.Tk):
             "stop": "Монолит",
             "update-and-start": "Монолит",
             "provision-owner-pc": "Настройки",
+            "robot-stop": "Робот",
+            "autopilot-off": "Робот",
         }
         for label, mode in CONTROL_ACTIONS.items():
             add_button(control_groups[mode], label,
@@ -1228,6 +1234,8 @@ class VPSManager(tk.Tk):
             "start-robot": ("start_robot_runtime.bat", "ROBOT"),
             "start-scanner": ("start_robot_runtime.bat", "SCANNER"),
             "stop": ("stop_robot_runtime.bat",),
+            "robot-stop": ("command_center_runtime.bat", "robot-stop"),
+            "autopilot-off": ("command_center_runtime.bat", "autopilot-off"),
         }
         if mode not in launchers:
             messagebox.showinfo("PC", "Local operation not connected.")
@@ -1265,6 +1273,20 @@ class VPSManager(tk.Tk):
         self.events.put(("local-observed", result))
 
     def worker_local(self, root, path, args) -> None:
+        if getattr(path, "name", "") == "command_center_runtime.bat":
+            try:
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(path), *args],
+                    cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
+                    text=True, errors="replace", timeout=90, check=False,
+                )
+                expected = "COMPONENT_POSTCONDITION=" + args[0]
+                ok = result.returncode == 0 and expected in result.stdout.splitlines()
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+            self.events.put(("component-observed" if ok else "unproven",
+                             "PC: " + (expected if ok else "COMPONENT_CONTROL_UNPROVEN; no retry")))
+            return
         try:
             result = subprocess.run(
                 ["cmd.exe", "/d", "/c", str(path), *args],
@@ -1284,8 +1306,8 @@ class VPSManager(tk.Tk):
         if self.target.get() == "PC":
             self.run_local_control(mode)
             return
-        sha = self.sha.get().strip() or (
-            "installed" if mode in ("start", "stop") else "")
+        sha = ("installed" if mode in COMPONENT_ACTIONS else
+               self.sha.get().strip() or ("installed" if mode in INSTALLED_ACTIONS else ""))
         request = (uuid.uuid4().hex if mode in CONTROL_ACTIONS.values()
                    else self.request_id.get().strip() if mode == "status"
                    else self.last_request_id)
@@ -1517,6 +1539,7 @@ class VPSManager(tk.Tk):
                 labels = {
                     "local-observed": "PC: status collected; readiness unproven",
                     "local-exited": "PC: launcher exited; runtime readiness unproven",
+                    "component-observed": "ПК: состояние компонента подтверждено",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",
                     "degraded": "PAPER подтверждён · Telegram недоступен; полная приёмка не пройдена",
                     "observed": "Данные VPS получены · готовность ещё не доказана",

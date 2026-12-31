@@ -23,6 +23,8 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ORIGIN = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 ACTIONS = ("update", "start", "stop", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal")
+from tools.component_control import ACTIONS as COMPONENT_ACTIONS
+ACTIONS += COMPONENT_ACTIONS
 UNIT_PREFIX = "bybitscanner-owner-"
 
 
@@ -370,7 +372,7 @@ def submit(action: str, sha: str, request: str, origin: str,
            staged_coordinator: bool = False) -> int:
     if action not in ACTIONS:
         raise ValueError("invalid_action")
-    if sha == "installed" and action in ("start", "stop", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare"):
+    if sha == "installed" and action in ("start", "stop", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", *COMPONENT_ACTIONS):
         from pathlib import Path
         from tools.vps_release_identity import verify_release
         sha = verify_release(Path(REPO))

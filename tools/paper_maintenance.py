@@ -4758,9 +4758,10 @@ def _continue_standalone_unsealed_stop(
 
 def main(argv=None, *, _owner_update_and_start: bool = False,
          _sealed_backend_editor_only: bool = False) -> int:
+    from tools.component_control import ACTIONS as component_actions
     parser = _MaintenanceParser(description="Fail-closed one-action PAPER maintenance")
     parser.add_argument("sha")
-    parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal"),
+    parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal", *component_actions),
                         help="single owner action: canonical STOP, PAPER START, or exact stable UPDATE")
     parser.add_argument("--env-file", type=Path, default=Path("/etc/bybitscanner/paper.env"))
     parser.add_argument("--wait-seconds", type=float, default=0)
@@ -4825,6 +4826,18 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
                     if predecessor != args.expected_installed_sha:
                         print("BLOCKED: approved_predecessor_changed; no mutation")
                         return 2
+                if args.action in component_actions:
+                    from tools.component_control import run
+                    from tools.vps_release_identity import verify_release
+                    try:
+                        if os.geteuid() != 0 or verify_release(REPO) != args.sha:
+                            print("BLOCKED: component_release_identity_unproven")
+                            return 2
+                        env = _environment(args.env_file)
+                    except Exception:
+                        print("BLOCKED: component_release_or_configuration_unproven")
+                        return 2
+                    return run(args.action, sha=args.sha, root=REPO, env=env)
                 if args.action == "github-diagnostic-enable":
                     from tools.github_diagnostic_runtime import enable_diagnostic
                     status = enable_diagnostic(args.sha)

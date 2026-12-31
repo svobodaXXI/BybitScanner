@@ -42,6 +42,17 @@ class OwnerControlTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_component_submit_remains_detached_under_exact_owner_request(self):
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return completed(cmd, out="LoadState=not-found\n" if cmd[0] == "systemctl" else "")
+        for action, request in (("robot-stop", "c" * 32), ("autopilot-off", "d" * 32)):
+            self.assertEqual(control.submit(action, SHA, request, "test", run=run, uid=0), 0)
+            self.assertEqual(calls[-1][-4:], ["tools.paper_maintenance", SHA, "--action", action])
+            self.assertIn("--no-block", calls[-1])
+            self.assertIn("--unit=" + control.unit_name(request), calls[-1])
+
     def test_unknown_status_reports_only_valid_bound_request_intent(self):
         import json
         from contextlib import redirect_stdout
