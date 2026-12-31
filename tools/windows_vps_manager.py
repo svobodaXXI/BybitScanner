@@ -867,38 +867,7 @@ class VPSManager(tk.Tk):
         self._copy_seq = 0
         top = ttk.Frame(self, padding=12)
         top.pack(fill="x")
-        ttk.Label(top, text="VPS адрес:").grid(row=0, column=0, sticky="w")
-        host_entry = ttk.Entry(top, textvariable=self.host, width=30)
-        host_entry.grid(row=0, column=1, padx=6)
-        ttk.Label(top, text="SSH пользователь:").grid(row=0, column=2)
-        user_entry = ttk.Entry(top, textvariable=self.user, width=18)
-        user_entry.grid(row=0, column=3, padx=6)
-        ttk.Label(top, text="SSH ключ:").grid(row=1, column=0, sticky="w", pady=(7, 0))
-        key_entry = ttk.Entry(top, textvariable=self.key, width=60)
-        key_entry.grid(
-            row=1, column=1, columnspan=3, padx=6, pady=(7, 0), sticky="we"
-        )
-        ttk.Label(top, textvariable=self.status).grid(row=2, column=0, columnspan=4, sticky="w", pady=9)
-        ttk.Label(top, text="Целевой SHA (для обновления):").grid(row=3, column=0, sticky="w")
-        self.sha_entry = ttk.Entry(top, textvariable=self.sha, width=48)
-        self.sha_entry.grid(row=3, column=1, columnspan=2, sticky="we")
-        self.sha_entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
-        ttk.Button(top, text="Вставить SHA", command=self.paste_sha).grid(
-            row=3, column=3, padx=6, sticky="w")
-        for entry in (host_entry, user_entry, key_entry):
-            entry.bind("<Control-KeyPress>", self.paste_text_hotkey)
-        ttk.Label(top, text="Устройство: " + self.origin).grid(
-            row=4, column=0, columnspan=4, sticky="w")
-        ttk.Label(top, text="ID операции (для статуса):").grid(
-            row=5, column=0, sticky="w", pady=(5, 0))
-        id_controls = ttk.Frame(top)
-        id_controls.grid(row=5, column=1, columnspan=3, sticky="w", pady=(5, 0))
-        self.request_id_entry = ttk.Entry(
-            id_controls, textvariable=self.request_id, width=36, show="")
-        self.request_id_entry.pack(side="left", padx=6)
-        self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
-        ttk.Button(id_controls, text="Вставить ID",
-                   command=self.paste_request_id).pack(side="left", padx=6)
+        ttk.Label(top, textvariable=self.status).pack(anchor="w")
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
         groups = {}
@@ -908,8 +877,45 @@ class VPSManager(tk.Tk):
             groups[category] = frame
             for column in range(3):
                 frame.columnconfigure(column, weight=1)
+
+        settings = ttk.Frame(groups["Настройки"])
+        settings.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(settings, text="VPS адрес:").grid(row=0, column=0, sticky="w")
+        host_entry = ttk.Entry(settings, textvariable=self.host, width=30)
+        host_entry.grid(row=0, column=1, padx=6)
+        ttk.Label(settings, text="SSH пользователь:").grid(row=0, column=2)
+        user_entry = ttk.Entry(settings, textvariable=self.user, width=18)
+        user_entry.grid(row=0, column=3, padx=6)
+        ttk.Label(settings, text="SSH ключ:").grid(row=1, column=0, sticky="w")
+        key_entry = ttk.Entry(settings, textvariable=self.key, width=60)
+        key_entry.grid(row=1, column=1, columnspan=3, padx=6, sticky="ew")
+        for entry in (host_entry, user_entry, key_entry):
+            entry.bind("<Control-KeyPress>", self.paste_text_hotkey)
+        ttk.Label(settings, text="Устройство: " + self.origin).grid(
+            row=2, column=0, columnspan=4, sticky="w")
+
+        for category in ("Монолит", "GitHub"):
+            update_form = ttk.Frame(groups[category])
+            update_form.grid(row=0, column=0, columnspan=3, sticky="ew")
+            ttk.Label(update_form, text="Целевой SHA (для обновления):").pack(side="left")
+            entry = ttk.Entry(update_form, textvariable=self.sha, width=48)
+            entry.pack(side="left", padx=6)
+            entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
+            ttk.Button(update_form, text="Вставить SHA",
+                       command=self.paste_sha).pack(side="left")
+            self.sha_entry = entry
+
+        id_controls = ttk.Frame(groups["Диагностика"])
+        id_controls.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(id_controls, text="ID операции:").pack(side="left")
+        self.request_id_entry = ttk.Entry(
+            id_controls, textvariable=self.request_id, width=36, show="")
+        self.request_id_entry.pack(side="left", padx=6)
+        self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
+        ttk.Button(id_controls, text="Вставить ID",
+                   command=self.paste_request_id).pack(side="left", padx=6)
         self.buttons = []
-        counts = dict.fromkeys(groups, 0)
+        counts = dict.fromkeys(groups, 3)
 
         def add_button(category, label, command):
             index = counts[category]
