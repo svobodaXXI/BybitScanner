@@ -29,21 +29,28 @@ try {
     $shell = New-Object -ComObject WScript.Shell
     $icon = "$env:SystemRoot\System32\shell32.dll,0"
     function Write-Link($Path, $Target, $Arguments, $Workdir) {
-        $link = $shell.CreateShortcut($Path)
+        $stage = Join-Path $root ([guid]::NewGuid().ToString('N') + '.lnk')
+        $link = $shell.CreateShortcut($stage)
         $link.TargetPath = $Target
         $link.Arguments = $Arguments
         $link.WorkingDirectory = $Workdir
         $link.IconLocation = $icon
         $link.Save()
+        Move-Item -LiteralPath $stage -Destination $Path -Force
+    }
+    function Read-TestLink([string]$Path) {
+        $stage = Join-Path $root ([guid]::NewGuid().ToString('N') + '.lnk')
+        Copy-Item -LiteralPath $Path -Destination $stage
+        return $shell.CreateShortcut($stage)
     }
     Write-Link $robot (Join-Path $repo 'start_robot_runtime.bat') 'ALL' $repo
     Write-Link $stop (Join-Path $repo 'stop_robot_runtime.bat') '' $repo
     Write-Link $scanner (Join-Path $repo 'start_scanner.bat') '' $repo
     Write-Link $oldManager $manager '' $managerRoot
-    $icon = $shell.CreateShortcut($robot).IconLocation
+    $icon = (Read-TestLink $robot).IconLocation
 
     & $sync -RepoRoot $repo -DesktopDirectory $desktop
-    Assert ($shell.CreateShortcut($robot).Arguments -eq 'ALL') 'legacy intent changed'
+    Assert ((Read-TestLink $robot).Arguments -eq 'ALL') 'legacy intent changed'
     Assert (Test-Path -LiteralPath $stop) 'legacy stop missing'
     Assert (Test-Path -LiteralPath $oldManager) 'legacy manager missing'
 
@@ -61,7 +68,7 @@ try {
 
     $result = & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter
     Assert ($result -contains 'OWNER SHORTCUTS = COMMAND_CENTER') 'migration receipt missing'
-    $link = $shell.CreateShortcut($robot)
+    $link = (Read-TestLink $robot)
     Assert ($link.TargetPath -eq $manager) 'wrong manager target'
     Assert ($link.Arguments -eq '') 'runtime arguments leaked'
     Assert ($link.WorkingDirectory -eq $managerRoot) 'wrong workdir'
@@ -77,7 +84,7 @@ try {
     & $sync -RepoRoot $repo -DesktopDirectory $desktop
     & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter
     Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $migratedHash) 'migration was reverted or rewritten'
-    Assert ($shell.CreateShortcut($scanner).TargetPath -eq (Join-Path $repo 'start_scanner.bat')) 'scanner target changed'
+    Assert ((Read-TestLink $scanner).TargetPath -eq (Join-Path $repo 'start_scanner.bat')) 'scanner target changed'
     Assert (@(Get-ChildItem -LiteralPath (Join-Path $managerRoot 'shortcut-backups') -Directory).Count -eq 1) 'migration was repeated'
 
     Remove-Item -LiteralPath $manager

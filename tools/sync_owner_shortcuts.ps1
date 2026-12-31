@@ -32,6 +32,14 @@ $robotPath = Join-Path $desktop $robotShortcut
 $stopPath = Join-Path $desktop $stopShortcut
 $managerPath = Join-Path $desktop $managerShortcut
 $shell = New-Object -ComObject WScript.Shell
+# WScript.Shell can fail to save Cyrillic filenames on a Windows machine
+# using a different ANSI code page. COM works on private ASCII-named copies;
+# PowerShell/.NET carries the actual Unicode paths.
+$stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('bs-owner-links-' + [guid]::NewGuid().ToString('N'))
+if ($stageRoot -match '[^\x00-\x7F]') {
+    throw 'SHORTCUT_STAGING_PATH_NOT_ASCII'
+}
+New-Item -ItemType Directory -Path $stageRoot | Out-Null
 
 function Same-Path([string]$Left, [string]$Right) {
     return ($Left -and $Right -and [string]::Equals(
@@ -43,7 +51,14 @@ function Read-Link([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Owner shortcut not found: $Path"
     }
-    return $shell.CreateShortcut($Path)
+    $stage = Join-Path $stageRoot ([guid]::NewGuid().ToString('N') + '.lnk')
+    Copy-Item -LiteralPath $Path -Destination $stage
+    return $shell.CreateShortcut($stage)
+}
+
+function Save-Link($Link, [string]$Path) {
+    $Link.Save()
+    Copy-Item -LiteralPath $Link.FullName -Destination $Path -Force
 }
 
 function Assert-ManagerLink($Link) {
@@ -55,6 +70,7 @@ function Assert-ManagerLink($Link) {
 # The installed executable path stays unchanged so the existing self-updater
 # continues to own it. A migrated shortcut must never be reverted by a later
 # ordinary synchronization (including when the executable is temporarily absent).
+try {
 $robotLink = Read-Link $robotPath
 $migrated = Same-Path $robotLink.TargetPath $managerExe
 
@@ -113,7 +129,7 @@ if ($CommandCenter -or $migrated) {
             $robotLink.Arguments = ''
             $robotLink.WorkingDirectory = $managerRoot
             $robotLink.IconLocation = $icon
-            $robotLink.Save()
+            Save-Link $robotLink $robotPath
             $verify = Read-Link $robotPath
             Assert-ManagerLink $verify
             if (-not (Same-Path $verify.WorkingDirectory $managerRoot) -or
@@ -171,13 +187,13 @@ foreach ($name in $targets.Keys) {
         throw "Owner shortcut not found: $shortcutPath"
     }
 
-    $shortcut = $shell.CreateShortcut($shortcutPath)
+    $shortcut = Read-Link $shortcutPath
     $shortcut.TargetPath = $launcher
     $shortcut.Arguments = $expectedArguments
     $shortcut.WorkingDirectory = $repo
-    $shortcut.Save()
+    Save-Link $shortcut $shortcutPath
 
-    $verify = $shell.CreateShortcut($shortcutPath)
+    $verify = Read-Link $shortcutPath
     $actualTarget = [System.IO.Path]::GetFullPath($verify.TargetPath)
     $actualWorkdir = [System.IO.Path]::GetFullPath($verify.WorkingDirectory)
     if (
@@ -201,4 +217,8 @@ if ($migrated) {
 }
 else {
     'OWNER SHORTCUTS = CANONICAL'
+}
+}
+finally {
+    Remove-Item -LiteralPath $stageRoot -Recurse -Force
 }
