@@ -1,5 +1,6 @@
 """Gitless PAPER release attestation: offline fixtures only; no VPS runtime."""
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -139,3 +140,69 @@ def test_exec_backend_passes_only_verified_sha_into_same_pid():
                 assert execve.call_args.args[1][-2:] == [
                     "-m", "terminal.runtime.paper_http_server",
                 ]
+
+
+@pytest.fixture
+def windows_checkout(tmp_path):
+    root = tmp_path
+    source = root / "terminal/runtime/paper_http_server.py"
+    verifier = root / "tools/vps_release_identity.py"
+    source.parent.mkdir(parents=True)
+    verifier.parent.mkdir(parents=True)
+    source.write_bytes(b"backend\n")
+    verifier.write_bytes(b"verifier\n")
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root)
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    git("config", "core.autocrlf", "true")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    return root, source, git("rev-parse", "HEAD").decode().strip()
+
+
+def test_windows_checkout_identity_accepts_git_crlf_but_not_modified_code(windows_checkout):
+    from tools.vps_release_identity import windows_checkout_sha
+    root, source, sha = windows_checkout
+    source.write_bytes(b"backend\r\n")
+    assert windows_checkout_sha(root) == sha
+    # The existing VPS staging verifier must still reject CRLF bytes.
+    with pytest.raises(ReleaseIdentityBlocked, match="staging_tracked_content_mismatch"):
+        create_manifest(root, sha)
+    source.write_bytes(b"changed\r\n")
+    assert windows_checkout_sha(root) == ""
+
+
+def test_windows_checkout_identity_rejects_untracked_and_missing_git(windows_checkout):
+    from tools.vps_release_identity import windows_checkout_sha
+    root, _, _ = windows_checkout
+    (root / "untracked.py").write_text("extra", encoding="utf-8")
+    assert windows_checkout_sha(root) == ""
+    assert windows_checkout_sha(root / "terminal") == ""
+    with mock.patch("tools.vps_release_identity.subprocess.run", side_effect=OSError):
+        assert windows_checkout_sha(root) == ""
+
+
+@pytest.mark.parametrize("sha", ["a" * 40, ""])
+def test_windows_paper_build_identity_uses_verified_or_blank_sha(sha):
+    from tools.vps_release_identity import paper_backend_build_sha
+    from tools.runtime_intent import PAPER_SAFE_BACKEND_ENV
+    env = PAPER_SAFE_BACKEND_ENV | {"BYBITSCANNER_BUILD_SHA": "inherited"}
+    with mock.patch.dict("os.environ", env, clear=True), \
+         mock.patch("tools.vps_release_identity.sys.platform", "win32"), \
+         mock.patch("tools.vps_release_identity.windows_checkout_sha", return_value=sha):
+        import os
+        assert paper_backend_build_sha() == sha
+        assert dict(os.environ) == env
+
+
+@pytest.mark.parametrize("platform,live", [("linux", "false"), ("win32", "true")])
+def test_non_windows_paper_or_live_configuration_preserves_existing_identity(platform, live):
+    from tools.vps_release_identity import paper_backend_build_sha
+    env = {"LIVE_MAINNET_AUTHORIZED": live, "BYBITSCANNER_BUILD_SHA": "existing"}
+    with mock.patch.dict("os.environ", env, clear=True), \
+         mock.patch("tools.vps_release_identity.sys.platform", platform), \
+         mock.patch("tools.vps_release_identity.windows_checkout_sha") as witness:
+        assert paper_backend_build_sha() == "existing"
+        witness.assert_not_called()
