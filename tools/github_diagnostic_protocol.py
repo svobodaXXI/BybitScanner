@@ -23,6 +23,10 @@ VPS_DIAGNOSTIC_AUDIENCE = "a8d0642430be4f578f86824885f8e370"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _SIGNATURE = re.compile(r"[0-9a-f]{128}")
 _REQUEST_FIELDS = {"version", "operation", "audience", "request_id", "issued_at", "expires_at"}
+# Shared wire constants from the responder protocol (#1877).
+RECIPIENT_FIELD = "recipient"
+BUNDLE_ID_FIELD = "bundle_id"
+BUNDLE_MAX_PAGES = 8
 OWNER_STATUS_FIELDS = {"owner_request_id", "owner_action", "target_sha"}
 OWNER_ACTIONS = frozenset(("update", "update-take-closed", "update-and-start", "start",
                           "stop", "telegram-recover", "provision-owner-pc",
@@ -101,20 +105,40 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation == "palantir_native_entry" and audience == VPS_DIAGNOSTIC_AUDIENCE:
+    if (operation in ("palantir_native_entry", "palantir_bundle")
+            and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
-    if operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
+    if operation == "palantir_bundle":
+        # The full diagnostic bundle is sealed-only, recipient-bound and
+        # anchored to one issuer-signed bundle identity.
+        if RECIPIENT_FIELD not in payload or BUNDLE_ID_FIELD not in payload:
+            raise ValueError("bundle requires recipient and bundle identity")
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD, BUNDLE_ID_FIELD}
+        if "bundle_page" in payload:
+            fields = fields | {"bundle_page"}
+    elif operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
     else:
         raise ValueError("invalid diagnostic operation")
+    if RECIPIENT_FIELD in payload:
+        fields = fields | {RECIPIENT_FIELD}
     if (set(payload) != fields
             or type(payload["version"]) is not int or payload["version"] != 1
             or type(audience) is not str or not _HEX32.fullmatch(audience)
             or payload["audience"] != audience
             or type(payload["request_id"]) is not str
             or not _HEX32.fullmatch(payload["request_id"])
+            or (RECIPIENT_FIELD in payload
+                and (type(payload[RECIPIENT_FIELD]) is not str
+                     or not _HEX64.fullmatch(payload[RECIPIENT_FIELD])))
+            or ("bundle_page" in payload
+                and (type(payload["bundle_page"]) is not int
+                     or not 0 <= payload["bundle_page"] < BUNDLE_MAX_PAGES))
+            or (BUNDLE_ID_FIELD in payload
+                and (type(payload[BUNDLE_ID_FIELD]) is not str
+                     or not _HEX32.fullmatch(payload[BUNDLE_ID_FIELD])))
             or type(now) is not int
             or type(payload["issued_at"]) is not int
             or type(payload["expires_at"]) is not int
@@ -333,6 +357,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         raise ValueError("request and response keys must differ")
     request = _verify("request", wire, issuer_public)
     _request(request, audience, clock())
+    # This branch signs requests; its legacy responder cannot produce HPKE.
+    # Do not consume a sealed request or emit a plaintext fallback.
+    if RECIPIENT_FIELD in request:
+        raise ValueError("sealed responder unavailable in issuer branch")
     digest = hashlib.sha256(wire).hexdigest()
     if reserve(request["request_id"], digest) is not True:
         raise ValueError("request already consumed or reservation unproven")
@@ -381,6 +409,8 @@ def verify_response(wire: bytes, *, expected_request: bytes, issuer_public: EccK
         raise ValueError("request and response keys must differ")
     request = _verify("request", expected_request, issuer_public)
     _request(request, audience, now)
+    if RECIPIENT_FIELD in request:
+        raise ValueError("recipient-bound request requires sealed envelope")
     data = _verify("response", wire, responder_public)
     if (set(data) != _RESPONSE_FIELDS
             or type(data["version"]) is not int or data["version"] != 1

@@ -15,6 +15,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
 PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
 PC_OPERATION = "palantir_native_entry"
+PC_OPERATIONS = frozenset((PC_OPERATION, "palantir_bundle"))
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -39,7 +40,7 @@ def _validate_public(public):
 
 
 def _pc_target(public, pc_public):
-    # The existing pin is the VPS route. Only the single new PC operation
+    # The existing pin is the VPS route. Only the fixed PC operations
     # may select another recipient; its signing key stays the same.
     original = _validate_public(public)
     pc = _validate_public(pc_public)
@@ -55,18 +56,30 @@ def _pc_target(public, pc_public):
 def make_request(public, request, seed, now, *, pc_public=None):
     _validate_public(public)
     if (type(seed) is not str or not HEX64.fullmatch(seed)
-            or type(request) is not dict
-            or set(request) not in ({"request_id", "issued_at", "expires_at"},
-                                    {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
-                                    {"request_id", "issued_at", "expires_at", "operation"})):
+            or type(request) is not dict):
         raise ValueError("invalid issuer configuration")
-    if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary", "palantir_pin_status", PC_OPERATION):
+    operation = request.get("operation", "owner_status" if protocol.OWNER_STATUS_FIELDS <= set(request) else "observe")
+    # Keep every existing operation on its exact legacy schema and route.
+    # The only new authority is the recipient-bound PC bundle.
+    if operation == "palantir_bundle":
+        fields = {"request_id", "issued_at", "expires_at", "operation",
+                  protocol.RECIPIENT_FIELD, protocol.BUNDLE_ID_FIELD}
+        if "bundle_page" in request:
+            fields.add("bundle_page")
+        if set(request) != fields:
+            raise ValueError("invalid issuer configuration")
+    elif set(request) not in ({"request_id", "issued_at", "expires_at"},
+                              {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
+                              {"request_id", "issued_at", "expires_at", "operation"}):
+        raise ValueError("invalid issuer configuration")
+    if "operation" in request and request["operation"] not in (
+            "paper_activity", "palantir_box_summary", "palantir_pin_status",
+            PC_OPERATION, "palantir_bundle"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
         raise ValueError("issuer key pin mismatch")
-    operation = request.get("operation", "owner_status" if protocol.OWNER_STATUS_FIELDS <= set(request) else "observe")
-    target = _pc_target(public, pc_public) if operation == PC_OPERATION else public
+    target = _pc_target(public, pc_public) if operation in PC_OPERATIONS else public
     payload = dict(request, version=1, operation=operation, audience=target["audience"])
     return protocol.sign_request(payload, issuer_key=key, audience=target["audience"], now=now)
 
@@ -132,7 +145,7 @@ def main():
             raise ValueError("issuer key mismatch")
         stage = "REQUEST_VALIDATION"
         pc_public = None
-        if type(request) is dict and request.get("operation") == PC_OPERATION:
+        if type(request) is dict and request.get("operation") in PC_OPERATIONS:
             stage = "PC_PIN"
             pc_public = _object(PC_PUBLIC)
             stage = "REQUEST_VALIDATION"
