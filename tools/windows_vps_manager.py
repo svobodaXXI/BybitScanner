@@ -117,6 +117,10 @@ PREFLIGHT = (
     "curl -fsS --connect-timeout 3 --max-time 6 http://127.0.0.1:8766/health; "
     "printf '\\nPREFLIGHT_READ_ONLY_DATA_COLLECTED_NOT_ACCEPTED\\n'"
 )
+VPS_OBSERVE = (
+    f"cd {PROJECT} && {VENV} -c "
+    + shlex.quote("import json; from tools.github_status_reporter import observe; print(json.dumps(observe()))")
+)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EXACT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -883,11 +887,15 @@ class VPSManager(tk.Tk):
         panels = ttk.Frame(top)
         panels.pack(fill="x", pady=(6, 0))
         self.overview = {}
+        self.observed_at = {}
+        self.observing = set()
         for column, target in enumerate(("PC", "VPS")):
             overview = ttk.LabelFrame(panels, text=target + " · наблюдение, не приёмка", padding=6)
             overview.grid(row=0, column=column, sticky="nsew", padx=3)
             panels.columnconfigure(column, weight=1)
             fields = self.overview[target] = {}
+            stamp = self.observed_at[target] = tk.StringVar(value="Нет наблюдения")
+            ttk.Label(overview, textvariable=stamp).grid(row=8, column=0, columnspan=2, sticky="w")
             for index, (key, label) in enumerate((
                 ("backend", "Монолит"), ("robot", "Робот"),
                 ("scanner", "Сканер"), ("autopilot", "Автопилот"),
@@ -992,12 +1000,59 @@ class VPSManager(tk.Tk):
         self.log.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.after(100, self.drain)
+        self.after(1000, self.refresh_overviews)
         pending_id, pending_action, _ = recover_pending_request()
         if pending_id and pending_action:
             # Same local UUID, read-only status. Never replay submit on relaunch.
             self.after(200, lambda: self.run_control("resume") if self.target.get() == "VPS" else None)
         else:
             self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
+
+    def refresh_overviews(self) -> None:
+        """Independent read-only polls; never submit an owner operation."""
+        if not self.busy:
+            for target in ("PC", "VPS"):
+                if target in self.observing:
+                    continue
+                command = None
+                if target == "VPS":
+                    try:
+                        command = ssh_command(self.host.get(), self.user.get(),
+                                              "Состояние", self.key.get())
+                        command[-1] = VPS_OBSERVE
+                    except ValueError:
+                        self.clear_overview(target)
+                        continue
+                self.observing.add(target)
+                threading.Thread(target=self.worker_overview,
+                                 args=(target, command), daemon=True).start()
+        self.after(30000, self.refresh_overviews)
+
+    def clear_overview(self, target) -> None:
+        for value in self.overview[target].values():
+            value.set("UNKNOWN")
+        self.observed_at[target].set("Нет актуальных данных")
+
+    def worker_overview(self, target, command) -> None:
+        try:
+            import json
+            from tools.github_status_reporter import observe, _safe_snapshot
+            if target == "PC":
+                snapshot = observe()
+            elif target == "VPS" and command:
+                result, _ = run_readonly_ssh_with_laptop_agent_recovery(
+                    command, capture_output=True, text=True, errors="replace",
+                    timeout=35, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+                    check=False)
+                if result.returncode != 0:
+                    raise ValueError("VPS observation failed")
+                snapshot = json.loads(result.stdout)
+            else:
+                raise ValueError("unknown target")
+            payload = json.dumps(_safe_snapshot(snapshot))
+        except Exception:
+            payload = ""
+        self.events.put(("overview-" + target, payload))
 
     def target_changed(self) -> None:
         """Select the command destination without changing either runtime."""
@@ -1413,6 +1468,18 @@ class VPSManager(tk.Tk):
         try:
             while True:
                 kind, result = self.events.get_nowait()
+                if kind in ("overview-PC", "overview-VPS"):
+                    import json
+                    target = kind.split("-", 1)[1]
+                    self.observing.discard(target)
+                    self.clear_overview(target)
+                    if result:
+                        snapshot = json.loads(result)
+                        for key, value in self.overview[target].items():
+                            field = snapshot.get(key)
+                            value.set(str(field) if field is not None else "UNKNOWN")
+                        self.observed_at[target].set(time.strftime("%H:%M:%S") + " · наблюдение")
+                    continue
                 if kind == "desktop-update-handoff":
                     self.write("Обновление проверено; передаю запуск новой версии.")
                     self.destroy()
