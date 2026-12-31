@@ -7,6 +7,8 @@ No network, account credentials, PAPER, or other runtime connections are used.
 """
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -16,6 +18,7 @@ from typing import Callable, Iterable, Mapping
 from research.simulator_v2.cache import _checksum, _rows, iter_cached_m1_chunks
 from research.simulator_v2.history import HistoryChunk, MINUTE_MS, SOURCE_ID_RE
 from research.historical_market_replay import Candle
+from research.simulator_v2.replay_performance import ReplayPerformanceMeter
 from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.virtual_account import VirtualAccountSnapshot
 from research.simulator_v2.virtual_exchange import MarketRequest
@@ -134,6 +137,29 @@ def run_verified_chunks(
         if not isinstance(request, MarketRequest) or request.namespace != "SIMULATION":
             raise ValueError("schedule accepts only internal virtual MARKET requests")
 
+    performance_enabled = os.environ.get("REPLAY_PERFORMANCE") == "1"
+    meter = None
+    last_print = 0.0
+
+    def emit_performance(committed_ms, final=False):
+        nonlocal last_print
+        if meter is None:
+            return
+        stats = meter.snapshot(committed_ms)
+        if final or stats.elapsed_seconds - last_print >= 5:
+            speed = stats.speed_multiplier or 0.0
+            try:
+                print(
+                    f"[REPLAY] elapsed={stats.elapsed_seconds:.1f}s "
+                    f"simulated={stats.simulated_seconds / 60:.1f}min "
+                    f"speed={speed:.2f}x",
+                    file=sys.stderr, flush=True,
+                )
+            except (OSError, ValueError):
+                # Diagnostics are not part of the deterministic report.
+                pass
+            last_print = stats.elapsed_seconds
+
     first_open = previous_end = None
     source_id = None
     hashes: list[str] = []
@@ -164,6 +190,8 @@ def run_verified_chunks(
             source_id = chunk.source_id
         if first_open is None:
             first_open = chunk.start_ms
+            if performance_enabled:
+                meter = ReplayPerformanceMeter(start_ms=first_open)
         # Prevalidate the entire chunk before moving virtual time.
         for i, candle in enumerate(chunk.candles):
             if candle.start_ms != chunk.start_ms + i * MINUTE_MS or candle.interval_ms != MINUTE_MS:
@@ -191,6 +219,8 @@ def run_verified_chunks(
             if request is not None:
                 session.submit(request)
                 seen_scheduled.add(candle.end_ms)
+            if meter is not None:
+                emit_performance(candle.end_ms)
         previous_end = chunk.end_ms
         hashes.append(chunk.sha256)
 
@@ -199,6 +229,8 @@ def run_verified_chunks(
     if len(seen_scheduled) != len(order_schedule):
         raise ValueError("order schedule references a minute outside the archive")
     days.append(_day_entry(active_day, latest_snapshot))
+    if meter is not None:
+        emit_performance(previous_end, final=True)
     return ReplayReport(
         simulation_run_id=session.account.simulation_run_id,
         symbol=session.account.symbol, source_id=source_id,
