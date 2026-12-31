@@ -191,6 +191,60 @@ class TrustedWindowsIssuerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.respond(request,snapshot=self.snapshot | {"raw":"PRIVATE"})
 
+    def test_sealed_bundle_is_signed_only_for_pinned_pc(self):
+        recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
+        bundle = self.request | {"operation": "palantir_bundle", "recipient": recipient,
+                                 "bundle_id": "d" * 32, "bundle_page": 0}
+        wire = self.issue(self.pc_pin, bundle)
+        claims = protocol._verify("request", wire, self.issuer.public_key())
+        self.assertEqual(claims, dict(bundle, version=1, audience=self.pc_pin["audience"]))
+        for bad in (None, self.vps_pin, self.pc_pin | {"responder_public": self.vps_pin["responder_public"]}):
+            with self.assertRaises(ValueError):
+                self.issue(bad, bundle)
+        for field in ("recipient", "bundle_id"):
+            invalid = dict(bundle)
+            del invalid[field]
+            with self.assertRaises(ValueError):
+                self.issue(self.pc_pin, invalid)
+        for change in ({"recipient": "x"}, {"bundle_page": 8}, {"bundle_page": True},
+                       {"operation": "paper_activity"}, {"query": "SELECT 1"}):
+            with self.assertRaises(ValueError):
+                self.issue(self.pc_pin, bundle | change)
+        with self.assertRaises(ValueError):
+            protocol.process_request(
+                wire, issuer_public=self.issuer.public_key(), responder_key=self.pc,
+                audience=self.pc_pin["audience"], clock=lambda: self.NOW,
+                reserve=lambda *_: self.fail("issuer branch consumed sealed request"),
+                fetch=lambda *_: self.fail("issuer branch read runtime"))
+        with self.assertRaisesRegex(ValueError, "requires sealed envelope"):
+            protocol.verify_response(b"plaintext", expected_request=wire,
+                issuer_public=self.issuer.public_key(), responder_public=self.pc.public_key(),
+                audience=self.pc_pin["audience"], now=self.NOW)
+
+    def test_main_publishes_sealed_bundle_via_pc_pin_only(self):
+        recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
+        bundle = self.request | {"operation": "palantir_bundle", "recipient": recipient,
+                                 "bundle_id": "d" * 32}
+        env = {"GITHUB_REPOSITORY": "svobodaXXI/BybitScanner",
+               "GITHUB_REF": "refs/heads/diagnostic-issuer", "GITHUB_EVENT_NAME": "push",
+               "DIAGNOSTIC_ISSUER_SEED": self.issuer.seed.hex(),
+               "DIAGNOSTIC_GITHUB_TOKEN": "test-only"}
+        pins = {issuer_module.PUBLIC: self.vps_pin, issuer_module.REQUEST: bundle,
+                issuer_module.PC_PUBLIC: self.pc_pin}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+                issuer_module, "_object", side_effect=pins.__getitem__), patch.object(
+                issuer_module.time, "time", return_value=self.NOW), patch.object(
+                issuer_module, "publish") as publish, patch("builtins.print"):
+            self.assertEqual(issuer_module.main(), 0)
+            publish.assert_called_once_with(self.issue(self.pc_pin, bundle), "test-only")
+        del pins[issuer_module.PC_PUBLIC]
+        with patch.dict(os.environ, env, clear=True), patch.object(
+                issuer_module, "_object", side_effect=pins.__getitem__), patch.object(
+                issuer_module, "publish") as publish, patch("builtins.print") as output:
+            self.assertEqual(issuer_module.main(), 2)
+            publish.assert_not_called()
+            output.assert_called_once_with("SIGNED_OBSERVATION_REQUEST_BLOCKED stage=PC_PIN")
+
     def test_main_reads_pc_pin_only_for_pc_operation_and_never_falls_back(self):
         env={"GITHUB_REPOSITORY":"svobodaXXI/BybitScanner",
              "GITHUB_REF":"refs/heads/diagnostic-issuer","GITHUB_EVENT_NAME":"push",
