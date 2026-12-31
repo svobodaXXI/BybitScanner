@@ -871,11 +871,14 @@ class VPSManager(tk.Tk):
         selector = ttk.Frame(top)
         selector.pack(fill="x")
         ttk.Label(selector, text="\u041a\u043e\u043d\u0442\u0443\u0440:").pack(side="left")
+        self.target_buttons = []
         for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
-            ttk.Radiobutton(
+            button = ttk.Radiobutton(
                 selector, text=label, value=value,
                 variable=self.target
-            ).pack(side="left", padx=8)
+            )
+            button.pack(side="left", padx=8)
+            self.target_buttons.append(button)
         ttk.Label(top, textvariable=self.status).pack(anchor="w")
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
@@ -923,7 +926,7 @@ class VPSManager(tk.Tk):
         self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
         ttk.Button(id_controls, text="Вставить ID",
                    command=self.paste_request_id).pack(side="left", padx=6)
-        self.buttons = []
+        self.buttons = list(self.target_buttons)
         counts = dict.fromkeys(groups, 3)
 
         def add_button(category, label, command):
@@ -1138,16 +1141,30 @@ class VPSManager(tk.Tk):
         if not path.is_file():
             messagebox.showerror("PC", "Canonical launcher not found.")
             return
+        self.busy = True
+        self.status.set(f"PC: {mode} in progress")
+        for button in self.buttons:
+            button.state(["disabled"])
+        self.write(f"PC: {mode}")
+        threading.Thread(
+            target=self.worker_local,
+            args=(root, path, args),
+            daemon=True,
+        ).start()
+
+    def worker_local(self, root, path, args) -> None:
         try:
-            subprocess.Popen(
+            result = subprocess.run(
                 ["cmd.exe", "/d", "/c", str(path), *args],
                 cwd=str(root),
                 creationflags=subprocess.CREATE_NEW_CONSOLE,
+                check=False,
             )
-        except OSError:
-            messagebox.showerror("PC", "Launcher failed to start.")
+        except OSError as exc:
+            self.events.put(("failure", "PC: " + type(exc).__name__))
             return
-        self.status.set("PC: launcher started; outcome unproven")
+        kind = "local-exited" if result.returncode == 0 else "failed"
+        self.events.put((kind, f"PC: launcher exit code={result.returncode}"))
 
     def run_control(self, mode: str) -> None:
         if self.busy:
@@ -1360,6 +1377,7 @@ class VPSManager(tk.Tk):
                 self.write_result(result)
                 self.busy = False
                 labels = {
+                    "local-exited": "PC: launcher exited; runtime readiness unproven",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",
                     "degraded": "PAPER подтверждён · Telegram недоступен; полная приёмка не пройдена",
                     "observed": "Данные VPS получены · готовность ещё не доказана",

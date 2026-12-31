@@ -593,6 +593,37 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertEqual(worker.call_args.kwargs["args"][1:], ("status", request))
         fake.buttons[0].state.assert_called_once_with(["disabled"])
 
+    def test_local_worker_exit_is_not_runtime_acceptance(self):
+        fake = SimpleNamespace(events=Mock())
+        for rc, expected in ((0, "local-exited"), (1, "failed")):
+            with self.subTest(rc=rc):
+                fake.events.reset_mock()
+                with patch("tools.windows_vps_manager.subprocess.run",
+                           return_value=SimpleNamespace(returncode=rc)) as run:
+                    VPSManager.worker_local(
+                        fake, "C:/BybitScanner",
+                        "C:/BybitScanner/start_robot_runtime.bat", ["ALL"])
+                run.assert_called_once()
+                fake.events.put.assert_called_once_with(
+                    (expected, f"PC: launcher exit code={rc}"))
+
+    def test_local_worker_reports_os_error(self):
+        fake = SimpleNamespace(events=Mock())
+        with patch("tools.windows_vps_manager.subprocess.run",
+                   side_effect=OSError):
+            VPSManager.worker_local(fake, "root", "launcher", [])
+        fake.events.put.assert_called_once_with(("failure", "PC: OSError"))
+
+    def test_busy_blocks_pc_and_vps_dispatch(self):
+        for target in ("PC", "VPS"):
+            fake = SimpleNamespace(
+                busy=True, target=Mock(get=Mock(return_value=target)),
+                run_local_control=Mock())
+            with patch("tools.windows_vps_manager.control_ssh_command") as ssh:
+                VPSManager.run_control(fake, "start")
+                ssh.assert_not_called()
+                fake.run_local_control.assert_not_called()
+
     def test_pc_control_never_routes_to_ssh(self):
         fake = SimpleNamespace(
             busy=False, target=Mock(get=Mock(return_value="PC")),
