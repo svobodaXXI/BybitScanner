@@ -106,7 +106,8 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation == "palantir_native_entry" and audience == VPS_DIAGNOSTIC_AUDIENCE:
+    if (operation in ("palantir_native_entry", "palantir_bundle")
+            and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
     if operation == "palantir_bundle":
         # The full diagnostic bundle is sealed-only, recipient-bound and
@@ -445,8 +446,11 @@ def merge_bundle_pages(pages):
             merged[name] = snapshot
     if seen_pages != set(range(total)) or set(merged) != set(BUNDLE_SOURCES):
         raise ValueError("incomplete diagnostic bundle")
-    return {"version": 1, "bundle": identity,
-            "sources": {name: merged[name] for name in BUNDLE_SOURCES}}
+    bundle = {"version": 1,
+              "sources": {name: merged[name] for name in BUNDLE_SOURCES}}
+    if bundle_digest(bundle) != identity["digest"]:
+        raise ValueError("bundle digest mismatch")
+    return {**bundle, "bundle": identity}
 
 
 def _safe_bundle_page(raw, request, observed_at):
@@ -571,6 +575,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                 paper_activity, palantir_box_summary, palantir_pin_status,
                 native_entry)):
             raise ValueError("bundle reader unavailable")
+        if callable(bundle_pages):
+            bundle_pages = bundle_pages()
         if bundle_pages is None:
             # Single-shot use assembles one snapshot; the journal supplies a
             # persisted page set so every page comes from one observation.

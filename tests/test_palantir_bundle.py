@@ -99,6 +99,15 @@ class BundleContractTests(unittest.TestCase):
         self.assertEqual(list(merged["sources"]), list(protocol.BUNDLE_SOURCES))
         self.assertEqual(merged["bundle"], {"id": BUNDLE_ID, "digest": digest})
 
+    def test_merge_rejects_changed_content_with_original_digest(self):
+        bundle = protocol.assemble_bundle(**_readers())
+        pages = protocol.split_bundle(bundle, bundle_id=BUNDLE_ID)
+        for page in pages:
+            if "paper_activity" in page["sources"]:
+                page["sources"]["paper_activity"]["entries"] += 1
+        with self.assertRaisesRegex(ValueError, "bundle digest mismatch"):
+            protocol.merge_bundle_pages(pages)
+
     def test_split_rejects_overlimit_source_instead_of_truncating(self):
         huge_native = _native_entry()
         huge_native["top_counts"] = dict.fromkeys(protocol.NATIVE_ENTRY_REASONS, 10_000_000)
@@ -241,6 +250,79 @@ class BundleChannelTests(unittest.TestCase):
             recipient_seed=RECIPIENT_SEED, audience=AUDIENCE,
             expected_request_wire=wire, now=OBSERVED_AT + 1)["snapshot"]
 
+    def test_bundle_reserves_before_observation_and_never_reobserves(self):
+        rid = "b" * 32
+        wire = self._bundle_wire(0, rid)
+        calls = []
+
+        def reader():
+            with self.journal._lock():
+                entry = self.journal._load()["entries"][rid]
+                self.assertIsNone(entry["response"])
+            calls.append(rid)
+            raise ValueError("reader failed")
+
+        readers = _readers()
+        readers["paper_activity"] = reader
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                self.journal.process(
+                    wire, issuer_public=self.issuer.public_key(),
+                    responder_key=self.responder, audience=AUDIENCE,
+                    clock=lambda: OBSERVED_AT, fetch=NO_NETWORK,
+                    **readers)
+        self.assertEqual(calls, [rid])
+
+    def test_vps_bundle_cannot_bypass_native_audience(self):
+        wire = self._bundle_wire(0, "b" * 32)
+        request = protocol._verify(
+            "request", wire, self.issuer.public_key())
+        request["audience"] = protocol.VPS_DIAGNOSTIC_AUDIENCE
+        with self.assertRaisesRegex(ValueError, "separate PC audience required"):
+            protocol._request(
+                request, protocol.VPS_DIAGNOSTIC_AUDIENCE, OBSERVED_AT)
+
+    def test_bundle_rejects_competing_collection(self):
+        wire = self._bundle_wire(0, "b" * 32)
+        competing = self._bundle_wire(0, "c" * 32)
+        readers = self._counting_readers()
+        original = readers["paper_activity"]
+
+        def process(request):
+            return self.journal.process(
+                request, issuer_public=self.issuer.public_key(),
+                responder_key=self.responder, audience=AUDIENCE,
+                clock=lambda: OBSERVED_AT, fetch=NO_NETWORK,
+                **readers)
+
+        def reader():
+            with self.assertRaisesRegex(ValueError, "bundle collection already reserved"):
+                process(competing)
+            return original()
+
+        readers["paper_activity"] = reader
+        self.assertTrue(hpke.is_envelope(process(wire)))
+        self.assertEqual(list(self.calls.values()), [1, 1, 1, 1])
+
+    def test_bundle_rejects_other_recipient(self):
+        readers = self._counting_readers()
+        wire = self._bundle_wire(0, "b" * 32)
+
+        def process(request):
+            return self.journal.process(
+                request, issuer_public=self.issuer.public_key(),
+                responder_key=self.responder, audience=AUDIENCE,
+                clock=lambda: OBSERVED_AT, fetch=NO_NETWORK,
+                **readers)
+
+        process(wire)
+        self.recipient_hex = ECC.generate(
+            curve="Curve25519").public_key().export_key(format="raw").hex()
+        foreign = self._bundle_wire(0, "c" * 32)
+        with self.assertRaisesRegex(ValueError, "bundle ownership mismatch"):
+            process(foreign)
+        self.assertEqual(list(self.calls.values()), [1, 1, 1, 1])
+
     def test_single_collection_pages_consistent_despite_source_drift(self):
         # Second page arrives after the sources would return different data:
         # both pages must still come from the one snapshot actually assembled.
@@ -312,7 +394,9 @@ class BundleChannelTests(unittest.TestCase):
             state["bundles"][OTHER_BUNDLE_ID] = {
                 "digest": protocol.bundle_digest(other_bundle),
                 "pages": protocol.split_bundle(other_bundle, bundle_id=OTHER_BUNDLE_ID),
-                "expires_at": BASE["expires_at"]}
+                "expires_at": BASE["expires_at"],
+                "recipient": self.recipient_hex,
+                "audience": AUDIENCE}
             self.journal._save_state(state)
         wire1 = self._bundle_wire(0, "c" * 32, bundle_id=OTHER_BUNDLE_ID)
         self.journal.process(wire1, issuer_public=self.issuer.public_key(),
