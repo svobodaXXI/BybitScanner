@@ -56,11 +56,21 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
         _, _, _, _, _, envelope = _sealed()
         self.assertEqual(journal._wire(envelope.hex()), envelope)
 
-    def test_tampered_ciphertext_tag_or_signature_fails_closed(self):
+    def test_journal_verifies_signed_envelope_without_recipient_key(self):
+        issuer, responder, recipient, _public, wire, envelope = _sealed()
+        verified = hpke.verify_envelope(
+            envelope, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), audience=AUDIENCE,
+            expected_request_wire=wire, now=NOW + 3)
+        self.assertEqual(verified, {"operation": "palantir_box_summary",
+                                    "observed_at": NOW + 2,
+                                    "recipient": recipient.public_key().export_key(format="raw").hex()})
+
+    def test_tampered_ciphertext_enc_or_signature_fails_closed(self):
         issuer, responder, recipient, _public, wire, envelope = _sealed()
         text = envelope.decode("ascii")
         flip = {"ciphertext": text.index('"ciphertext":"') + len('"ciphertext":"'),
-                "tag": text.index('"tag":"') + len('"tag":"'),
+                "enc": text.index('"enc":"') + len('"enc":"'),
                 "signature": text.index('"signature":"') + len('"signature":"')}
         for field, pos in flip.items():
             with self.subTest(field=field):
@@ -73,6 +83,11 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                         responder_public=responder.public_key(),
                         recipient_key=recipient, audience=AUDIENCE,
                         expected_request_wire=wire, now=NOW + 3)
+                with self.assertRaises(ValueError):
+                    hpke.verify_envelope(
+                        forged, issuer_public=issuer.public_key(),
+                        responder_public=responder.public_key(),
+                        audience=AUDIENCE, expected_request_wire=wire, now=NOW + 3)
 
     def test_wrong_recipient_or_responder_key_fails_closed(self):
         issuer, responder, recipient, _public, wire, envelope = _sealed()
@@ -86,6 +101,28 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hpke.open_response(envelope, issuer_public=issuer.public_key(),
                                responder_public=other_responder.public_key(),
+                               recipient_key=recipient, audience=AUDIENCE,
+                               expected_request_wire=wire, now=NOW + 3)
+
+    def test_recipient_key_is_bound_to_signed_request(self):
+        issuer, responder, recipient, public, wire, envelope = _sealed()
+        other_recipient = ECC.generate(curve="Curve25519")
+        request = protocol._verify("request", wire, issuer.public_key())
+        other = hpke.seal_response(
+            snapshot=SNAPSHOT, request=request, request_wire=wire,
+            responder_key=responder, recipient_public=other_recipient.public_key(),
+            audience=AUDIENCE, observed_at=NOW + 2)
+        with self.assertRaises(ValueError):
+            hpke.open_response(other, issuer_public=issuer.public_key(),
+                               responder_public=responder.public_key(),
+                               recipient_key=recipient, audience=AUDIENCE,
+                               expected_request_wire=wire, now=NOW + 3)
+        text = envelope.decode("ascii")
+        recipient_pos = text.index('"recipient":"') + len('"recipient":"')
+        forged = (text[:recipient_pos] + "0" + text[recipient_pos + 1:]).encode("ascii")
+        with self.assertRaises(ValueError):
+            hpke.open_response(forged, issuer_public=issuer.public_key(),
+                               responder_public=responder.public_key(),
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=wire, now=NOW + 3)
 
@@ -104,10 +141,10 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
         digest_pos = text.index('"request_digest":"') + len('"request_digest":"')
         forged = (text[:digest_pos] + "0" + text[digest_pos + 1:]).encode("ascii")
         with self.assertRaises(ValueError):
-            hpke.open_response(forged, issuer_public=issuer.public_key(),
-                               responder_public=responder.public_key(),
-                               recipient_key=recipient, audience=AUDIENCE,
-                               expected_request_wire=wire, now=NOW + 3)
+            hpke.verify_envelope(forged, issuer_public=issuer.public_key(),
+                                 responder_public=responder.public_key(),
+                                 audience=AUDIENCE,
+                                 expected_request_wire=wire, now=NOW + 3)
 
     def test_expired_request_and_future_observation_rejected(self):
         issuer, responder, recipient, _public, wire, envelope = _sealed()
@@ -123,19 +160,20 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=future_wire, now=NOW + 3)
 
-    def test_historical_verification_never_presented_as_current(self):
+    def test_historical_verification_without_key_never_presented_as_current(self):
         issuer, responder, recipient, _public, wire, envelope = _sealed()
         verified = hpke.verify_historical_envelope(
             envelope, issuer_public=issuer.public_key(),
-            responder_public=responder.public_key(), recipient_key=recipient,
-            audience=AUDIENCE, expected_request_wire=wire, now=NOW + 3)
+            responder_public=responder.public_key(), audience=AUDIENCE,
+            expected_request_wire=wire, now=NOW + 3)
         self.assertEqual(verified, {"observed_at": NOW + 2, "fresh": False,
-                                    "snapshot": SNAPSHOT})
+                                    "recipient": recipient.public_key().export_key(format="raw").hex(),
+                                    "operation": "palantir_box_summary"})
         with self.assertRaises(ValueError):
             hpke.verify_historical_envelope(
                 envelope, issuer_public=issuer.public_key(),
-                responder_public=responder.public_key(), recipient_key=recipient,
-                audience=AUDIENCE, expected_request_wire=wire, now=NOW + 1)
+                responder_public=responder.public_key(), audience=AUDIENCE,
+                expected_request_wire=wire, now=NOW + 1)
 
     def test_structural_garbage_rejected_without_fallback(self):
         issuer, responder, recipient, _public, wire, envelope = _sealed()
@@ -147,6 +185,11 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                        responder_public=responder.public_key(),
                                        recipient_key=recipient, audience=AUDIENCE,
                                        expected_request_wire=wire, now=NOW + 3)
+                with self.assertRaises(ValueError):
+                    hpke.verify_envelope(bad, issuer_public=issuer.public_key(),
+                                         responder_public=responder.public_key(),
+                                         audience=AUDIENCE,
+                                         expected_request_wire=wire, now=NOW + 3)
 
     def test_plaintext_bound_is_enforced(self):
         from unittest.mock import patch

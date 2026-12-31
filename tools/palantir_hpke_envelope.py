@@ -1,49 +1,51 @@
-"""HPKE-style sealed response envelope for the Palantir diagnostic channel.
+"""HPKE-sealed response envelope (RFC 9180) for the Palantir diagnostic channel.
 
-Confidentiality: ephemeral X25519 ECDH to the recipient's static X25519 key,
-HKDF-SHA256 key schedule, AES-256-GCM. Authenticity: the existing Ed25519
-responder key signs the canonical envelope with the ciphertext inside, so the
-signature covers both the header and the encrypted body. Binding: the signed
-header carries the request_id and the sha256 digest of the exact signed
-request wire, so a sealed reply proves which signed request it answers.
+Confidentiality: Crypto.Protocol.HPKE in base mode — DHKEM(X25519, HKDF-SHA256),
+HKDF-SHA256 key schedule, AES-256-GCM — with info binding the sealed reply to
+the audience, the request_id and the recipient key. Authenticity: the existing
+Ed25519 responder key signs the canonical envelope with the ciphertext inside,
+so the signature covers both the header and the encrypted body. Binding: the
+signed header carries the request_id, the sha256 digest of the exact signed
+request wire and the recipient X25519 public key, so a sealed reply proves
+which signed request it answers and which key may open it.
 
 No plaintext fallback: any structural, signature, binding or decryption
-failure raises ValueError. The sealed wire is canonical JSON no larger than
-protocol.MAX_WIRE, so it fits the existing durable journal response slot
-unchanged (hex storage bound of tools.github_diagnostic_journal). Historical
-verification mirrors the journal semantics via verify_historical_envelope.
+failure raises ValueError. verify_envelope authenticates and correlates the
+signed envelope without the recipient private key, which is what the durable
+journal needs to check a stored receipt; open_response additionally requires
+the recipient private key and is the only path to the plaintext. The wire is
+canonical JSON no larger than protocol.MAX_WIRE, so it fits the existing
+durable journal response slot unchanged.
 
-This module is offline: no network, service, runtime wiring, key loading or
-plaintext transport option. Snapshot safety validation is reused from the
-existing signed diagnostic protocol.
+This module is offline: no network, service, runtime wiring or key loading.
+Snapshot safety validation is reused from the existing signed diagnostic
+protocol.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 
-from Crypto.Cipher import AES
-from Crypto.Hash import SHA256
-from Crypto.Protocol.DH import key_agreement
-from Crypto.Protocol.KDF import HKDF
-from Crypto.PublicKey import ECC
-from Crypto.PublicKey.ECC import EccKey, EccXPoint
+from Crypto.Protocol import HPKE
+from Crypto.PublicKey.ECC import EccKey
 from Crypto.Signature import eddsa
 
 from tools import github_diagnostic_protocol as protocol
 
-SUITE = "X25519-HKDF-SHA256-AES-256-GCM"
+# RFC 9180: base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
+SUITE = "HPKE-RFC9180-DHKEM-X25519-HKDF-SHA256-AES-256-GCM"
 ENVELOPE_VERSION = 1
-# Reserve wire room for the signed header, GCM tag and hex overhead.
+# Reserve wire room for the signed header and hex overhead.
 MAX_PLAINTEXT = 1408
 
 _ENVELOPE_FIELDS = {"version", "operation", "audience", "request_id",
-                    "request_digest", "observed_at", "ephemeral", "nonce",
-                    "ciphertext", "tag", "signature"}
+                    "request_digest", "observed_at", "recipient", "enc",
+                    "ciphertext", "signature"}
+# AAD-protected header; "enc" is HPKE-internal and bound by the key schedule.
+_HEADER_FIELDS = {"version", "operation", "audience", "request_id",
+                  "request_digest", "observed_at", "recipient"}
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
-_HEX24 = re.compile(r"[0-9a-f]{24}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX128 = re.compile(r"[0-9a-f]{128}\Z")
 
@@ -54,29 +56,24 @@ def _x25519(key: EccKey, private: bool) -> None:
         raise ValueError("invalid recipient key")
 
 
-def _derive(shared: bytes, audience: str, request_id: str) -> bytes:
-    info = protocol._canonical({"suite": SUITE, "audience": audience,
-                                "request_id": request_id})
-    return HKDF(master=shared, key_len=32,
-                salt=SHA256.new(b"BybitScanner-Palantir-HPKE-v1/key").digest(),
-                context=info, hashmod=SHA256)
+def _info(audience: str, request_id: str, recipient: str) -> bytes:
+    # Key commitment: unseal succeeds only for this audience, request and key.
+    return protocol._canonical({"suite": SUITE, "audience": audience,
+                                "request_id": request_id, "recipient": recipient})
 
 
-def _signed(kind: str, envelope: dict, key: EccKey) -> str:
-    protocol._key(key, True)
-    message = b"BybitScanner-Palantir-HPKE-v1/" + kind.encode("ascii")
-    message += b"\x00" + protocol._canonical(envelope)
-    return eddsa.new(key, "rfc8032").sign(message).hex()
+def _header(envelope: dict) -> dict:
+    return {k: envelope[k] for k in _HEADER_FIELDS}
 
 
-def _authenticate(envelope: dict, signature: str, responder_public: EccKey) -> None:
+def _authenticate(envelope: dict, responder_public: EccKey) -> None:
     protocol._key(responder_public, False)
-    if not _HEX128.fullmatch(signature):
-        raise ValueError("invalid envelope signature")
+    signed = {k: v for k, v in envelope.items() if k != "signature"}
     message = (b"BybitScanner-Palantir-HPKE-v1/response\x00"
-               + protocol._canonical(envelope))
+               + protocol._canonical(signed))
     try:
-        eddsa.new(responder_public, "rfc8032").verify(message, bytes.fromhex(signature))
+        eddsa.new(responder_public, "rfc8032").verify(
+            message, bytes.fromhex(envelope["signature"]))
     except ValueError:
         raise ValueError("envelope authentication failed") from None
 
@@ -93,9 +90,9 @@ def _parse(wire: bytes) -> dict:
                 or not _HEX32.fullmatch(envelope["audience"])
                 or not _HEX32.fullmatch(envelope["request_id"])
                 or not _HEX64.fullmatch(envelope["request_digest"])
-                or not _HEX64.fullmatch(envelope["ephemeral"])
-                or not _HEX24.fullmatch(envelope["nonce"])
-                or not _HEX32.fullmatch(envelope["tag"])
+                or not _HEX64.fullmatch(envelope["recipient"])
+                or not _HEX64.fullmatch(envelope["enc"])
+                or not _HEX128.fullmatch(envelope["signature"])
                 or type(envelope["observed_at"]) is not int
                 or not envelope["ciphertext"].isascii()
                 or len(envelope["ciphertext"]) % 2
@@ -125,45 +122,39 @@ def seal_response(*, snapshot, request, request_wire, responder_key,
                                      "snapshot": snapshot})
     if len(plaintext) > MAX_PLAINTEXT:
         raise ValueError("plaintext exceeds envelope bound")
-    ephemeral = ECC.generate(curve="Curve25519")
-    shared = key_agreement(static_priv=ephemeral, static_pub=recipient_public,
-                           kdf=lambda value: value)
-    key = _derive(shared, audience, request["request_id"])
-    nonce = os.urandom(12)
-    aad = protocol._canonical({
-        "version": ENVELOPE_VERSION, "operation": request["operation"],
-        "audience": audience, "request_id": request["request_id"],
-        "request_digest": hashlib.sha256(request_wire).hexdigest(),
-        "observed_at": observed_at,
-        "ephemeral": ephemeral.public_key().export_key(format="raw").hex(),
-        "nonce": nonce.hex()})
-    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-    cipher.update(aad)
-    ciphertext, tag = cipher.encrypt_and_digest(plaintext)
-    envelope = {"version": ENVELOPE_VERSION, "operation": request["operation"],
-                "audience": audience, "request_id": request["request_id"],
-                "request_digest": hashlib.sha256(request_wire).hexdigest(),
-                "observed_at": observed_at,
-                "ephemeral": ephemeral.public_key().export_key(format="raw").hex(),
-                "nonce": nonce.hex(), "ciphertext": ciphertext.hex(), "tag": tag.hex()}
-    wire = protocol._canonical({**envelope,
-                                "signature": _signed("response", envelope, responder_key)})
+    recipient = recipient_public.public_key().export_key(format="raw").hex()
+    header = {"version": ENVELOPE_VERSION, "operation": request["operation"],
+              "audience": audience, "request_id": request["request_id"],
+              "request_digest": hashlib.sha256(request_wire).hexdigest(),
+              "observed_at": observed_at, "recipient": recipient}
+    cipher = HPKE.new(receiver_key=recipient_public,
+                      aead_id=HPKE.AEAD.AES256_GCM,
+                      info=_info(audience, request["request_id"], recipient))
+    ciphertext = cipher.seal(plaintext, protocol._canonical(header))
+    envelope = dict(header, enc=cipher.enc.hex(), ciphertext=ciphertext.hex())
+    signature = eddsa.new(responder_key, "rfc8032").sign(
+        b"BybitScanner-Palantir-HPKE-v1/response\x00"
+        + protocol._canonical(envelope)).hex()
+    wire = protocol._canonical(dict(envelope, signature=signature))
     if len(wire) > protocol.MAX_WIRE:
         raise ValueError("envelope exceeds wire bound")
     return wire
 
 
-def open_response(wire, *, issuer_public, responder_public, recipient_key,
-                  audience, expected_request_wire, now):
-    """Authenticate, bind and decrypt one sealed reply. Fail-closed throughout."""
+def verify_envelope(wire, *, issuer_public, responder_public, audience,
+                    expected_request_wire, now):
+    """Authenticate and correlate the signed envelope without the recipient key.
+
+    This is the durable journal check: signature over header and ciphertext,
+    plus proof that the envelope answers one exact, still-valid signed request
+    and names the intended recipient key. It never exposes plaintext.
+    """
     protocol._key(issuer_public, False)
     protocol._key(responder_public, False)
-    _x25519(recipient_key, True)
     if type(expected_request_wire) is not bytes:
         raise ValueError("invalid request wire")
     envelope = _parse(wire)
-    _authenticate({k: v for k, v in envelope.items() if k != "signature"},
-                  envelope["signature"], responder_public)
+    _authenticate(envelope, responder_public)
     request = protocol._verify("request", expected_request_wire, issuer_public)
     protocol._request(request, audience, now)
     if (envelope["operation"] != request["operation"]
@@ -172,19 +163,29 @@ def open_response(wire, *, issuer_public, responder_public, recipient_key,
             or envelope["request_digest"] != hashlib.sha256(expected_request_wire).hexdigest()
             or not request["issued_at"] <= envelope["observed_at"] <= now):
         raise ValueError("envelope correlation unproven")
-    ephemeral = EccKey(curve="Curve25519",
-                       point=EccXPoint(int.from_bytes(bytes.fromhex(envelope["ephemeral"]),
-                                                    "little"), "Curve25519"))
-    shared = key_agreement(static_priv=recipient_key, static_pub=ephemeral,
-                           kdf=lambda value: value)
-    key = _derive(shared, audience, request["request_id"])
-    aad = protocol._canonical({k: envelope[k] for k in _ENVELOPE_FIELDS
-                               if k not in ("ciphertext", "tag", "signature")})
+    return {"operation": envelope["operation"],
+            "observed_at": envelope["observed_at"],
+            "recipient": envelope["recipient"]}
+
+
+def open_response(wire, *, issuer_public, responder_public, recipient_key,
+                  audience, expected_request_wire, now):
+    """Verify, bind and unseal one reply. Fail-closed throughout."""
+    _x25519(recipient_key, True)
+    envelope = _parse(wire)
+    verify_envelope(wire, issuer_public=issuer_public,
+                    responder_public=responder_public, audience=audience,
+                    expected_request_wire=expected_request_wire, now=now)
+    recipient = recipient_key.public_key().export_key(format="raw").hex()
+    if envelope["recipient"] != recipient:
+        raise ValueError("envelope recipient mismatch")
     try:
-        cipher = AES.new(key, AES.MODE_GCM, nonce=bytes.fromhex(envelope["nonce"]))
-        cipher.update(aad)
-        plaintext = cipher.decrypt_and_verify(bytes.fromhex(envelope["ciphertext"]),
-                                              bytes.fromhex(envelope["tag"]))
+        cipher = HPKE.new(receiver_key=recipient_key,
+                          aead_id=HPKE.AEAD.AES256_GCM,
+                          info=_info(audience, envelope["request_id"], recipient),
+                          enc=bytes.fromhex(envelope["enc"]))
+        plaintext = cipher.unseal(bytes.fromhex(envelope["ciphertext"]),
+                                  protocol._canonical(_header(envelope)))
         body = json.loads(plaintext.decode("ascii"),
                           object_pairs_hook=protocol._unique_pairs)
         if (type(body) is not dict
@@ -193,23 +194,21 @@ def open_response(wire, *, issuer_public, responder_public, recipient_key,
                 or plaintext != protocol._canonical(body)):
             raise ValueError("invalid sealed body")
     except (ValueError, TypeError, RecursionError, UnicodeError):
-        raise ValueError("envelope decryption failed") from None
+        raise ValueError("envelope unseal failed") from None
+    request = protocol._verify("request", expected_request_wire, issuer_public)
     return {"observed_at": envelope["observed_at"],
             "snapshot": protocol._safe_reply(body["snapshot"], request,
                                              envelope["observed_at"])}
 
 
 def verify_historical_envelope(wire, *, issuer_public, responder_public,
-                               recipient_key, audience, expected_request_wire, now):
-    """Prove original validity; never present a delayed receipt as current."""
-    envelope = _parse(wire)
-    _authenticate({k: v for k, v in envelope.items() if k != "signature"},
-                  envelope["signature"], responder_public)
-    observed = envelope["observed_at"]
-    if type(now) is not int or not 0 <= observed <= now:
+                               audience, expected_request_wire, now):
+    """Prove original validity without the recipient key; never present a
+    delayed receipt as current or as proof of delivered plaintext."""
+    result = verify_envelope(wire, issuer_public=issuer_public,
+                             responder_public=responder_public, audience=audience,
+                             expected_request_wire=expected_request_wire, now=now)
+    if not 0 <= result["observed_at"] <= now:
         raise ValueError("unproven historical observation time")
-    result = open_response(wire, issuer_public=issuer_public,
-                           responder_public=responder_public,
-                           recipient_key=recipient_key, audience=audience,
-                           expected_request_wire=expected_request_wire, now=observed)
-    return {"observed_at": observed, "fresh": False, "snapshot": result["snapshot"]}
+    return {"observed_at": result["observed_at"], "fresh": False,
+            "recipient": result["recipient"], "operation": result["operation"]}
