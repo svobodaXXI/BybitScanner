@@ -36,8 +36,9 @@ from tools import github_diagnostic_protocol as protocol
 # RFC 9180: base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
 SUITE = "HPKE-RFC9180-DHKEM-X25519-HKDF-SHA256-AES-256-GCM"
 ENVELOPE_VERSION = 1
-# Reserve wire room for the signed header and hex overhead.
-MAX_PLAINTEXT = 1408
+# Reserve wire room for the signed header and hex overhead: plaintext 1728
+# seals to a canonical wire well within protocol.MAX_WIRE (4096).
+MAX_PLAINTEXT = 1728
 
 _ENVELOPE_FIELDS = {"version", "operation", "audience", "request_id",
                     "request_digest", "observed_at", "recipient", "enc",

@@ -23,7 +23,10 @@ from tools import palantir_hpke_envelope as hpke
 from tools.github_status_reporter import _save
 
 MAX_ENTRIES = 128
-MAX_STATE = MAX_ENTRIES * (4 * protocol.MAX_WIRE + 256) + 1024
+MAX_BUNDLES = 8
+MAX_STATE = (MAX_ENTRIES * (4 * protocol.MAX_WIRE + 256)
+             + MAX_BUNDLES * protocol.BUNDLE_MAX_PAGES * protocol.BUNDLE_MAX_PAGE
+             + 1024)
 MAX_DELIVERY = 3
 RETENTION_SECONDS = 7 * 86400
 
@@ -109,7 +112,9 @@ class DiagnosticJournal:
 
     def _load(self):
         state = json.loads(self._read_state(), object_pairs_hook=protocol._unique_pairs)
-        if (type(state) is not dict or set(state) != {"version", "last_now", "entries"}
+        if (type(state) is not dict
+                or set(state) not in ({"version", "last_now", "entries"},
+                                      {"version", "last_now", "entries", "bundles"})
                 or type(state["version"]) is not int or state["version"] != 1
                 or type(state["last_now"]) is not int or state["last_now"] < 0
                 or type(state["entries"]) is not dict
@@ -126,12 +131,40 @@ class DiagnosticJournal:
                 _wire(entry["response"])
             elif entry["delivered"]:
                 raise ValueError("delivery without response")
+        # Bundle page sets predate sealed receipts in older journals; absent
+        # means none. Every page of a set comes from one assembled snapshot.
+        state.setdefault("bundles", {})
+        bundles = state["bundles"]
+        if (type(bundles) is not dict or len(bundles) > MAX_BUNDLES):
+            raise ValueError("invalid journal state")
+        for bundle_id, bundle_set in bundles.items():
+            if (not protocol._HEX32.fullmatch(bundle_id)
+                    or type(bundle_set) is not dict
+                    or set(bundle_set) != {"digest", "pages", "expires_at"}
+                    or not protocol._HEX64.fullmatch(bundle_set["digest"])
+                    or type(bundle_set["expires_at"]) is not int
+                    or bundle_set["expires_at"] <= 0):
+                raise ValueError("invalid bundle set")
+            protocol._check_bundle_pages(bundle_set["pages"], bundle_id)
         return state
 
     def process(self, wire, *, issuer_public, responder_key, audience, clock, fetch,
                 owner_status=None, paper_activity=None, palantir_box_summary=None,
                  palantir_pin_status=None, native_entry=None):
         """Consume before observation; save signed receipt before returning it."""
+        bundle_pages = bundle_set = None
+        request = protocol._verify("request", wire, issuer_public)
+        protocol._request(request, audience, clock())
+        if request["operation"] == "palantir_bundle":
+            if any(reader is None for reader in (
+                    paper_activity, palantir_box_summary, palantir_pin_status,
+                    native_entry)):
+                raise ValueError("bundle reader unavailable")
+            bundle_pages, bundle_set = self._bundle_pages(
+                request, paper_activity=paper_activity,
+                palantir_box_summary=palantir_box_summary,
+                palantir_pin_status=palantir_pin_status,
+                native_entry=native_entry)
         def reserve(rid, digest):
             with self._lock():
                 state = self._load()
@@ -166,7 +199,8 @@ class DiagnosticJournal:
             audience=audience, clock=clock, reserve=reserve, fetch=fetch,
             owner_status=owner_status, paper_activity=paper_activity,
             palantir_box_summary=palantir_box_summary,
-            palantir_pin_status=palantir_pin_status, native_entry=native_entry)
+            palantir_pin_status=palantir_pin_status, native_entry=native_entry,
+            bundle_pages=bundle_pages)
         request = protocol._verify("request", wire, issuer_public)
         if protocol.RECIPIENT_FIELD in request:
             # Recipient-bound requests never produce a plaintext receipt: the
@@ -189,8 +223,48 @@ class DiagnosticJournal:
             if entry["digest"] != _digest(wire) or entry["response"] is not None:
                 raise ValueError("reservation changed")
             entry["response"] = reply.hex()
+            if bundle_set is not None:
+                # Persist the single observation this page set was split from;
+                # a different concurrent set under the same id is a hard fail.
+                held = state["bundles"].get(request[protocol.BUNDLE_ID_FIELD])
+                if held is not None:
+                    if held["digest"] != bundle_set["digest"]:
+                        raise ValueError("bundle set changed")
+                elif len(state["bundles"]) >= MAX_BUNDLES:
+                    raise ValueError("bundle capacity exceeded")
+                else:
+                    state["bundles"][request[protocol.BUNDLE_ID_FIELD]] = bundle_set
+                # Settle expired page sets with the same retention as receipts.
+                state["bundles"] = {
+                    key: held_set for key, held_set in state["bundles"].items()
+                    if not clock() - held_set["expires_at"] > RETENTION_SECONDS
+                }
             self._save_state(state)
         return reply
+
+    def _bundle_pages(self, request, *, paper_activity, palantir_box_summary,
+                      palantir_pin_status, native_entry):
+        """One assembled snapshot per signed bundle identity.
+
+        The first request of a bundle assembles and splits the page set; every
+        later page request of the same identity answers from those exact pages,
+        so sources can never drift between pages. Assembly happens before the
+        request is consumed: a reader failure leaves the request retryable.
+        """
+        bundle_id = request[protocol.BUNDLE_ID_FIELD]
+        with self._lock():
+            held = self._load()["bundles"].get(bundle_id)
+        if held is not None:
+            return held["pages"], None
+        bundle = protocol.assemble_bundle(
+            paper_activity=lambda: paper_activity(),
+            palantir_box_summary=lambda: palantir_box_summary(),
+            palantir_pin_status=lambda: palantir_pin_status(),
+            native_entry=lambda: native_entry())
+        pages = protocol.split_bundle(bundle, bundle_id=bundle_id)
+        bundle_set = {"digest": protocol.bundle_digest(bundle), "pages": pages,
+                      "expires_at": request["expires_at"]}
+        return pages, bundle_set
 
     def deliver_pending(self, *, issuer_public, responder_public, audience, clock, post):
         """Bounded injected transport; post(request, response) must prove ACK.

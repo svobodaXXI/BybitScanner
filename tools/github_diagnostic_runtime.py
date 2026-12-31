@@ -25,7 +25,7 @@ NAMES = ("bybitscanner-github-diagnostic.service", "bybitscanner-github-diagnost
 SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journal.py",
            "tools/github_diagnostic_protocol.py", "tools/github_diagnostic_transport.py",
            "tools/github_status_reporter.py", "tools/palantir_query_contract.py",
-           "tools/palantir_hpke_envelope.py",
+           "tools/palantir_hpke_envelope.py", "tools/windows_palantir.py",
            "tools/vps_release_identity.py",
            "tools/vps_gitless_release_activate.py")
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)
@@ -553,6 +553,21 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
     with session_factory() as session:
         session.trust_env = False
         transport = GitHubDiagnosticTransport(request=session.request, token=token)
+
+        def native_entry():
+            # Same loopback backend as the Windows adapter; identity and
+            # release pin stay fail-closed through the existing reader.
+            from tools.windows_palantir import read_native
+            try:
+                identity = fetch(BACKEND + "/api/health").get("database_identity")
+                if type(identity) is not str or not protocol._HEX64.fullmatch(identity):
+                    return {"state": "UNKNOWN"}
+                return read_native(build_sha=config["release_sha"],
+                                   database_identity=identity, fetch=fetch,
+                                   clock=clock)
+            except Exception:
+                return {"state": "UNKNOWN"}
+
         return DiagnosticJournal(state_dir).run_once(
             enabled=True, issuer_public=issuer, responder_key=responder,
             audience=config["audience"], clock=clock, fetch=fetch, transport=transport,
@@ -565,7 +580,8 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
                 config_dir=config_dir, uid=uid)},
             palantir_box_summary=lambda: _read_palantir_box(
                 root=root, manifest_path=manifest_path, expected_sha=config["release_sha"],
-                fetch=fetch, clock=clock, uid=uid))
+                fetch=fetch, clock=clock, uid=uid),
+            native_entry=native_entry)
 
 
 def enable_diagnostic(expected_sha: str, *, root=ROOT, unit_dir=Path("/etc/systemd/system"),
