@@ -498,9 +498,9 @@ class TestWindowsVpsManager(unittest.TestCase):
         for keysym, keycode in (("v", 86), ("V", 86), ("Cyrillic_em", 0),
                                 ("unknown", 86)):
             fake = SimpleNamespace(paste_sha=Mock())
-            event = SimpleNamespace(keysym=keysym, keycode=keycode)
+            event = SimpleNamespace(keysym=keysym, keycode=keycode, widget=Mock())
             self.assertEqual(VPSManager.paste_sha_hotkey(fake, event), "break")
-            fake.paste_sha.assert_called_once_with()
+            fake.paste_sha.assert_called_once_with(event.widget)
         fake = SimpleNamespace(paste_sha=Mock())
         self.assertIsNone(VPSManager.paste_sha_hotkey(
             fake, SimpleNamespace(keysym="x", keycode=88)))
@@ -569,6 +569,7 @@ class TestWindowsVpsManager(unittest.TestCase):
     def test_status_gui_uses_explicit_exact_id_across_devices_read_only(self):
         request = "a" * 32
         fake = SimpleNamespace(
+            target=Mock(get=Mock(return_value="VPS")),
             busy=False, sha=Mock(), request_id=Mock(), last_request_id="b" * 32,
             host=Mock(), user=Mock(), key=Mock(), origin="win-pc-test",
             status=Mock(), buttons=[Mock()], write=Mock(),
@@ -591,6 +592,17 @@ class TestWindowsVpsManager(unittest.TestCase):
         worker.assert_called_once()
         self.assertEqual(worker.call_args.kwargs["args"][1:], ("status", request))
         fake.buttons[0].state.assert_called_once_with(["disabled"])
+
+    def test_pc_control_never_routes_to_ssh(self):
+        fake = SimpleNamespace(
+            busy=False, target=Mock(get=Mock(return_value="PC")),
+            run_local_control=Mock(),
+        )
+        with patch("tools.windows_vps_manager.control_ssh_command") as ssh:
+            for mode in ("start", "stop", "update", "status"):
+                VPSManager.run_control(fake, mode)
+                fake.run_local_control.assert_called_with(mode)
+            ssh.assert_not_called()
 
     def test_gui_automatically_watches_same_uuid_until_terminal_success(self):
         req = "9" * 32

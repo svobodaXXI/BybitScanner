@@ -867,6 +867,15 @@ class VPSManager(tk.Tk):
         self._copy_seq = 0
         top = ttk.Frame(self, padding=12)
         top.pack(fill="x")
+        self.target = tk.StringVar(value="VPS")
+        selector = ttk.Frame(top)
+        selector.pack(fill="x")
+        ttk.Label(selector, text="\u041a\u043e\u043d\u0442\u0443\u0440:").pack(side="left")
+        for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
+            ttk.Radiobutton(
+                selector, text=label, value=value,
+                variable=self.target
+            ).pack(side="left", padx=8)
         ttk.Label(top, textvariable=self.status).pack(anchor="w")
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
@@ -1034,6 +1043,9 @@ class VPSManager(tk.Tk):
     def run_action(self, name: str) -> None:
         if self.busy:
             return
+        if self.target.get() == "PC":
+            messagebox.showinfo("PC", "Local operation not connected.")
+            return
         try:
             command = ssh_command(self.host.get(), self.user.get(), name, self.key.get())
         except ValueError as exc:
@@ -1108,8 +1120,40 @@ class VPSManager(tk.Tk):
             return "break"
         return None
 
+    def run_local_control(self, mode: str) -> None:
+        launchers = {
+            "start": ("start_robot_runtime.bat", "ALL"),
+            "stop": ("stop_robot_runtime.bat",),
+        }
+        if mode not in launchers:
+            messagebox.showinfo("PC", "Local operation not connected.")
+            return
+        if not messagebox.askyesno(
+            "PAPER", f"Execute {mode} on local PC?"
+        ):
+            return
+        root = Path(r"C:\BybitScanner")
+        launcher, *args = launchers[mode]
+        path = root / launcher
+        if not path.is_file():
+            messagebox.showerror("PC", "Canonical launcher not found.")
+            return
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/d", "/c", str(path), *args],
+                cwd=str(root),
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+        except OSError:
+            messagebox.showerror("PC", "Launcher failed to start.")
+            return
+        self.status.set("PC: launcher started; outcome unproven")
+
     def run_control(self, mode: str) -> None:
         if self.busy:
+            return
+        if self.target.get() == "PC":
+            self.run_local_control(mode)
             return
         sha = self.sha.get().strip() or (
             "installed" if mode in ("start", "stop") else "")
