@@ -5948,6 +5948,8 @@ def main() -> None:
             rest_session=rest_session,
             hub=hub,
         )
+        from tools.vps_release_identity import paper_backend_build_sha
+        build_sha = paper_backend_build_sha()
         # Independent opt-ins: passive source alone does NOT enable new entries.
         runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
             database_path,
@@ -5963,7 +5965,7 @@ def main() -> None:
             live_limit_acceptance_notional_ceiling=Decimal(
                 os.environ.get("LIVE_LIMIT_ACCEPTANCE_NOTIONAL_CEILING", "0")
             ),
-            live_limit_build_sha=os.environ.get("BYBITSCANNER_BUILD_SHA", ""),
+            live_limit_build_sha=build_sha,
             deployment_identity=os.environ.get("BYBITSCANNER_DEPLOYMENT_IDENTITY", "local"),
             # Wedge fee-aware BE is part of normal PAPER Robot position management.
             # No separate owner env flag or VPS Manager activation action.
