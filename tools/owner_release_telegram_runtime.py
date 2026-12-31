@@ -39,6 +39,7 @@ PINNED = ("tools/owner_release_telegram_runtime.py", "tools/owner_release_telegr
           "tools/vps_owner_control.py", "tools/paper_maintenance.py",
           "tools/vps_release_identity.py", "tools/vps_gitless_release_activate.py",
           "tools/github_diagnostic_runtime.py", "tools/github_diagnostic_protocol.py",
+          "tools/palantir_snapshot_readers.py",
           "telegram_gateway_client.py")
 OWNER_UNIT_NAMES = ("bybitscanner-owner-release-approval.service",
                     "bybitscanner-owner-release-approval.timer")
