@@ -197,6 +197,100 @@ class WindowsPalantirTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             issuer_module.make_request(public | {"audience": VPS_AUDIENCE}, request, seed, NOW)
 
+    def test_windows_bundle_route(self):
+        from unittest.mock import patch
+        from tools import windows_palantir as adapter
+        recipient = ECC.generate(curve="Curve25519")
+        payload = self.payload | {
+            "operation": "palantir_bundle",
+            "recipient": recipient.public_key().export_key(format="raw").hex(),
+            "bundle_id": "f" * 32,
+            "bundle_page": 0,
+        }
+        wire = protocol.sign_request(
+            payload, issuer_key=self.issuer, audience=AUDIENCE, now=NOW)
+        journal = self.journal()
+        journal.initialize()
+        sent = []
+
+        class Transport:
+            def requests(inner, now):
+                return [wire]
+            def post(inner, req, reply):
+                sent.append((req, reply))
+                return True
+
+        settings = {
+            "BYBITSCANNER_PALANTIR_ENABLED": "1",
+            "BYBITSCANNER_PALANTIR_AUDIENCE": AUDIENCE,
+            "BYBITSCANNER_PALANTIR_ISSUER_PUBLIC":
+                self.issuer.public_key().export_key(format="raw").hex(),
+            "BYBITSCANNER_PALANTIR_RESPONDER_SEED": self.responder.seed.hex(),
+            "BYBITSCANNER_PALANTIR_BUILD_SHA": BUILD,
+            "BYBITSCANNER_PALANTIR_DATABASE_IDENTITY": DATABASE,
+        }
+        with patch.object(adapter, "GitHubDiagnosticTransport", return_value=Transport()), patch.object(
+                adapter, "read_local_snapshot", return_value={"state": "UNKNOWN"}) as reader:
+            result = adapter.run_once(
+                directory=self.directory, settings=settings,
+                clock=lambda: NOW, journal_factory=lambda _: journal,
+                fetch={HEALTH: health(), NATIVE: snapshot()}.__getitem__)
+        self.assertEqual(result["observed"], 1)
+        self.assertEqual(result["delivered"], 1)
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], wire)
+        with self.assertRaises(ValueError):
+            protocol.verify_response(
+                sent[0][1], expected_request=wire,
+                issuer_public=self.issuer.public_key(),
+                responder_public=self.responder.public_key(),
+                audience=AUDIENCE, now=NOW)
+
+    def test_real_local_snapshot_readers(self):
+        from terminal.domain.models import TradingAccountId
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools.palantir_snapshot_readers import (
+            read_local_snapshot, _paper_activity_snapshot, _palantir_box_snapshot,
+        )
+        path = self.directory / "fixture.sqlite3"
+        account = TradingAccountId("paper")
+        with SQLiteStore.open(path) as store:
+            store.initialize_robot_runtime_state(account, updated_at_ms=NOW * 1000)
+            store.initialize_robot_autopilot_state(account, updated_at_ms=NOW * 1000)
+            identity = store.database_identity
+        before = path.read_bytes()
+        witness = health() | {"database_identity": identity}
+        args = dict(path=path, build_sha=BUILD, database_identity=identity,
+                    fetch=lambda _: witness, clock=lambda: NOW)
+        activity = read_local_snapshot(**args, reader=lambda store, now:
+                                       _paper_activity_snapshot(store, now, BUILD))
+        box = read_local_snapshot(**args, reader=lambda store, now:
+                                  _palantir_box_snapshot(store, since_ms=now-86400000,
+                                                         until_ms=now))
+        self.assertEqual(activity["state"], "OBSERVED")
+        self.assertEqual(activity["sample_count"], 0)
+        self.assertEqual(box["state"], "OBSERVED")
+        self.assertEqual(box["scanned_all_patterns"], 0)
+        self.assertEqual(path.read_bytes(), before)
+        responses = iter([witness, witness | {"process_instance_id": "changed"}])
+        self.assertEqual(read_local_snapshot(
+            **(args | {"fetch": lambda _: next(responses)}),
+            reader=lambda store, now: _paper_activity_snapshot(store, now, BUILD)),
+            {"state": "UNKNOWN"})
+
+    def test_local_snapshot_rejects_wrong_identity(self):
+        from tools.palantir_snapshot_readers import read_local_snapshot
+        path = self.directory / "fixture.sqlite3"
+        path.touch()
+        result = read_local_snapshot(
+            path=path, build_sha=BUILD, database_identity=DATABASE,
+            fetch=lambda _: health() | {"database_identity": "f" * 64},
+            clock=lambda: NOW,
+            reader=lambda *_: self.fail("unexpected database read"))
+        self.assertEqual(result, {"state": "UNKNOWN"})
+        self.assertEqual(path.stat().st_size, 0)
+
     def test_disabled_and_vps_audience_do_not_access_anything(self):
         def forbidden(*args, **kwargs):
             self.fail("disabled or wrong target accessed host")

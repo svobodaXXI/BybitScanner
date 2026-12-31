@@ -265,7 +265,9 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                expected_request_wire=other_wire, now=NOW + 3)
         text = envelope.decode("ascii")
         digest_pos = text.index('"request_digest":"') + len('"request_digest":"')
-        forged = (text[:digest_pos] + "0" + text[digest_pos + 1:]).encode("ascii")
+        replacement = "1" if text[digest_pos] == "0" else "0"
+        forged = (text[:digest_pos] + replacement + text[digest_pos + 1:]).encode("ascii")
+        self.assertNotEqual(forged, envelope)
         with self.assertRaises(ValueError):
             hpke.verify_envelope(forged, issuer_public=issuer.public_key(),
                                  responder_public=responder.public_key(),

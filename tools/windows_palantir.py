@@ -23,6 +23,9 @@ import requests
 
 from tools import github_diagnostic_protocol as protocol
 from tools import palantir_hpke_envelope as hpke
+from tools.palantir_snapshot_readers import (
+    read_local_snapshot, _paper_activity_snapshot, _palantir_box_snapshot,
+)
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 
@@ -283,13 +286,30 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
     build_sha = required("BUILD_SHA", protocol._OWNER_SHA)
     database_identity = required("DATABASE_IDENTITY", HEX64)
     token = settings.get("BYBITSCANNER_PALANTIR_GITHUB_TOKEN", "")
+    db_path = Path(settings.get("BYBITSCANNER_PAPER_DB") or "paper_runtime.sqlite3")
+    if not db_path.is_absolute():
+        db_path = Path(__file__).resolve().parents[1] / db_path
+
+    def snapshot(reader):
+        return read_local_snapshot(
+            path=db_path, build_sha=build_sha,
+            database_identity=database_identity,
+            fetch=fetch, clock=clock, reader=reader)
+
     journal = journal_factory(directory)
     with session_factory() as session:
         session.trust_env = False
         return journal.run_once(
             enabled=True, issuer_public=issuer, responder_key=responder, audience=audience,
             clock=clock, fetch=fetch, transport=GitHubDiagnosticTransport(request=session.request, token=token),
-            operations={OPERATION}, native_entry=lambda: read_native(
+            operations={OPERATION, "palantir_bundle"},
+            paper_activity=lambda: snapshot(
+                lambda store, now: _paper_activity_snapshot(store, now, build_sha)),
+            palantir_box_summary=lambda: snapshot(
+                lambda store, now: _palantir_box_snapshot(
+                    store, since_ms=max(0, now - 86400000), until_ms=now)),
+            palantir_pin_status=lambda: {"state": "UNPROVEN"},
+            native_entry=lambda: read_native(
                 build_sha=build_sha, database_identity=database_identity, fetch=fetch, clock=clock))
 
 

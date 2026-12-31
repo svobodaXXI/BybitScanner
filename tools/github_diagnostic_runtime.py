@@ -13,6 +13,9 @@ from Crypto.Signature import eddsa
 import requests
 
 from tools import github_diagnostic_protocol as protocol
+from tools.palantir_snapshot_readers import (
+    _paper_activity_snapshot, _palantir_box_snapshot,
+)
 from tools.github_diagnostic_journal import DiagnosticJournal
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 from tools.github_status_reporter import TOKEN_FILE, _get, _token
@@ -25,7 +28,7 @@ NAMES = ("bybitscanner-github-diagnostic.service", "bybitscanner-github-diagnost
 SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journal.py",
            "tools/github_diagnostic_protocol.py", "tools/github_diagnostic_transport.py",
            "tools/github_status_reporter.py", "tools/palantir_query_contract.py",
-           "tools/palantir_hpke_envelope.py", "tools/windows_palantir.py",
+           "tools/palantir_hpke_envelope.py", "tools/palantir_snapshot_readers.py", "tools/windows_palantir.py",
            "tools/vps_release_identity.py",
            "tools/vps_gitless_release_activate.py")
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)
@@ -256,49 +259,6 @@ def assert_enable_ready(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
         journal._load()
 
 
-def _paper_activity_snapshot(store, until_ms, expected_sha):
-    from terminal.domain.models import TradingAccountId
-
-    account = TradingAccountId("paper")
-    since_ms = until_ms - protocol.ACTIVITY_WINDOW_MS
-    with store.read_snapshot():
-        if (store.get_robot_runtime_state(account) is None
-                or store.get_robot_autopilot_state(account) is None):
-            raise ValueError("PAPER runtime history unavailable")
-        summary = store.summarize_recent_robot_auto_decisions(
-            account, since_ms=since_ms, until_ms=until_ms,
-            limit=protocol.ACTIVITY_SAMPLE_LIMIT, include_reentry_breakdown=True,
-        )
-        result = dict(state="OBSERVED", build_sha=expected_sha, since_ms=since_ms,
-                      until_ms=until_ms, sample_count=summary["sample_count"],
-                      truncated=summary["truncated"])
-        result.update(dict.fromkeys(protocol._ACTIVITY_COUNTS, 0))
-        for row in summary["counts"]:
-            if row["mode"] != "PAPER_AUTO":
-                continue
-            outcome, reason, count = row["outcome"], row["reason_code"], row["count"]
-            bucket = {"ALLOW": "paper_auto_allow", "WAIT": "paper_auto_wait"}.get(
-                outcome, "paper_auto_other")
-            result[bucket] += count
-            if outcome == "WAIT":
-                reason_bucket = {
-                    "PORTFOLIO_AGGREGATE_CAP": "wait_portfolio_cap",
-                    "REENTRY_THESIS_UNPROVEN": "wait_reentry",
-                    "SYMBOL_OWNED": "wait_symbol_owned",
-                }.get(reason)
-                if reason_bucket is not None:
-                    result[reason_bucket] += count
-        result["last_attempt_trade_unproven"] = sum(
-            row["count"] for row in summary["reentry_breakdown"]
-            if row["blocker"] == "LAST_ATTEMPT_TRADE_UNPROVEN")
-        result["approved_candidates"] = sum(
-            c.status == "APPROVED" for c in store.load_active_robot_candidate_states(account))
-        result["working_entry_limits"] = len(store.load_active_robot_entry_orders(account))
-        result["entries"] = sum(
-            since_ms <= t.entry_time_ms < until_ms
-            for t in store.load_robot_trades_with_events_since(account, since_ms))
-        result["open_positions"] = len(store.load_open_position_projections(account))
-    return result
 
 
 def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
@@ -376,46 +336,6 @@ def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
         return unknown
 
 
-def _palantir_box_snapshot(store, *, since_ms=None, until_ms=None):
-    """Bounded, consistent read using the store's verified candidate decoder."""
-    from terminal.domain.models import TradingAccountId
-    from terminal.persistence.sqlite_store import _robot_candidate_from_row
-    from tools.palantir_query_contract import candidate_status_summary
-
-    if (since_ms is None) != (until_ms is None):
-        raise ValueError("incomplete diagnostic time window")
-    if since_ms is not None and (type(since_ms) is not int or type(until_ms) is not int
-                                  or not 0 <= since_ms < until_ms
-                                  or until_ms - since_ms > 86_400_000):
-        raise ValueError("invalid diagnostic time window")
-    account = TradingAccountId("paper")
-    with store.read_snapshot():
-        if (store.get_robot_runtime_state(account) is None
-                or store.get_robot_autopilot_state(account) is None):
-            raise ValueError("PAPER runtime history unavailable")
-        if since_ms is None:
-            rows = store._connection.execute(
-                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
-                "ORDER BY approved_at_ms, candidate_id LIMIT 2001", (account.value,),
-            ).fetchall()
-        else:
-            rows = store._connection.execute(
-                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
-                "AND ((approved_at_ms >= ? AND approved_at_ms < ?) "
-                "OR status IN ('APPROVED', 'OPEN')) "
-                "ORDER BY approved_at_ms, candidate_id LIMIT 2001",
-                (account.value, since_ms, until_ms),
-            ).fetchall()
-        if len(rows) > 2000:
-            raise ValueError("candidate snapshot exceeds safe bound")
-        summary = candidate_status_summary(
-            (_robot_candidate_from_row(row) for row in rows), max_candidates=2000)
-        if since_ms is not None:
-            from tools.palantir_query_contract import paper_wait_reason_summary
-            admission = store.summarize_recent_robot_auto_decisions(
-                account, since_ms=since_ms, until_ms=until_ms, limit=1000, pattern="IKIGAI_BOX")
-            summary["admission"] = paper_wait_reason_summary(admission)
-    return {"state": "OBSERVED", **summary}
 
 
 def _read_palantir_box(*, root, manifest_path, expected_sha, fetch, clock, uid,
