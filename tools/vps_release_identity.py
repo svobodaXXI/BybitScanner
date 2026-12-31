@@ -81,6 +81,33 @@ def verify_release(root: Path = ROOT, manifest_path: Path = MANIFEST, *,
         raise ReleaseIdentityBlocked("release_manifest_or_source_unreadable") from exc
 
 
+def _windows_git_crlf_paths(root: Path) -> set[str]:
+    """Use Git's own text/EOL classification, not a guessed text encoding.
+
+    Git v2.49 ls-files --eol reports index and worktree line endings without
+    executing clean/smudge filters. This is classification only; the manifest
+    still proves content against the exact HEAD blob digest.
+    """
+    try:
+        raw = subprocess.run(
+            ["git", "--no-optional-locks", "ls-files", "--eol", "-z"], cwd=root,
+            capture_output=True, check=True, timeout=30,
+        ).stdout
+        result = set()
+        for row in raw.split(b"\0"):
+            if not row:
+                continue
+            metadata, name = row.split(b"\t", 1)
+            fields = metadata.strip().split(None, 2)
+            if (len(fields) == 3 and fields[:2] == [b"i/lf", b"w/crlf"]
+                    and fields[2] in {b"attr/", b"attr/text", b"attr/text=auto",
+                                      b"attr/text eol=crlf", b"attr/text=auto eol=crlf"}):
+                result.add(name.decode("utf-8"))
+        return result
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ReleaseIdentityBlocked("staging_git_eol_unavailable") from exc
+
+
 def create_manifest(root: Path, expected_sha: str, *, windows_text_eol=False) -> dict:
     """Verify tracked contents; VPS staging always requires byte equality."""
     if SHA40.fullmatch(expected_sha) is None:
@@ -99,6 +126,7 @@ def create_manifest(root: Path, expected_sha: str, *, windows_text_eol=False) ->
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ReleaseIdentityBlocked("staging_git_unavailable") from exc
     blobs = {}
+    crlf_paths = None
     for row in tree.split(b"\0"):
         if not row:
             continue
@@ -117,15 +145,14 @@ def create_manifest(root: Path, expected_sha: str, *, windows_text_eol=False) ->
             raise ReleaseIdentityBlocked("duplicate_git_tree_path")
         data = _safe_file(root, name).read_bytes()
         if git_blob_hash(data) != digest:
-            # Git for Windows may check out UTF-8 text with CRLF. Only this
-            # explicit equivalence is permitted; never invoke custom filters.
-            if not windows_text_eol or b"\0" in data:
+            # Only exact line-ending equivalence, for Git-classified text.
+            # Legacy text need not decode as UTF-8. Never invoke custom filters.
+            if (not windows_text_eol or b"\0" in data
+                    or git_blob_hash(data.replace(b"\r\n", b"\n")) != digest):
                 raise ReleaseIdentityBlocked("staging_tracked_content_mismatch")
-            try:
-                data.decode("utf-8")
-            except UnicodeError as exc:
-                raise ReleaseIdentityBlocked("staging_tracked_content_mismatch") from exc
-            if git_blob_hash(data.replace(b"\r\n", b"\n")) != digest:
+            if crlf_paths is None:
+                crlf_paths = _windows_git_crlf_paths(root)
+            if name not in crlf_paths:
                 raise ReleaseIdentityBlocked("staging_tracked_content_mismatch")
         blobs[name] = digest
     _validate_manifest({"build_sha": head, "blobs": blobs})
