@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tools.windows_vps_manager import (ACTIONS, VPSManager, control_ssh_command,
+from tools.windows_vps_manager import (ACTIONS, VPSManager, OverviewTracker, control_ssh_command,
                                        preferred_route, parse_args, ssh_command,
                                        remember_request_id, recover_last_request_id, run_cli,
                                        known_windows_device, preferred_key, PREFLIGHT,
@@ -238,8 +238,9 @@ class TestWindowsVpsManager(unittest.TestCase):
                 fake = SimpleNamespace(
                     events=queue.Queue(), write_result=Mock(), status=status,
                     buttons=[button], after=Mock(), drain=Mock(), busy=True,
-                    target=Mock(get=Mock(return_value="VPS")),
-                    overview={"PC": {"robot": Mock()}, "VPS": {"robot": Mock()}},
+                    target=Mock(get=Mock(return_value="PC")),
+                    command_target="VPS", expire_overviews=Mock(),
+                    invalidate_overview=Mock(), poll_overviews=Mock(),
                 )
                 fake.events.put((kind, "diagnostic output"))
                 VPSManager.drain(fake)
@@ -247,8 +248,8 @@ class TestWindowsVpsManager(unittest.TestCase):
                 self.assertTrue(status.set.call_args.args[0].startswith(expected))
                 button.state.assert_called_with(["!disabled"])
                 fake.write_result.assert_called_once_with("diagnostic output")
-                fake.overview["VPS"]["robot"].set.assert_called_once_with("UNKNOWN")
-                fake.overview["PC"]["robot"].set.assert_not_called()
+                fake.invalidate_overview.assert_called_once_with("VPS")
+                self.assertIsNone(fake.command_target)
 
     def test_git_actions_are_safe_directory_scoped(self) -> None:
         for action, remote in ACTIONS.items():
@@ -602,10 +603,10 @@ class TestWindowsVpsManager(unittest.TestCase):
         with (patch("tools.github_status_reporter.observe", return_value={}) as observe,
               patch("tools.github_status_reporter._safe_snapshot", return_value={}),
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery") as ssh):
-            VPSManager.worker_overview(fake, "PC", None)
+            VPSManager.worker_overview(fake, "PC", None, 1)
         observe.assert_called_once_with()
         ssh.assert_not_called()
-        fake.events.put.assert_called_once_with(("overview-PC", "{}"))
+        fake.events.put.assert_called_once_with(("overview-PC", (1, "{}")))
 
     def test_overview_vps_never_reads_local_runtime(self):
         fake = SimpleNamespace(events=Mock())
@@ -614,19 +615,59 @@ class TestWindowsVpsManager(unittest.TestCase):
               patch("tools.github_status_reporter._safe_snapshot", return_value={}),
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
                     return_value=(SimpleNamespace(returncode=0, stdout="{}"), "")) as ssh):
-            VPSManager.worker_overview(fake, "VPS", command)
+            VPSManager.worker_overview(fake, "VPS", command, 2)
         observe.assert_not_called()
         self.assertEqual(ssh.call_args.args[0], command)
-        fake.events.put.assert_called_once_with(("overview-VPS", "{}"))
+        fake.events.put.assert_called_once_with(("overview-VPS", (2, "{}")))
 
     def test_overview_vps_failure_does_not_fall_back_to_pc(self):
         fake = SimpleNamespace(events=Mock())
         with (patch("tools.github_status_reporter.observe") as observe,
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
                     side_effect=OSError)):
-            VPSManager.worker_overview(fake, "VPS", ["ssh", "fixed"])
+            VPSManager.worker_overview(fake, "VPS", ["ssh", "fixed"], 3)
         observe.assert_not_called()
-        fake.events.put.assert_called_once_with(("overview-VPS", ""))
+        fake.events.put.assert_called_once_with(("overview-VPS", (3, "")))
+
+    def test_overview_tracker_independent_generations(self):
+        tracker = OverviewTracker()
+        pc = tracker.begin("PC", (), 10)
+        vps = tracker.begin("VPS", ("host",), 10)
+        self.assertIsNone(tracker.begin("PC", (), 11))
+        tracker.invalidate("PC")
+        self.assertFalse(tracker.finish("PC", pc, (), 12))
+        self.assertTrue(tracker.finish("VPS", vps, ("host",), 12))
+        self.assertIn("VPS", tracker.visible)
+        newer = tracker.begin("PC", (), 13)
+        self.assertFalse(tracker.finish("PC", pc, (), 14))
+        self.assertTrue(tracker.finish("PC", newer, (), 14))
+
+    def test_overview_tracker_discard_wrong_route_and_stale_result(self):
+        tracker = OverviewTracker()
+        vps = tracker.begin("VPS", ("old",), 10)
+        self.assertFalse(tracker.finish("VPS", vps, ("new",), 12))
+        vps = tracker.begin("VPS", ("new",), 13)
+        self.assertFalse(tracker.finish("VPS", vps, ("new",), 74))
+        vps = tracker.begin("VPS", ("new",), 75)
+        self.assertTrue(tracker.finish("VPS", vps, ("new",), 76))
+        pc = tracker.begin("PC", (), 75)
+        self.assertTrue(tracker.finish("PC", pc, (), 76))
+        self.assertEqual(tracker.expire({"PC": (), "VPS": ("old",)}, 77), ["VPS"])
+        self.assertEqual(tracker.expire({"PC": (), "VPS": ("old",)}, 136), ["PC"])
+
+    def test_overview_poll_runs_both_targets_during_command(self):
+        fake = SimpleNamespace(
+            busy=True, observation_tracker=OverviewTracker(),
+            overview_route=lambda target: () if target == "PC" else ("host", "user", ""),
+            worker_overview=Mock(), invalidate_overview=Mock())
+        with (patch("tools.windows_vps_manager.ssh_command", return_value=["ssh", "fixed"]),
+              patch("tools.windows_vps_manager.threading.Thread") as thread):
+            VPSManager.poll_overviews(fake)
+            VPSManager.poll_overviews(fake)
+        self.assertEqual(thread.call_count, 2)
+        self.assertEqual([call.kwargs["args"][0] for call in thread.call_args_list],
+                         ["PC", "VPS"])
+        self.assertEqual(set(fake.observation_tracker.pending), {"PC", "VPS"})
 
     def test_target_selection_does_not_clear_other_observation(self):
         fake = SimpleNamespace(target=Mock(get=Mock(return_value="PC")),

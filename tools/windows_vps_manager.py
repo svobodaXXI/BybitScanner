@@ -876,6 +876,45 @@ def run_cli(options: argparse.Namespace) -> int:
     return 0
 
 
+class OverviewTracker:
+    """One bounded read per target; observations never carry command authority."""
+    def __init__(self):
+        self.sequence = 0
+        self.pending = {}
+        self.visible = {}
+        self.generation = {"PC": 0, "VPS": 0}
+
+    def begin(self, target, route, now):
+        if target in self.pending:
+            return None
+        self.sequence += 1
+        self.pending[target] = (self.sequence, route, now, self.generation[target])
+        return self.sequence
+
+    def finish(self, target, ticket, route, now):
+        record = self.pending.get(target)
+        if record is None or record[0] != ticket:
+            return False
+        self.pending.pop(target)
+        _, expected_route, started, generation = record
+        if (route != expected_route or generation != self.generation[target]
+                or now - started > 60):
+            return False
+        self.visible[target] = (route, started)
+        return True
+
+    def invalidate(self, target):
+        self.generation[target] += 1
+        self.visible.pop(target, None)
+
+    def expire(self, routes, now):
+        expired = [target for target, (route, started) in self.visible.items()
+                   if routes[target] != route or now - started > 60]
+        for target in expired:
+            self.visible.pop(target, None)
+        return expired
+
+
 class VPSManager(tk.Tk):
     def __init__(self, host: str = "", user: str = "bybitscanner", key: str | None = None) -> None:
         super().__init__()
@@ -915,7 +954,8 @@ class VPSManager(tk.Tk):
         panels.pack(fill="x", pady=(6, 0))
         self.overview = {}
         self.observed_at = {}
-        self.observing = set()
+        self.observation_tracker = OverviewTracker()
+        self.command_target = None
         for column, target in enumerate(("PC", "VPS")):
             overview = ttk.LabelFrame(panels, text=target + " · наблюдение, не приёмка", padding=6)
             overview.grid(row=0, column=column, sticky="nsew", padx=3)
@@ -1044,32 +1084,46 @@ class VPSManager(tk.Tk):
         else:
             self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
 
+    def overview_route(self, target):
+        return () if target == "PC" else (self.host.get(), self.user.get(), self.key.get())
+
     def refresh_overviews(self) -> None:
-        """Independent read-only polls; never submit an owner operation."""
-        if not self.busy:
-            for target in ("PC", "VPS"):
-                if target in self.observing:
-                    continue
-                command = None
-                if target == "VPS":
-                    try:
-                        command = ssh_command(self.host.get(), self.user.get(),
-                                              "Состояние", self.key.get())
-                        command[-1] = VPS_OBSERVE
-                    except ValueError:
-                        self.clear_overview(target)
-                        continue
-                self.observing.add(target)
-                threading.Thread(target=self.worker_overview,
-                                 args=(target, command), daemon=True).start()
+        """Independent read-only polls continue even while a command runs."""
+        self.poll_overviews()
         self.after(30000, self.refresh_overviews)
+
+    def poll_overviews(self) -> None:
+        for target in ("PC", "VPS"):
+            if target in self.observation_tracker.pending:
+                continue
+            command = None
+            route = self.overview_route(target)
+            if target == "VPS":
+                try:
+                    command = ssh_command(route[0], route[1], "Состояние", route[2])
+                    command[-1] = VPS_OBSERVE
+                except ValueError:
+                    self.invalidate_overview(target)
+                    continue
+            ticket = self.observation_tracker.begin(target, route, time.monotonic())
+            threading.Thread(target=self.worker_overview,
+                             args=(target, command, ticket), daemon=True).start()
 
     def clear_overview(self, target) -> None:
         for value in self.overview[target].values():
             value.set("UNKNOWN")
         self.observed_at[target].set("Нет актуальных данных")
 
-    def worker_overview(self, target, command) -> None:
+    def invalidate_overview(self, target) -> None:
+        self.observation_tracker.invalidate(target)
+        self.clear_overview(target)
+
+    def expire_overviews(self) -> None:
+        routes = {target: self.overview_route(target) for target in ("PC", "VPS")}
+        for target in self.observation_tracker.expire(routes, time.monotonic()):
+            self.clear_overview(target)
+
+    def worker_overview(self, target, command, ticket) -> None:
         try:
             import json
             from tools.github_status_reporter import observe, _safe_snapshot
@@ -1088,7 +1142,22 @@ class VPSManager(tk.Tk):
             payload = json.dumps(_safe_snapshot(snapshot))
         except Exception:
             payload = ""
-        self.events.put(("overview-" + target, payload))
+        self.events.put(("overview-" + target, (ticket, payload)))
+
+    def accept_overview(self, target, ticket, payload) -> None:
+        import json
+        if not self.observation_tracker.finish(
+                target, ticket, self.overview_route(target), time.monotonic()):
+            return
+        self.clear_overview(target)
+        if not payload:
+            self.observation_tracker.invalidate(target)
+            return
+        snapshot = json.loads(payload)
+        for key, value in self.overview[target].items():
+            field = snapshot.get(key)
+            value.set(str(field) if field is not None else "UNKNOWN")
+        self.observed_at[target].set(time.strftime("%H:%M:%S") + " · наблюдение")
 
     def target_changed(self) -> None:
         """Select the command destination without changing either runtime."""
@@ -1103,6 +1172,7 @@ class VPSManager(tk.Tk):
                                   "Проверить и установить опубликованный релиз VPS Manager?"):
             return
         self.busy = True
+        self.command_target = None
         self.status.set("Обновление локального VPS Manager")
         for button in self.buttons:
             button.state(["disabled"])
@@ -1163,6 +1233,7 @@ class VPSManager(tk.Tk):
         if self.target.get() == "PC":
             if name == "\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435":
                 self.busy = True
+                self.command_target = "PC"
                 self.status.set("PC: collecting runtime status")
                 for button in self.buttons:
                     button.state(["disabled"])
@@ -1178,6 +1249,7 @@ class VPSManager(tk.Tk):
             messagebox.showerror("VPS Manager", str(exc))
             return
         self.busy = True
+        self.command_target = "VPS"
         self.status.set(f"Выполняется: {name}")
         for button in self.buttons:
             button.state(["disabled"])
@@ -1277,6 +1349,7 @@ class VPSManager(tk.Tk):
             messagebox.showerror("PC", "Canonical launcher not found.")
             return
         self.busy = True
+        self.command_target = "PC"
         self.status.set(f"PC: {mode} in progress")
         for button in self.buttons:
             button.state(["disabled"])
@@ -1370,6 +1443,7 @@ class VPSManager(tk.Tk):
             self.last_request_id = request
             self.request_id.set(request)
         self.busy = True
+        self.command_target = "VPS"
         self.status.set("Выполняется: " + mode)
         for button in self.buttons:
             button.state(["disabled"])
@@ -1528,39 +1602,25 @@ class VPSManager(tk.Tk):
             self.events.put(("failure", f"Ошибка SSH: {type(exc).__name__}"))
 
     def drain(self) -> None:
+        self.expire_overviews()
         try:
             while True:
                 kind, result = self.events.get_nowait()
                 if kind in ("overview-PC", "overview-VPS"):
-                    import json
                     target = kind.split("-", 1)[1]
-                    self.observing.discard(target)
-                    self.clear_overview(target)
-                    if result:
-                        snapshot = json.loads(result)
-                        for key, value in self.overview[target].items():
-                            field = snapshot.get(key)
-                            value.set(str(field) if field is not None else "UNKNOWN")
-                        self.observed_at[target].set(time.strftime("%H:%M:%S") + " · наблюдение")
+                    ticket, payload = result
+                    self.accept_overview(target, ticket, payload)
                     continue
                 if kind == "desktop-update-handoff":
                     self.write("Обновление проверено; передаю запуск новой версии.")
                     self.destroy()
                     return
-                if kind == "local-observed":
-                    import json
-                    try:
-                        snapshot = json.loads(result)
-                        for key, value in self.overview["PC"].items():
-                            field = snapshot.get(key)
-                            value.set(str(field) if field is not None else "UNKNOWN")
-                    except (ValueError, AttributeError):
-                        kind = "unproven"
-                        for value in self.overview["PC"].values():
-                            value.set("UNKNOWN")
-                else:
-                    for value in self.overview[self.target.get()].values():
-                        value.set("UNKNOWN")
+                if self.command_target is not None:
+                    # Invalidate only the contour that owned this operation.
+                    # A read started before its completion cannot restore stale data.
+                    self.invalidate_overview(self.command_target)
+                    self.after(100, self.poll_overviews)
+                self.command_target = None
                 self.write_result(result)
                 self.busy = False
                 labels = {
