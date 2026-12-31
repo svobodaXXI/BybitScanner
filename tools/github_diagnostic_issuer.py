@@ -31,10 +31,16 @@ def make_request(public, request, seed, now):
                    for k in ("issuer_public", "responder_public"))
             or public["issuer_public"] == public["responder_public"]
             or type(seed) is not str or not HEX64.fullmatch(seed)
-            or type(request) is not dict
-            or set(request) not in ({"request_id", "issued_at", "expires_at"},
-                                    {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
-                                    {"request_id", "issued_at", "expires_at", "operation"})):
+            or type(request) is not dict):
+        raise ValueError("invalid issuer configuration")
+    base_fields = set(request) - {protocol.RECIPIENT_FIELD}
+    if base_fields not in ({"request_id", "issued_at", "expires_at"},
+                           {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
+                           {"request_id", "issued_at", "expires_at", "operation"}):
+        raise ValueError("invalid issuer configuration")
+    if (protocol.RECIPIENT_FIELD in request
+            and (type(request[protocol.RECIPIENT_FIELD]) is not str
+                 or not HEX64.fullmatch(request[protocol.RECIPIENT_FIELD]))):
         raise ValueError("invalid issuer configuration")
     if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary", "palantir_native_entry"):
         raise ValueError("invalid issuer configuration")

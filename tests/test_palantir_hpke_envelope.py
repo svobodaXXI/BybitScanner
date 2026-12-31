@@ -31,8 +31,10 @@ def _participants():
 
 def _sealed(now=NOW + 1, observed_at=NOW + 2):
     issuer, responder, recipient, public = _participants()
-    wire = make_request(public, {**BASE, "operation": "palantir_box_summary"},
-                        issuer.seed.hex(), now)
+    recipient_hex = recipient.public_key().export_key(format="raw").hex()
+    wire = make_request(
+        public, {**BASE, "operation": "palantir_box_summary",
+                 "recipient": recipient_hex}, issuer.seed.hex(), now)
     request = protocol._verify("request", wire, issuer.public_key())
     envelope = hpke.seal_response(
         snapshot=SNAPSHOT, request=request, request_wire=wire,
@@ -107,16 +109,47 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
     def test_recipient_key_is_bound_to_signed_request(self):
         issuer, responder, recipient, public, wire, envelope = _sealed()
         other_recipient = ECC.generate(curve="Curve25519")
+        other_hex = other_recipient.public_key().export_key(format="raw").hex()
         request = protocol._verify("request", wire, issuer.public_key())
+        # seal_response rejects a recipient key different from the authenticated request.
+        with self.assertRaises(ValueError):
+            hpke.seal_response(snapshot=SNAPSHOT, request=request, request_wire=wire,
+                               responder_key=responder,
+                               recipient_public=other_recipient.public_key(),
+                               audience=AUDIENCE, observed_at=NOW + 2)
+        # Validly sealed envelope for the other key, but verified against a
+        # request that binds this recipient: signature is genuine, recipient
+        # is foreign — both checks must reject.
+        other_wire = make_request(
+            public, {**BASE, "operation": "palantir_box_summary",
+                     "recipient": other_hex}, issuer.seed.hex(), NOW + 1)
+        other_request = protocol._verify("request", other_wire, issuer.public_key())
         other = hpke.seal_response(
-            snapshot=SNAPSHOT, request=request, request_wire=wire,
+            snapshot=SNAPSHOT, request=other_request, request_wire=other_wire,
             responder_key=responder, recipient_public=other_recipient.public_key(),
             audience=AUDIENCE, observed_at=NOW + 2)
+        self.assertEqual(hpke.open_response(
+            other, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), recipient_key=other_recipient,
+            audience=AUDIENCE, expected_request_wire=other_wire, now=NOW + 3),
+            {"observed_at": NOW + 2, "snapshot": SNAPSHOT})
         with self.assertRaises(ValueError):
             hpke.open_response(other, issuer_public=issuer.public_key(),
                                responder_public=responder.public_key(),
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=wire, now=NOW + 3)
+        with self.assertRaises(ValueError):
+            hpke.verify_envelope(other, issuer_public=issuer.public_key(),
+                                 responder_public=responder.public_key(),
+                                 audience=AUDIENCE,
+                                 expected_request_wire=wire, now=NOW + 3)
+        # A validly sealed envelope must not open for an unbound private key.
+        with self.assertRaises(ValueError):
+            hpke.open_response(envelope, issuer_public=issuer.public_key(),
+                               responder_public=responder.public_key(),
+                               recipient_key=other_recipient, audience=AUDIENCE,
+                               expected_request_wire=wire, now=NOW + 3)
+        # Tampering the signed recipient field breaks the signature.
         text = envelope.decode("ascii")
         recipient_pos = text.index('"recipient":"') + len('"recipient":"')
         forged = (text[:recipient_pos] + "0" + text[recipient_pos + 1:]).encode("ascii")
@@ -125,6 +158,37 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                responder_public=responder.public_key(),
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=wire, now=NOW + 3)
+
+    def test_v1_request_without_recipient_still_valid_but_not_sealable(self):
+        issuer, responder, recipient, public = _participants()
+        wire = make_request(public, {**BASE, "operation": "palantir_box_summary"},
+                            issuer.seed.hex(), NOW + 1)
+        request = protocol._verify("request", wire, issuer.public_key())
+        # Legacy V1 request shape is accepted by the protocol unchanged.
+        self.assertNotIn("recipient", request)
+        reply = protocol.process_request(
+            wire, issuer_public=issuer.public_key(), responder_key=responder,
+            audience=AUDIENCE, clock=lambda: NOW + 2,
+            reserve=lambda rid, digest: True,
+            fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")),
+            palantir_box_summary=lambda: SNAPSHOT)
+        self.assertEqual(protocol.verify_response(
+            reply, expected_request=wire, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), audience=AUDIENCE,
+            now=NOW + 3), SNAPSHOT)
+        # A sealed reply is never produced without a recipient binding.
+        with self.assertRaises(ValueError):
+            hpke.seal_response(snapshot=SNAPSHOT, request=request, request_wire=wire,
+                               responder_key=responder,
+                               recipient_public=recipient.public_key(),
+                               audience=AUDIENCE, observed_at=NOW + 2)
+        # Issuer rejects a malformed recipient binding at signing time.
+        for bad in ("z" * 64, "a" * 63, 7):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    make_request(public, {**BASE, "operation": "palantir_box_summary",
+                                          "recipient": bad},
+                                 issuer.seed.hex(), NOW + 1)
 
     def test_binding_to_exact_signed_request(self):
         issuer, responder, recipient, public, wire, envelope = _sealed()
@@ -194,8 +258,10 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
     def test_plaintext_bound_is_enforced(self):
         from unittest.mock import patch
         issuer, responder, recipient, public = _participants()
-        wire = make_request(public, {**BASE, "operation": "palantir_box_summary"},
-                            issuer.seed.hex(), NOW + 1)
+        recipient_hex = recipient.public_key().export_key(format="raw").hex()
+        wire = make_request(
+            public, {**BASE, "operation": "palantir_box_summary",
+                     "recipient": recipient_hex}, issuer.seed.hex(), NOW + 1)
         request = protocol._verify("request", wire, issuer.public_key())
         counts = {f"STATUS_{i:02d}_" + "X" * 38: 1 for i in range(16)}
         huge = {"state": "OBSERVED", "pattern": "IKIGAI_BOX",

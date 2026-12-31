@@ -117,12 +117,16 @@ def seal_response(*, snapshot, request, request_wire, responder_key,
     if type(request_wire) is not bytes or not 0 < len(request_wire) <= protocol.MAX_WIRE:
         raise ValueError("invalid request wire")
     protocol._request(request, audience, observed_at)
+    recipient = recipient_public.public_key().export_key(format="raw").hex()
+    # The authenticated request must name this exact recipient key; a sealed
+    # reply is never produced for a key the issuer did not bind.
+    if request.get(protocol.RECIPIENT_FIELD) != recipient:
+        raise ValueError("recipient does not match authenticated request")
     snapshot = protocol._safe_reply(snapshot, request, observed_at)
     plaintext = protocol._canonical({"authority": "OBSERVATION_ONLY",
                                      "snapshot": snapshot})
     if len(plaintext) > MAX_PLAINTEXT:
         raise ValueError("plaintext exceeds envelope bound")
-    recipient = recipient_public.public_key().export_key(format="raw").hex()
     header = {"version": ENVELOPE_VERSION, "operation": request["operation"],
               "audience": audience, "request_id": request["request_id"],
               "request_digest": hashlib.sha256(request_wire).hexdigest(),
@@ -161,7 +165,9 @@ def verify_envelope(wire, *, issuer_public, responder_public, audience,
             or envelope["audience"] != audience
             or envelope["request_id"] != request["request_id"]
             or envelope["request_digest"] != hashlib.sha256(expected_request_wire).hexdigest()
-            or not request["issued_at"] <= envelope["observed_at"] <= now):
+            or not request["issued_at"] <= envelope["observed_at"] <= now
+            or (protocol.RECIPIENT_FIELD in request
+                and envelope["recipient"] != request[protocol.RECIPIENT_FIELD])):
         raise ValueError("envelope correlation unproven")
     return {"operation": envelope["operation"],
             "observed_at": envelope["observed_at"],

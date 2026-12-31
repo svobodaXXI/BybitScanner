@@ -21,8 +21,13 @@ MAX_AGE = 300
 # Existing VPS recipient is not authorized for the Windows-only operation.
 VPS_DIAGNOSTIC_AUDIENCE = "a8d0642430be4f578f86824885f8e370"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SIGNATURE = re.compile(r"[0-9a-f]{128}")
 _REQUEST_FIELDS = {"version", "operation", "audience", "request_id", "issued_at", "expires_at"}
+# Optional sealed-response binding: raw X25519 public key of the intended
+# recipient. Absent = legacy V1 request; every existing signed request and
+# response remains valid.
+RECIPIENT_FIELD = "recipient"
 OWNER_STATUS_FIELDS = {"owner_request_id", "owner_action", "target_sha"}
 OWNER_ACTIONS = frozenset(("update", "update-take-closed", "update-and-start", "start",
                           "stop", "telegram-recover", "provision-owner-pc",
@@ -109,12 +114,17 @@ def _request(payload: dict, audience: str, now: int) -> None:
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
     else:
         raise ValueError("invalid diagnostic operation")
+    if RECIPIENT_FIELD in payload:
+        fields = fields | {RECIPIENT_FIELD}
     if (set(payload) != fields
             or type(payload["version"]) is not int or payload["version"] != 1
             or type(audience) is not str or not _HEX32.fullmatch(audience)
             or payload["audience"] != audience
             or type(payload["request_id"]) is not str
             or not _HEX32.fullmatch(payload["request_id"])
+            or (RECIPIENT_FIELD in payload
+                and (type(payload[RECIPIENT_FIELD]) is not str
+                     or not _HEX64.fullmatch(payload[RECIPIENT_FIELD])))
             or type(now) is not int
             or type(payload["issued_at"]) is not int
             or type(payload["expires_at"]) is not int
