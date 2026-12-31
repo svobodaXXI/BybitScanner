@@ -5,9 +5,13 @@ invents cross-channel ordering: every integer-millisecond bucket is complete
 before the venue sees it, and mixed BOOK/TRADE buckets use the venue's
 fail-closed ambiguity gate.
 """
+import os
+import sys
+
 from robot_entry_flow_evidence import normalize_bybit_taker_print
 
 from research.simulator_v2.causal_ingress import CausalIngress
+from research.simulator_v2.replay_performance import ReplayPerformanceMeter
 
 
 class HistoricalExecutionFlowReplay:
@@ -26,6 +30,9 @@ class HistoricalExecutionFlowReplay:
         self._driver = None
         self._ingress = None
         self._start = None
+        self._performance = None
+        self._performance_cut = None
+        self._performance_last_print = 0.0
         self._pending_event = None
         self._pending_bucket = None
 
@@ -69,6 +76,9 @@ class HistoricalExecutionFlowReplay:
         self._driver = driver
         self._ingress = ingress
         self._start = start
+        if os.environ.get("REPLAY_PERFORMANCE") == "1":
+            self._performance = ReplayPerformanceMeter(start_ms=start, end_ms=self.end_ms)
+            self._performance_cut = start
 
     def _sync_candidate(self):
         candidate = self._robot.current_candidate_id
@@ -214,6 +224,9 @@ class HistoricalExecutionFlowReplay:
             if any(event.tick < self._start * 10 for event in bucket):
                 raise ValueError("historical execution bucket straddles admission")
             self._deliver(bucket, decide=decide)
+            if self._performance is not None:
+                self._performance_cut = min(bucket[0].tick // 10 + 1, self.end_ms)
+                self._emit_performance()
 
     def advance_wait_before(self, boundary_ms):
         """Deliver without deciding, then advance across a proven empty tail."""
@@ -228,8 +241,37 @@ class HistoricalExecutionFlowReplay:
         if pending is not None and pending[0].tick // 10 < boundary_ms:
             raise RuntimeError("undelivered historical event")
         self._ingress._advance_empty_interval(boundary_ms)
+        if self._performance is not None:
+            self._performance_cut = min(boundary_ms, self.end_ms)
+            self._emit_performance()
+
+    def _emit_performance(self, final=False):
+        if self._performance is None:
+            return
+        stats = self._performance.snapshot(self._performance_cut)
+        if not final and stats.elapsed_seconds - self._performance_last_print < 5:
+            return
+        rate = self.processed / max(stats.elapsed_seconds, 1e-9)
+        eta = stats.eta_seconds
+        try:
+            print(
+                f"[REPLAY L2] elapsed={stats.elapsed_seconds:.3f}s "
+                f"simulated={stats.simulated_seconds / 60:.2f}min "
+                f"speed={stats.speed_multiplier or 0:.2f}x "
+                f"events={self.processed} events/s={rate:.1f} "
+                f"progress={stats.progress_percent:.2f}% "
+                f"eta={eta if eta is not None else 'N/A'}",
+                file=sys.stderr, flush=True,
+            )
+        except (OSError, ValueError):
+            # Diagnostic output must not interrupt causal delivery.
+            pass
+        self._performance_last_print = stats.elapsed_seconds
 
     def close(self):
+        if self._performance is not None:
+            self._emit_performance(final=True)
+            self._performance = None
         if self._driver is not None:
             driver, self._driver = self._driver, None
             driver.close()
