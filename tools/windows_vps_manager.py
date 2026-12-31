@@ -880,22 +880,24 @@ class VPSManager(tk.Tk):
             button.pack(side="left", padx=8)
             self.target_buttons.append(button)
         ttk.Label(top, textvariable=self.status).pack(anchor="w")
-        overview = ttk.LabelFrame(top, text="Наблюдение · не приёмка", padding=6)
-        overview.pack(fill="x", pady=(6, 0))
+        panels = ttk.Frame(top)
+        panels.pack(fill="x", pady=(6, 0))
         self.overview = {}
-        for index, (key, label) in enumerate((
-            ("backend", "Монолит"), ("robot", "Робот"),
-            ("scanner", "Сканер"), ("autopilot", "Автопилот"),
-            ("coverage", "Защита позиций"), ("position_count", "Позиций"),
-            ("telegram", "Telegram"), ("assessment", "Оценка"),
-        )):
-            value = tk.StringVar(value="UNKNOWN")
-            self.overview[key] = value
-            cell = ttk.Frame(overview)
-            cell.grid(row=index // 4, column=index % 4, sticky="w", padx=8)
-            overview.columnconfigure(index % 4, weight=1)
-            ttk.Label(cell, text=label).pack(anchor="w")
-            ttk.Label(cell, textvariable=value).pack(anchor="w")
+        for column, target in enumerate(("PC", "VPS")):
+            overview = ttk.LabelFrame(panels, text=target + " · наблюдение, не приёмка", padding=6)
+            overview.grid(row=0, column=column, sticky="nsew", padx=3)
+            panels.columnconfigure(column, weight=1)
+            fields = self.overview[target] = {}
+            for index, (key, label) in enumerate((
+                ("backend", "Монолит"), ("robot", "Робот"),
+                ("scanner", "Сканер"), ("autopilot", "Автопилот"),
+                ("coverage", "Защита"), ("position_count", "Позиций"),
+                ("telegram", "Telegram"), ("assessment", "Оценка"),
+            )):
+                value = tk.StringVar(value="UNKNOWN")
+                fields[key] = value
+                ttk.Label(overview, text=label).grid(row=index, column=0, sticky="w")
+                ttk.Label(overview, textvariable=value).grid(row=index, column=1, sticky="w", padx=6)
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
         groups = {}
@@ -998,10 +1000,8 @@ class VPSManager(tk.Tk):
             self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
 
     def target_changed(self) -> None:
-        """Invalidate the previous contour's observation."""
-        for value in self.overview.values():
-            value.set("UNKNOWN")
-        self.status.set(self.target.get() + " · состояние неизвестно")
+        """Select the command destination without changing either runtime."""
+        self.status.set("Управление: " + self.target.get())
         self.write("Контур: " + self.target.get() + " · требуется новое наблюдение")
 
     def update_desktop(self) -> None:
@@ -1421,15 +1421,15 @@ class VPSManager(tk.Tk):
                     import json
                     try:
                         snapshot = json.loads(result)
-                        for key, value in self.overview.items():
+                        for key, value in self.overview["PC"].items():
                             field = snapshot.get(key)
                             value.set(str(field) if field is not None else "UNKNOWN")
                     except (ValueError, AttributeError):
                         kind = "unproven"
-                        for value in self.overview.values():
+                        for value in self.overview["PC"].values():
                             value.set("UNKNOWN")
                 else:
-                    for value in self.overview.values():
+                    for value in self.overview[self.target.get()].values():
                         value.set("UNKNOWN")
                 self.write_result(result)
                 self.busy = False
