@@ -593,6 +593,44 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertEqual(worker.call_args.kwargs["args"][1:], ("status", request))
         fake.buttons[0].state.assert_called_once_with(["disabled"])
 
+    def test_overview_pc_never_uses_ssh(self):
+        fake = SimpleNamespace(events=Mock())
+        with (patch("tools.github_status_reporter.observe", return_value={}) as observe,
+              patch("tools.github_status_reporter._safe_snapshot", return_value={}),
+              patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery") as ssh):
+            VPSManager.worker_overview(fake, "PC", None)
+        observe.assert_called_once_with()
+        ssh.assert_not_called()
+        fake.events.put.assert_called_once_with(("overview-PC", "{}"))
+
+    def test_overview_vps_never_reads_local_runtime(self):
+        fake = SimpleNamespace(events=Mock())
+        command = ["ssh", "fixed-read-only-command"]
+        with (patch("tools.github_status_reporter.observe") as observe,
+              patch("tools.github_status_reporter._safe_snapshot", return_value={}),
+              patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
+                    return_value=(SimpleNamespace(returncode=0, stdout="{}"), "")) as ssh):
+            VPSManager.worker_overview(fake, "VPS", command)
+        observe.assert_not_called()
+        self.assertEqual(ssh.call_args.args[0], command)
+        fake.events.put.assert_called_once_with(("overview-VPS", "{}"))
+
+    def test_overview_vps_failure_does_not_fall_back_to_pc(self):
+        fake = SimpleNamespace(events=Mock())
+        with (patch("tools.github_status_reporter.observe") as observe,
+              patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
+                    side_effect=OSError)):
+            VPSManager.worker_overview(fake, "VPS", ["ssh", "fixed"])
+        observe.assert_not_called()
+        fake.events.put.assert_called_once_with(("overview-VPS", ""))
+
+    def test_target_selection_does_not_clear_other_observation(self):
+        fake = SimpleNamespace(target=Mock(get=Mock(return_value="PC")),
+                               status=Mock(), write=Mock(), overview=Mock())
+        VPSManager.target_changed(fake)
+        fake.status.set.assert_called_once_with("Управление: PC")
+        self.assertEqual(fake.overview.mock_calls, [])
+
     def test_local_status_reuses_existing_observer(self):
         fake = SimpleNamespace(events=Mock())
         with patch("tools.github_status_reporter.observe",
