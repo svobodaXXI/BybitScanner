@@ -1394,6 +1394,36 @@ class TelegramWorkerSingletonReadinessTests(unittest.TestCase):
         self.assertEqual(request.call_args.kwargs["timeout"], 30)
         self.assertEqual(request.call_args.kwargs["offset"], 42)
 
+    def test_direct_and_gateway_use_actual_route_identity(self):
+        from tools.telegram_poll_identity import bot_identity
+        direct = bot_identity("12345:local")
+        gateway = bot_identity("23456:gateway")
+        with patch.object(monitoring.config, "TELEGRAM_TOKEN", "12345:local", create=True), \
+                patch("telegram_gateway_client.configured", return_value=False), \
+                patch("telegram_monitoring.requests.get", return_value=SimpleNamespace(
+                    status_code=200, history=[], json=lambda: {"ok": True, "result": []})):
+            self.assertEqual(monitoring._telegram_request("getUpdates")["poller_identity"], direct)
+        with patch.object(monitoring.config, "TELEGRAM_TOKEN", "12345:local", create=True), \
+                patch("telegram_gateway_client.configured", return_value=True), \
+                patch("telegram_gateway_client.get_updates",
+                      return_value={"ok": True, "result": [], "poller_identity": gateway}):
+            self.assertEqual(monitoring._telegram_request("getUpdates")["poller_identity"], gateway)
+
+    def test_poll_identity_is_fresh_and_cleared_on_conflict(self):
+        from tools.telegram_poll_identity import bot_identity
+        identity = bot_identity("12345:fixture")
+        with patch("telegram_monitoring._telegram_request",
+                   return_value={"ok": True, "result": [], "poller_identity": identity}):
+            monitoring.poll_updates_once(None)
+        self.assertEqual(self._health()[1]["poller_identity"], identity)
+        with patch.object(monitoring, "_POLL_IDENTITY", (identity, -1000.0)):
+            self.assertNotIn("poller_identity", self._health()[1])
+        with patch("telegram_monitoring._telegram_request",
+                   return_value={"ok": False, "error_code": 409}):
+            with self.assertRaises(monitoring.TelegramUpdateConflict):
+                monitoring.poll_updates_once(None)
+        self.assertNotIn("poller_identity", self._health()[1])
+
     def test_transient_failure_stays_not_ready_and_retryable(self):
         with patch("telegram_monitoring._telegram_request",
                    return_value={"ok": False, "error_code": 502}):

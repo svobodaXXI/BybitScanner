@@ -600,8 +600,8 @@ class TestWindowsVpsManager(unittest.TestCase):
 
     def test_overview_pc_never_uses_ssh(self):
         fake = SimpleNamespace(events=Mock())
-        with (patch("tools.github_status_reporter.observe", return_value={}) as observe,
-              patch("tools.github_status_reporter._safe_snapshot", return_value={}),
+        with (patch("tools.command_center_observation.observe_contour", return_value={}) as observe,
+              patch("tools.command_center_observation.validated_contour", return_value={}),
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery") as ssh):
             VPSManager.worker_overview(fake, "PC", None, 1)
         observe.assert_called_once_with()
@@ -611,8 +611,8 @@ class TestWindowsVpsManager(unittest.TestCase):
     def test_overview_vps_never_reads_local_runtime(self):
         fake = SimpleNamespace(events=Mock())
         command = ["ssh", "fixed-read-only-command"]
-        with (patch("tools.github_status_reporter.observe") as observe,
-              patch("tools.github_status_reporter._safe_snapshot", return_value={}),
+        with (patch("tools.command_center_observation.observe_contour") as observe,
+              patch("tools.command_center_observation.validated_contour", return_value={}),
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
                     return_value=(SimpleNamespace(returncode=0, stdout="{}"), "")) as ssh):
             VPSManager.worker_overview(fake, "VPS", command, 2)
@@ -622,12 +622,27 @@ class TestWindowsVpsManager(unittest.TestCase):
 
     def test_overview_vps_failure_does_not_fall_back_to_pc(self):
         fake = SimpleNamespace(events=Mock())
-        with (patch("tools.github_status_reporter.observe") as observe,
+        with (patch("tools.command_center_observation.observe_contour") as observe,
               patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
                     side_effect=OSError)):
             VPSManager.worker_overview(fake, "VPS", ["ssh", "fixed"], 3)
         observe.assert_not_called()
         fake.events.put.assert_called_once_with(("overview-VPS", (3, "")))
+
+    def test_independence_display_forgets_invalidated_contour(self):
+        fake = SimpleNamespace(
+            overview={"PC": {"robot": Mock()}, "VPS": {"robot": Mock()}},
+            observed_at={"PC": Mock(), "VPS": Mock()},
+            contour_evidence={"PC": {"database": "a", "process": "b", "bot": "c"},
+                              "VPS": {"database": "x", "process": "y", "bot": "z"}},
+            independence=Mock())
+        fake.update_independence = lambda: VPSManager.update_independence(fake)
+        VPSManager.update_independence(fake)
+        self.assertIn("разные наблюдаемые владельцы", fake.independence.set.call_args.args[0])
+        VPSManager.clear_overview(fake, "VPS")
+        self.assertIn("не доказано", fake.independence.set.call_args.args[0])
+        self.assertIn("PC", fake.contour_evidence)
+        self.assertNotIn("VPS", fake.contour_evidence)
 
     def test_overview_tracker_independent_generations(self):
         tracker = OverviewTracker()

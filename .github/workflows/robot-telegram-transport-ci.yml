@@ -6,6 +6,8 @@ on:
     paths:
       - "telegram_review.py"
       - "telegram_monitoring.py"
+      - "tools/telegram_poll_identity.py"
+      - "tests/test_telegram_monitoring.py"
       - "native_entry_telegram_alerts.py"
       - "tests/test_native_entry_telegram_alerts.py"
       - "robot_telegram_feed.py"
@@ -61,3 +63,9 @@ jobs:
           tests.test_robot_control
       - name: Native ENTRY Telegram alert deduplication
         run: python -m unittest -v tests.test_native_entry_telegram_alerts
+
+      - name: Verify polling owner identity without credentials
+        run: >-
+          python -m unittest -v
+          tests.test_telegram_monitoring.TelegramWorkerSingletonReadinessTests.test_direct_and_gateway_use_actual_route_identity
+          tests.test_telegram_monitoring.TelegramWorkerSingletonReadinessTests.test_poll_identity_is_fresh_and_cleared_on_conflict

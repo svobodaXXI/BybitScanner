@@ -119,7 +119,11 @@ PREFLIGHT = (
 )
 VPS_OBSERVE = (
     f"cd {PROJECT} && {VENV} -c "
-    + shlex.quote("import json; from tools.github_status_reporter import observe; print(json.dumps(observe()))")
+    + shlex.quote("import json,importlib.util; from tools.github_status_reporter import observe; "
+                  "from importlib import import_module; "
+                  "f=import_module('tools.command_center_observation').observe_contour "
+                  "if importlib.util.find_spec('tools.command_center_observation') else observe; "
+                  "print(json.dumps(f()))")
 )
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EXACT_SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -1019,6 +1023,8 @@ class VPSManager(tk.Tk):
         panels.pack(fill="x", pady=(6, 0))
         self.overview = {}
         self.observed_at = {}
+        self.contour_evidence = {}
+        self.independence = tk.StringVar(value="Разделение ПК/VPS: не доказано")
         self.observation_tracker = OverviewTracker()
         self.command_target = None
         for column, target in enumerate(("PC", "VPS")):
@@ -1038,6 +1044,7 @@ class VPSManager(tk.Tk):
                 fields[key] = value
                 ttk.Label(overview, text=label).grid(row=index, column=0, sticky="w")
                 ttk.Label(overview, textvariable=value).grid(row=index, column=1, sticky="w", padx=6)
+        ttk.Label(top, textvariable=self.independence).pack(anchor="w", pady=(3, 0))
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
         groups = {}
@@ -1178,6 +1185,20 @@ class VPSManager(tk.Tk):
         for value in self.overview[target].values():
             value.set("UNKNOWN")
         self.observed_at[target].set("Нет актуальных данных")
+        self.contour_evidence.pop(target, None)
+        self.update_independence()
+
+    def update_independence(self) -> None:
+        from tools.command_center_observation import compare_contours
+        result = compare_contours(self.contour_evidence.get("PC"), self.contour_evidence.get("VPS"))
+        labels = {
+            "UNKNOWN": "Разделение ПК/VPS: не доказано",
+            "PAPER_IDENTITY_COLLISION": "ВНИМАНИЕ: совпадает идентичность PAPER — контуры не доказаны",
+            "TELEGRAM_COLLISION": "ВНИМАНИЕ: один Telegram-бот на двух контурах",
+            "PAPER_SEPARATE_TELEGRAM_UNKNOWN": "PAPER: разные наблюдаемые владельцы · Telegram: не доказано",
+            "SEPARATE_OBSERVED": "PAPER и Telegram: разные наблюдаемые владельцы · не приёмка",
+        }
+        self.independence.set(labels[result])
 
     def invalidate_overview(self, target) -> None:
         self.observation_tracker.invalidate(target)
@@ -1191,9 +1212,9 @@ class VPSManager(tk.Tk):
     def worker_overview(self, target, command, ticket) -> None:
         try:
             import json
-            from tools.github_status_reporter import observe, _safe_snapshot
+            from tools.command_center_observation import observe_contour, validated_contour
             if target == "PC":
-                snapshot = observe()
+                snapshot = observe_contour()
             elif target == "VPS" and command:
                 result, _ = run_readonly_ssh_with_laptop_agent_recovery(
                     command, capture_output=True, text=True, errors="replace",
@@ -1204,7 +1225,7 @@ class VPSManager(tk.Tk):
                 snapshot = json.loads(result.stdout)
             else:
                 raise ValueError("unknown target")
-            payload = json.dumps(_safe_snapshot(snapshot))
+            payload = json.dumps(validated_contour(snapshot))
         except Exception:
             payload = ""
         self.events.put(("overview-" + target, (ticket, payload)))
@@ -1218,7 +1239,10 @@ class VPSManager(tk.Tk):
         if not payload:
             self.observation_tracker.invalidate(target)
             return
-        snapshot = json.loads(payload)
+        observation = json.loads(payload)
+        snapshot = observation["status"]
+        self.contour_evidence[target] = observation["identity"]
+        self.update_independence()
         for key, value in self.overview[target].items():
             field = snapshot.get(key)
             value.set(str(field) if field is not None else "UNKNOWN")

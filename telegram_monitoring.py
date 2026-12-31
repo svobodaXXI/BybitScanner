@@ -38,6 +38,7 @@ from telegram_gateway_client import TelegramGatewayError
 import telegram_runtime_intent
 from telegram_labels import SCANNER_EMOJI, ROBOT_EMOJI
 from tools import stop_robot_runtime
+from tools.telegram_poll_identity import bot_identity, HEX64
 from robot_lifecycle_posts import (
     EVENT_OPENED, build_lifecycle_keyboard, collect_new_lifecycle_events,
     format_lifecycle_caption, load_lifecycle_state, mark_notified, save_lifecycle_state,
@@ -661,6 +662,16 @@ def _telegram_request(method: str, **params):
             url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/{method}"
             response = requests.get(url, params=params, timeout=40)
             result = response.json()
+            if method == "getUpdates" and isinstance(result, dict):
+                # Successful authenticated direct polling identifies the bot
+                # by its numeric ID, never by hashing the secret token.
+                result.pop("poller_identity", None)
+                if (getattr(response, "status_code", None) == 200
+                        and not getattr(response, "history", ())
+                        and result.get("ok") is True and isinstance(result.get("result"), list)):
+                    identity = bot_identity(getattr(config, "TELEGRAM_TOKEN", ""))
+                    if identity:
+                        result["poller_identity"] = identity
     except Exception:
         _record_telegram_method_error(method, None)
         raise
@@ -1494,6 +1505,14 @@ LONG_POLL_TIMEOUT = 30
 _POLLING_READY = threading.Event()
 _SHUTDOWN_REQUESTED = threading.Event()
 _DATABASE_IDENTITY: str | None = None
+_POLL_IDENTITY = ("", 0.0)
+
+
+def _fresh_poll_identity():
+    value, at = _POLL_IDENTITY
+    if (_POLLING_READY.is_set() and value and 0 <= time.monotonic() - at <= 60):
+        return value
+    return ""
 
 
 class TelegramUpdateConflict(RuntimeError):
@@ -1506,9 +1525,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         ready = _POLLING_READY.is_set()
-        body = json.dumps({"component": HEALTH_COMPONENT,
-                           "status": "ready" if ready else "not_ready",
-                           "database_identity": _DATABASE_IDENTITY}).encode("ascii")
+        payload = {"component": HEALTH_COMPONENT,
+                   "status": "ready" if ready else "not_ready",
+                   "database_identity": _DATABASE_IDENTITY}
+        identity = _fresh_poll_identity()
+        if ready and identity:
+            payload["poller_identity"] = identity
+        body = json.dumps(payload).encode("ascii")
         self.send_response(200 if ready else 503)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1583,6 +1606,7 @@ def acquire_worker_singleton(port: int | None = None):
 
 def poll_updates_once(offset):
     """One getUpdates round; readiness follows proven update-stream ownership."""
+    global _POLL_IDENTITY
     params = {
         "timeout": LONG_POLL_TIMEOUT if _POLLING_READY.is_set() else INITIAL_POLL_TIMEOUT,
         "allowed_updates": json.dumps(["callback_query", "message"]),
@@ -1593,9 +1617,11 @@ def poll_updates_once(offset):
         result = _telegram_request("getUpdates", **params)
     except Exception:
         _POLLING_READY.clear()
+        _POLL_IDENTITY = ("", 0.0)
         raise
     if not result.get("ok"):
         _POLLING_READY.clear()
+        _POLL_IDENTITY = ("", 0.0)
         if result.get("error_code") == 409:
             raise TelegramUpdateConflict(result.get("description") or "getUpdates conflict")
         delay = _telegram_backoff_seconds(result)
@@ -1604,6 +1630,10 @@ def poll_updates_once(offset):
               "retry_seconds=", delay)
         time.sleep(delay)
         return offset
+    value = result.get("poller_identity")
+    _POLL_IDENTITY = ((value, time.monotonic()) if result.get("ok") is True
+                      and isinstance(result.get("result"), list)
+                      and type(value) is str and HEX64.fullmatch(value) else ("", 0.0))
     _POLLING_READY.set()
 
     for update in result.get("result", []):
@@ -1658,7 +1688,9 @@ def poll_updates_once(offset):
 
 
 def _release_worker_singleton(server) -> None:
+    global _POLL_IDENTITY
     _POLLING_READY.clear()
+    _POLL_IDENTITY = ("", 0.0)
     server.shutdown()
     server.server_close()
 
@@ -1670,7 +1702,9 @@ def database_identity() -> str:
 
 
 def run() -> int:
-    global _DATABASE_IDENTITY
+    global _DATABASE_IDENTITY, _POLL_IDENTITY
+    _POLL_IDENTITY = ("", 0.0)
+    _POLLING_READY.clear()
     try:
         _DATABASE_IDENTITY = database_identity()
     except Exception as exc:

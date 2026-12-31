@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - "tools/windows_vps_manager.py"
+      - "tools/command_center_observation.py"
+      - "tools/telegram_poll_identity.py"
+      - "tests/test_command_center_observation.py"
       - "tools/manager_self_update.py"
       - "tools/sync_owner_shortcuts.ps1"
       - "tools/component_control.py"
@@ -44,6 +47,8 @@ jobs:
         run: python -m py_compile tools/windows_vps_manager.py tools/vps_owner_control.py
       - name: Run isolated safety tests
         run: python -m unittest discover -s tests -p test_windows_vps_manager.py -v
+      - name: Verify private contour observation and identity comparison
+        run: python -m unittest discover -s tests -p test_command_center_observation.py -v
       - name: Verify local release and native lifecycle lock without runtime
         run: python -m unittest discover -s tests -p test_windows_release.py -v
       - name: Verify exact release bootstrap without runtime
