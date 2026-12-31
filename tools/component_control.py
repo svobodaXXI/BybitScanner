@@ -232,13 +232,15 @@ def main():
     if os.name != "nt":
         return 2
     root = Path(__file__).resolve().parents[1]
+    from tools.windows_lifecycle import LifecycleBusy, lifecycle_lock
     try:
-        sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
-                                      text=True, timeout=5).strip()
-    except (OSError, subprocess.SubprocessError):
-        print("COMPONENT_CONTROL_UNPROVEN=local_release_identity; no mutation")
+        with lifecycle_lock(root):
+            sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                          text=True, timeout=5).strip()
+            return run(args.action, sha=sha, root=root, env=os.environ, request_id=args.request_id)
+    except (OSError, subprocess.SubprocessError, LifecycleBusy):
+        print("COMPONENT_CONTROL_UNPROVEN=local_release_identity_or_lifecycle_lock; no mutation")
         return 2
-    return run(args.action, sha=sha, root=root, env=os.environ, request_id=args.request_id)
 
 
 if __name__ == "__main__":

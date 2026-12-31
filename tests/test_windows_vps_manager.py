@@ -739,14 +739,34 @@ class TestWindowsVpsManager(unittest.TestCase):
             fake.run_local_git.assert_called_once_with(preflight=True)
             ssh.assert_not_called()
 
-    def test_pc_update_explicitly_refuses_without_installer(self):
-        fake = SimpleNamespace()
-        with (patch("tools.windows_vps_manager.messagebox.showinfo") as info,
-              patch("tools.windows_vps_manager.threading.Thread") as thread):
-            for mode in ("update", "update-and-start"):
-                VPSManager.run_local_control(fake, mode)
-            self.assertEqual(info.call_count, 2)
+    def test_pc_update_validates_exact_sha_and_confirms_before_dispatch(self):
+        fake = SimpleNamespace(sha=Mock(get=Mock(return_value="invalid")), busy=False,
+                               status=Mock(), buttons=[], write=Mock(), worker_local=Mock())
+        with (patch("tools.windows_vps_manager.messagebox.showerror") as error,
+              patch("tools.windows_vps_manager.messagebox.askyesno", return_value=True) as confirm,
+              patch("tools.windows_vps_manager.threading.Thread") as thread,
+              patch("tools.windows_vps_manager.Path.is_file", return_value=True)):
+            VPSManager.run_local_control(fake, "update")
+            error.assert_called_once()
             thread.assert_not_called()
+            fake.sha.get.return_value = "b" * 40
+            VPSManager.run_local_control(fake, "update-and-start")
+            self.assertIn("b" * 40, confirm.call_args.args[1])
+            self.assertEqual(thread.call_args.kwargs["args"][2], ["update-and-start", "b"*40])
+            self.assertEqual(fake.command_target, "PC")
+
+    def test_pc_update_requires_exact_receipt_not_exit_code(self):
+        fake = SimpleNamespace(events=Mock())
+        target = "a"*40
+        path = Path("windows_release.bat")
+        for stdout, expected in (("", "unproven"),
+            ("LOCAL_RELEASE=INSTALLED_STOPPED " + target, "local-release-observed"),
+            ("LOCAL_RELEASE=INSTALLED_STOPPED " + "b"*40, "unproven")):
+            with patch("tools.windows_vps_manager.subprocess.run",
+                       return_value=SimpleNamespace(returncode=0, stdout=stdout)):
+                VPSManager.worker_local(fake, Path("."), path, ["update", target])
+            self.assertEqual(fake.events.put.call_args.args[0][0], expected)
+        
 
     def test_local_status_reuses_existing_observer(self):
         fake = SimpleNamespace(events=Mock())

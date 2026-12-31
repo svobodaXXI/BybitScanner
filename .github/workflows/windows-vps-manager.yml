@@ -6,6 +6,13 @@ on:
       - "tools/manager_self_update.py"
       - "tools/sync_owner_shortcuts.ps1"
       - "tools/component_control.py"
+      - "tools/windows_release.py"
+      - "tools/windows_lifecycle.py"
+      - "windows_release.bat"
+      - "tools/runtime_intent.py"
+      - "tools/stop_robot_runtime.py"
+      - "tests/test_windows_release.py"
+      - "tests/test_runtime_intent_bootstrap.py"
       - "tools/vps_paper_auto_start.py"
       - "command_center_runtime.bat"
       - "tests/test_component_control.py"
@@ -37,6 +44,10 @@ jobs:
         run: python -m py_compile tools/windows_vps_manager.py tools/vps_owner_control.py
       - name: Run isolated safety tests
         run: python -m unittest discover -s tests -p test_windows_vps_manager.py -v
+      - name: Verify local release and native lifecycle lock without runtime
+        run: python -m unittest discover -s tests -p test_windows_release.py -v
+      - name: Verify exact release bootstrap without runtime
+        run: python -m unittest tests.test_runtime_intent_bootstrap.RuntimeIntentBootstrapTests -v
       - name: Verify component actions without runtime
         run: python -m unittest discover -s tests -p test_component_control.py -v
       - name: Verify detached owner protocol

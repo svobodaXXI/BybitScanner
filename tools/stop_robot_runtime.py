@@ -1946,9 +1946,11 @@ def main(argv: list[str] | None = None) -> int:
         env = _environment(env_file)
         handoff = build_dual_orphan_handoff(env) if dual_handoff else None
 
-        result = RuntimeShutdown(
-            env=env, progress=progress, dual_orphan_handoff=handoff,
-        ).run(args[0] if args else SCOPE_ALL)
+        from tools.windows_lifecycle import lifecycle_lock
+        with lifecycle_lock(PROJECT_ROOT):
+            result = RuntimeShutdown(
+                env=env, progress=progress, dual_orphan_handoff=handoff,
+            ).run(args[0] if args else SCOPE_ALL)
     except Exception as exc:
         print(f"[STOP CRASH] {type(exc).__name__}: {exc}", flush=True)
         print(traceback.format_exc(), end="", flush=True)

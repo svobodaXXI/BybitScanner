@@ -1419,9 +1419,29 @@ class VPSManager(tk.Tk):
             self.run_local_git(preflight=True)
             return
         if mode in ("update", "update-and-start"):
-            messagebox.showinfo("ПК", "Локальная поставка не подключена: нет штатного "
-                                "Windows-координатора. Обновление не выполнялось. "
-                                "Доступна read-only предпроверка в Диагностике.")
+            sha = self.sha.get().strip()
+            if EXACT_SHA.fullmatch(sha) is None:
+                messagebox.showerror("ПК", "Введите точный SHA (40 hex символов)")
+                return
+            path = LOCAL_ROOT / "windows_release.bat"
+            if not path.is_file():
+                messagebox.showerror("ПК", "Штатный Windows-координатор не установлен. Поставка не выполнена.")
+                return
+            suffix = ("После установки запустить PAPER ALL." if mode == "update-and-start"
+                      else "После установки ядро останется остановленным.")
+            if not messagebox.askyesno("Подтверждение PAPER", 
+                    f"ПК: установить точный stable SHA {sha}?\n"
+                    "Штатный STOP; открытые сделки не закрываются принудительно. "
+                    "При отказе или неизвестном результате повторов нет. " + suffix):
+                return
+            self.busy = True
+            self.command_target = "PC"
+            self.status.set("ПК: локальная поставка")
+            for button in self.buttons:
+                button.state(["disabled"])
+            self.write("PC: " + mode + " " + sha)
+            threading.Thread(target=self.worker_local, args=(LOCAL_ROOT, path, [mode, sha]),
+                             daemon=True).start()
             return
         launchers = {
             "start": ("start_robot_runtime.bat", "ALL"),
@@ -1476,6 +1496,26 @@ class VPSManager(tk.Tk):
         self.events.put(("local-observed", result))
 
     def worker_local(self, root, path, args) -> None:
+        if getattr(path, "name", "") == "windows_release.bat":
+            try:
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(path), *args],
+                    cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
+                    text=True, errors="replace", stdin=subprocess.DEVNULL, check=False,
+                )
+                expected = ("LOCAL_RELEASE=INSTALLED_STOPPED " if args[0] == "update"
+                            else "LOCAL_RELEASE=INSTALLED_PAPER_INTENT_READY ") + args[1]
+                lines = result.stdout.splitlines()
+                if result.returncode == 0 and expected in lines:
+                    self.events.put(("local-release-observed", expected))
+                    return
+                refusal = next((line for line in lines if re.fullmatch(
+                    r"LOCAL_RELEASE_BLOCKED=[A-Z0-9_]{1,100}", line)), "")
+                output = refusal or "LOCAL_RELEASE_UNPROVEN; no retry"
+            except OSError:
+                output = "LOCAL_RELEASE_UNPROVEN; no retry"
+            self.events.put(("unproven", output))
+            return
         if getattr(path, "name", "") == "command_center_runtime.bat":
             try:
                 result = subprocess.run(
@@ -1730,6 +1770,7 @@ class VPSManager(tk.Tk):
                 labels = {
                     "local-observed": "PC: status collected; readiness unproven",
                     "local-git-observed": "ПК: Git-данные получены · поставка не подтверждена",
+                    "local-release-observed": "ПК: результат поставки подтверждён · приёмка отдельно",
                     "local-exited": "PC: launcher exited; runtime readiness unproven",
                     "component-observed": "ПК: состояние компонента подтверждено",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",

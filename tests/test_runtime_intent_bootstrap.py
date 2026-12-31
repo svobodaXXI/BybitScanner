@@ -79,12 +79,12 @@ class FakeWorld:
     def sleep(self, seconds):
         self.now += seconds
 
-    def bootstrap(self, env=None, require_telegram=True):
+    def bootstrap(self, env=None, require_telegram=True, **kwargs):
         return RuntimeIntentBootstrap(
             root=ROOT, env=env or {}, get=self.get, post=self.post, spawn=self.spawn,
             python="python.exe", sleep=self.sleep, monotonic=lambda: self.now,
             out=self.lines.append, require_telegram=require_telegram,
-            listener_probe=lambda host, port: (),
+            listener_probe=lambda host, port: (), **kwargs,
         )
 
 
@@ -136,6 +136,37 @@ class RuntimeIntentBootstrapTests(unittest.TestCase):
 
     def run_intent(self, intent="ALL"):
         return self.world.bootstrap().run(intent)
+
+    def test_exact_release_wrong_sha_never_sends_intent(self):
+        self.world.backend = self.world.backend_health(
+            build_sha="b"*40, paper_live_safe=True, process_instance_id="old")
+        result = self.world.bootstrap(expected_build_sha="a"*40).execute("ALL")
+        self.assertFalse(result.ok)
+        self.assertEqual(self.world.posts, [])
+
+    def test_exact_release_instance_changed_before_dispatch_never_sends(self):
+        first = self.world.backend_health(build_sha="a"*40, paper_live_safe=True,
+                                         process_instance_id="one")
+        second = self.world.backend_health(build_sha="a"*40, paper_live_safe=True,
+                                          process_instance_id="two")
+        self.world.backend = [first, second]
+        result = self.world.bootstrap(expected_build_sha="a"*40).execute("ALL")
+        self.assertFalse(result.ok)
+        self.assertEqual(self.world.posts, [])
+
+    def test_exact_release_postcondition_changes_never_replay(self):
+        first = self.world.backend_health(build_sha="a"*40, paper_live_safe=True,
+                                         process_instance_id="one")
+        second = self.world.backend_health(build_sha="a"*40, paper_live_safe=True,
+                                          process_instance_id="two")
+        self.world.backend = [first, first, second]
+        result = self.world.bootstrap(expected_build_sha="a"*40).execute("ALL")
+        self.assertFalse(result.ok)
+        self.assertEqual(len(self.world.posts), 1)
+        self.world.posts.clear()
+        self.world.backend = first
+        self.assertTrue(self.world.bootstrap(expected_build_sha="a"*40).execute("ALL").ok)
+        self.assertEqual(len(self.world.posts), 1)
 
     def test_warm_backend_and_telegram_are_reused_and_one_intent_is_posted(self):
         self.assertEqual(self.run_intent("ALL"), 0)

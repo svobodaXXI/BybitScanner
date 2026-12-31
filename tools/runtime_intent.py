@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -293,7 +294,12 @@ class RuntimeIntentBootstrap:
         require_telegram: bool = True,
         systemd_managed: bool | None = None,
         listener_probe: Callable[[str, int], tuple[int, ...]] | None = None,
+        expected_build_sha: str | None = None,
     ) -> None:
+        if expected_build_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_build_sha):
+            raise ValueError("invalid exact release SHA")
+        self._expected_build_sha = expected_build_sha
+        self._release_instance = None
         self._require_telegram = require_telegram
         self._listener_probe = listener_probe
         # Linux (#627 contour): the backend and Telegram are started by their systemd units, so the
@@ -348,7 +354,20 @@ class RuntimeIntentBootstrap:
             return BootstrapResult(
                 intent, OUTCOME_FAILED, f"FAILED: {error}. Runtime intent {intent} was not sent.",
             )
-        return self._send_intent(intent)
+        if self._expected_build_sha is not None:
+            try:
+                if self._probe_backend() != READY:
+                    raise Mismatch("exact release owner no longer ready")
+            except (Mismatch, OSError):
+                return BootstrapResult(intent, OUTCOME_FAILED, "Exact release owner unproven; intent not sent.")
+        result = self._send_intent(intent)
+        if self._expected_build_sha is not None and result.ok:
+            try:
+                if self._probe_backend() != READY or (self._require_telegram and self._probe_telegram() != READY):
+                    raise Mismatch("exact release owner no longer ready")
+            except (Mismatch, OSError):
+                return BootstrapResult(intent, OUTCOME_ERROR, "Exact release postcondition unproven; no retry.")
+        return result
 
     def _ensure(
         self, name: str, probe: Callable[[], str], argv: list[str],
@@ -440,6 +459,14 @@ class RuntimeIntentBootstrap:
             and health.get("mode") == "paper"
             and health.get("database_identity") == self._expected
         ):
+            if self._expected_build_sha is not None:
+                instance = health.get("process_instance_id")
+                if (health.get("build_sha") != self._expected_build_sha
+                        or health.get("paper_live_safe") is not True
+                        or not isinstance(instance, str) or not instance
+                        or (self._release_instance is not None and instance != self._release_instance)):
+                    raise Mismatch("exact PAPER release or process instance unproven")
+                self._release_instance = instance
             return READY
         raise Mismatch(
             f"{self._backend} answered without proving the canonical PAPER backend "
@@ -545,9 +572,15 @@ def main(argv: list[str] | None = None) -> int:
     if len(args) > 1:
         print("usage: python -m tools.runtime_intent [ALL|SCANNER|ROBOT] | --wait-backend | --no-telegram ALL (Linux VPS)", flush=True)
         return EXIT_USAGE
-    return RuntimeIntentBootstrap(require_telegram=True).run(
-        args[0] if args else "ALL", desktop_notice=True,
-    )
+    from tools.windows_lifecycle import LifecycleBusy, lifecycle_lock
+    try:
+        with lifecycle_lock(PROJECT_ROOT):
+            return RuntimeIntentBootstrap(require_telegram=True).run(
+                args[0] if args else "ALL", desktop_notice=True,
+            )
+    except LifecycleBusy:
+        print("BLOCKED: another local lifecycle operation is active", flush=True)
+        return EXIT_BLOCKED
 
 
 if __name__ == "__main__":

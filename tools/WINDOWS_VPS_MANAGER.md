@@ -146,8 +146,21 @@ worker_quiescent с ограниченным ожиданием; не остан
 porcelain-статус канонического C:\BybitScanner; предпроверка точного SHA
 проверяет только уже доступный локальный commit и его ancestry при известном
 origin. Нет fetch, записи индекса, merge или запуска процессов runtime.
-Это не доказательство допустимости поставки: Windows-координатор
-update/update-and-start пока отсутствует, кнопки явно отказывают.
+Это не доказательство допустимости поставки. Кнопки update/update-and-start
+передают точный SHA только после отдельного подтверждения владельца в
+`windows_release.bat` (локальная конфигурация штатного Windows runtime).
+Координатор проверяет чистое рабочее дерево, canonical origin, detached или
+stable, ancestry к только что загруженному stable и отсутствие требуемых
+изменений зависимостей до STOP. Использует существующий RuntimeShutdown,
+read-only доказательство отсутствия слушателей и durable quiescence,
+fast-forward с --no-overwrite-ignore. При отказе остановки нет merge, Close All
+или повторов; при отказе после STOP не запускает ядро. EDITOR_ONLY оставляет
+ядро остановленным. update-and-start вызывает bootstrap из нового SHA с
+проверкой PAPER, DB, build SHA и неизменного process instance до и после
+intent ALL; не включает PAPER_AUTO отдельно. Windows CLI start/stop/component
+и поставка разделяют неблокирующий lifecycle lock текущего пользователя.
+Прямые ручные Git/HTTP/запуски вне этих entrypoints не входят в этот lock:
+не выполнять их конкурентно с поставкой. Неизвестный результат не повторять.
 
 ## VPS / смартфон
 
