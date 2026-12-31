@@ -899,35 +899,54 @@ class VPSManager(tk.Tk):
         self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
         ttk.Button(id_controls, text="Вставить ID",
                    command=self.paste_request_id).pack(side="left", padx=6)
-        buttons = ttk.Frame(self, padding=(12, 0, 12, 9))
-        buttons.pack(fill="x")
+        tabs = ttk.Notebook(self)
+        tabs.pack(fill="x", padx=12, pady=(0, 9))
+        groups = {}
+        for category in ("Монолит", "GitHub", "Диагностика", "Настройки"):
+            frame = ttk.Frame(tabs, padding=8)
+            tabs.add(frame, text=category)
+            groups[category] = frame
+            for column in range(3):
+                frame.columnconfigure(column, weight=1)
         self.buttons = []
-        for index, name in enumerate(ACTIONS):
-            button = ttk.Button(buttons, text=name, command=lambda selected=name: self.run_action(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
+        counts = dict.fromkeys(groups, 0)
+
+        def add_button(category, label, command):
+            index = counts[category]
+            button = ttk.Button(groups[category], text=label, command=command)
+            button.grid(row=index // 3, column=index % 3,
+                        padx=(0, 7), pady=3, sticky="ew")
+            counts[category] += 1
             self.buttons.append(button)
-        for index, (label, mode) in enumerate(CONTROL_ACTIONS.items(), start=len(ACTIONS)):
-            button = ttk.Button(buttons, text=label,
-                                command=lambda selected=mode: self.run_control(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
-            self.buttons.append(button)
-        for index, (label, mode) in enumerate((
+
+        action_groups = {
+            "Состояние": "Монолит",
+            "Диагностика PAPER": "Диагностика",
+            "Git / локальные изменения": "GitHub",
+            "Предпроверка обновления": "GitHub",
+            "Последние журналы": "Диагностика",
+        }
+        for name in ACTIONS:
+            add_button(action_groups[name], name,
+                       lambda selected=name: self.run_action(selected))
+        control_groups = {
+            "update": "GitHub",
+            "start": "Монолит",
+            "stop": "Монолит",
+            "update-and-start": "Монолит",
+            "provision-owner-pc": "Настройки",
+        }
+        for label, mode in CONTROL_ACTIONS.items():
+            add_button(control_groups[mode], label,
+                       lambda selected=mode: self.run_control(selected))
+        for label, mode in (
             ("Автопроверка VPS (только чтение)", "preflight"),
             ("Статус по ID операции", "status"),
             ("Все операции монолита", "list"),
-        ), start=len(ACTIONS) + len(CONTROL_ACTIONS)):
-            button = ttk.Button(buttons, text=label,
-                                command=lambda selected=mode: self.run_control(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
-            self.buttons.append(button)
-        update_button = ttk.Button(buttons, text="Обновление",
-                                   command=self.update_desktop)
-        update_index = len(ACTIONS) + len(CONTROL_ACTIONS) + 3
-        update_button.grid(row=update_index // 3, column=update_index % 3,
-                           padx=(0, 7), pady=3, sticky="ew")
-        self.buttons.append(update_button)
-        for column in range(3):
-            buttons.columnconfigure(column, weight=1)
+        ):
+            add_button("Диагностика", label,
+                       lambda selected=mode: self.run_control(selected))
+        add_button("Настройки", "Обновление приложения", self.update_desktop)
         ttk.Label(self, text="Журнал (только чтение)", padding=(12, 3)).pack(anchor="w")
         frame = ttk.Frame(self, padding=(12, 0, 12, 12))
         frame.pack(fill="both", expand=True)
