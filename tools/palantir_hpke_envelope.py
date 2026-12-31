@@ -28,7 +28,7 @@ import json
 import re
 
 from Crypto.Protocol import HPKE
-from Crypto.PublicKey.ECC import EccKey
+from Crypto.PublicKey.ECC import EccKey, EccXPoint
 from Crypto.Signature import eddsa
 
 from tools import github_diagnostic_protocol as protocol
@@ -54,6 +54,30 @@ def _x25519(key: EccKey, private: bool) -> None:
     if (not isinstance(key, EccKey) or key.curve != "Curve25519"
             or key.has_private() != private):
         raise ValueError("invalid recipient key")
+
+
+def import_recipient(value: str) -> EccKey:
+    """Rebuild the bound X25519 public key from its raw wire form."""
+    if type(value) is not str or not _HEX64.fullmatch(value):
+        raise ValueError("invalid recipient key")
+    point = EccXPoint(int.from_bytes(bytes.fromhex(value), "little"), "Curve25519")
+    return EccKey(curve="Curve25519", point=point)
+
+
+def recipient_key_from_seed(seed: str) -> EccKey:
+    """Local owner-side key from a protected seed; never published."""
+    if type(seed) is not str or not _HEX64.fullmatch(seed):
+        raise ValueError("invalid recipient seed")
+    return EccKey(curve="Curve25519", seed=bytes.fromhex(seed))
+
+
+def is_envelope(wire) -> bool:
+    """Structural sealed-envelope check for transport/journal guards."""
+    try:
+        _parse(wire)
+        return True
+    except ValueError:
+        return False
 
 
 def _info(audience: str, request_id: str, recipient: str) -> bytes:
@@ -161,13 +185,16 @@ def verify_envelope(wire, *, issuer_public, responder_public, audience,
     _authenticate(envelope, responder_public)
     request = protocol._verify("request", expected_request_wire, issuer_public)
     protocol._request(request, audience, now)
+    # A sealed envelope answers only a request that binds its recipient key;
+    # legacy V1 requests without the binding never carry an envelope.
+    if protocol.RECIPIENT_FIELD not in request:
+        raise ValueError("envelope requires recipient binding in request")
     if (envelope["operation"] != request["operation"]
             or envelope["audience"] != audience
             or envelope["request_id"] != request["request_id"]
             or envelope["request_digest"] != hashlib.sha256(expected_request_wire).hexdigest()
             or not request["issued_at"] <= envelope["observed_at"] <= now
-            or (protocol.RECIPIENT_FIELD in request
-                and envelope["recipient"] != request[protocol.RECIPIENT_FIELD])):
+            or envelope["recipient"] != request[protocol.RECIPIENT_FIELD]):
         raise ValueError("envelope correlation unproven")
     return {"operation": envelope["operation"],
             "observed_at": envelope["observed_at"],
@@ -211,10 +238,16 @@ def verify_historical_envelope(wire, *, issuer_public, responder_public,
                                audience, expected_request_wire, now):
     """Prove original validity without the recipient key; never present a
     delayed receipt as current or as proof of delivered plaintext."""
+    envelope = _parse(wire)
+    _authenticate(envelope, responder_public)
+    observed = envelope["observed_at"]
+    if type(now) is not int or not 0 <= observed <= now:
+        raise ValueError("unproven historical observation time")
+    # Correlation and TTL are proven at the recorded observation moment, so
+    # an expired-but-genuine receipt stays verifiable for later delivery.
     result = verify_envelope(wire, issuer_public=issuer_public,
                              responder_public=responder_public, audience=audience,
-                             expected_request_wire=expected_request_wire, now=now)
-    if not 0 <= result["observed_at"] <= now:
-        raise ValueError("unproven historical observation time")
-    return {"observed_at": result["observed_at"], "fresh": False,
+                             expected_request_wire=expected_request_wire,
+                             now=observed)
+    return {"observed_at": observed, "fresh": False,
             "recipient": result["recipient"], "operation": result["operation"]}

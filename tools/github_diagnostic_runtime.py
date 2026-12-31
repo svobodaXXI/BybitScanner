@@ -25,6 +25,7 @@ NAMES = ("bybitscanner-github-diagnostic.service", "bybitscanner-github-diagnost
 SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journal.py",
            "tools/github_diagnostic_protocol.py", "tools/github_diagnostic_transport.py",
            "tools/github_status_reporter.py", "tools/palantir_query_contract.py",
+           "tools/palantir_hpke_envelope.py",
            "tools/vps_release_identity.py",
            "tools/vps_gitless_release_activate.py")
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)

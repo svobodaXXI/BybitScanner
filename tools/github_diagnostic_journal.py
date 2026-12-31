@@ -3,6 +3,11 @@
 The caller must supply a dedicated, owner-protected directory on a local
 filesystem supporting flock, atomic rename and fsync. Never auto-initialize
 an absent journal during processing. Expired, settled receipts are retained for seven days before bounded pruning.
+
+Requests that bind a recipient key produce a sealed HPKE envelope receipt;
+plaintext responses exist only for legacy V1 requests without a recipient.
+Historical verification of either form is performed at the recorded
+observation time, never as current fact.
 """
 from contextlib import contextmanager
 import hashlib
@@ -14,6 +19,7 @@ from pathlib import Path
 import stat
 
 from tools import github_diagnostic_protocol as protocol
+from tools import palantir_hpke_envelope as hpke
 from tools.github_status_reporter import _save
 
 MAX_ENTRIES = 128
@@ -46,6 +52,24 @@ def verify_historical_response(wire, *, expected_request, issuer_public,
         wire, expected_request=expected_request, issuer_public=issuer_public,
         responder_public=responder_public, audience=audience, now=observed)
     return {"observed_at": observed, "fresh": False, "snapshot": snapshot}
+
+
+def verify_historical_receipt(response, *, request_wire, issuer_public,
+                              responder_public, audience, now):
+    """Verify a stored receipt at its recorded observation time.
+
+    Sealed envelopes (recipient-bound requests) authenticate without the
+    recipient private key; legacy V1 receipts verify as signed responses.
+    """
+    request = protocol._verify("request", request_wire, issuer_public)
+    if protocol.RECIPIENT_FIELD in request:
+        return hpke.verify_historical_envelope(
+            response, issuer_public=issuer_public,
+            responder_public=responder_public, audience=audience,
+            expected_request_wire=request_wire, now=now)
+    return verify_historical_response(
+        response, expected_request=request_wire, issuer_public=issuer_public,
+        responder_public=responder_public, audience=audience, now=now)
 
 
 class DiagnosticJournal:
@@ -143,10 +167,22 @@ class DiagnosticJournal:
             owner_status=owner_status, paper_activity=paper_activity,
             palantir_box_summary=palantir_box_summary,
             palantir_pin_status=palantir_pin_status, native_entry=native_entry)
-        verify_historical_response(
-            reply, expected_request=wire, issuer_public=issuer_public,
-            responder_public=responder_key.public_key(), audience=audience, now=clock())
-        rid = protocol._verify("request", wire, issuer_public)["request_id"]
+        request = protocol._verify("request", wire, issuer_public)
+        if protocol.RECIPIENT_FIELD in request:
+            # Recipient-bound requests never produce a plaintext receipt: the
+            # signed response is sealed for exactly the key the request binds.
+            data = protocol._verify("response", reply, responder_key.public_key())
+            reply = hpke.seal_response(
+                snapshot=data["snapshot"], request=request, request_wire=wire,
+                responder_key=responder_key,
+                recipient_public=hpke.import_recipient(
+                    request[protocol.RECIPIENT_FIELD]),
+                audience=audience, observed_at=data["observed_at"])
+        verify_historical_receipt(
+            reply, request_wire=wire, issuer_public=issuer_public,
+            responder_public=responder_key.public_key(), audience=audience,
+            now=clock())
+        rid = request["request_id"]
         with self._lock():
             state = self._load()
             entry = state["entries"][rid]
@@ -170,8 +206,8 @@ class DiagnosticJournal:
                        if e["response"] is not None and not e["delivered"]][:MAX_DELIVERY]
         count = 0
         for rid, request, response in pending:
-            verify_historical_response(
-                response, expected_request=request, issuer_public=issuer_public,
+            verify_historical_receipt(
+                response, request_wire=request, issuer_public=issuer_public,
                 responder_public=responder_public, audience=audience, now=clock())
             if protocol._verify("request", request, issuer_public)["request_id"] != rid:
                 raise ValueError("receipt identity mismatch")

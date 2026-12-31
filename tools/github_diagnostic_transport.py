@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 
 from tools import github_diagnostic_protocol as protocol
+from tools import palantir_hpke_envelope as hpke_envelope
 # Separate the authenticated request/response channel from status traffic.
 # Owner-reviewed fixed successor to the full historical issue #1212.
 ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
@@ -68,6 +69,17 @@ class GitHubDiagnosticTransport:
 
     def post(self, request, response):
         # The caller verifies the exact signed pair before publication.
+        # Recipient-bound requests must never leave as plaintext responses.
+        try:
+            message = json.loads(request.decode("ascii"),
+                                 object_pairs_hook=protocol._unique_pairs)
+            payload = message.get("payload")
+        except (ValueError, TypeError, UnicodeError):
+            raise ValueError("invalid diagnostic request pair") from None
+        if (type(payload) is dict
+                and protocol.RECIPIENT_FIELD in payload
+                and not hpke_envelope.is_envelope(response)):
+            raise ValueError("plaintext response for recipient-bound request")
         body = RESPONSE_MARKER + response.decode("ascii")
         result = self._exchange("POST", 201, json={"body": body})
         return (type(result) is dict and type(result.get("id")) is int

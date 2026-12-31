@@ -29,8 +29,8 @@ def _participants():
     return issuer, responder, recipient, public
 
 
-def _sealed(now=NOW + 1, observed_at=NOW + 2):
-    issuer, responder, recipient, public = _participants()
+def _sealed(now=NOW + 1, observed_at=NOW + 2, participants=None):
+    issuer, responder, recipient, public = participants or _participants()
     recipient_hex = recipient.public_key().export_key(format="raw").hex()
     wire = make_request(
         public, {**BASE, "operation": "palantir_box_summary",
@@ -159,6 +159,55 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=wire, now=NOW + 3)
 
+    def test_recipient_mismatch_with_unchanged_digest_and_valid_signature(self):
+        # A responder seals for a request payload binding recipient B, but the
+        # digest still covers the exact wire binding recipient A: the Ed25519
+        # signature is genuine and the digest is unchanged, yet the envelope
+        # answers a request that named a different key. Both checks reject.
+        issuer, responder, recipient, _public, wire, _envelope = _sealed()
+        other_recipient = ECC.generate(curve="Curve25519")
+        other_hex = other_recipient.public_key().export_key(format="raw").hex()
+        foreign_payload = {**protocol._verify("request", wire, issuer.public_key()),
+                           "recipient": other_hex}
+        foreign = hpke.seal_response(
+            snapshot=SNAPSHOT, request=foreign_payload, request_wire=wire,
+            responder_key=responder, recipient_public=other_recipient.public_key(),
+            audience=AUDIENCE, observed_at=NOW + 2)
+        with self.assertRaises(ValueError):
+            hpke.open_response(foreign, issuer_public=issuer.public_key(),
+                               responder_public=responder.public_key(),
+                               recipient_key=recipient, audience=AUDIENCE,
+                               expected_request_wire=wire, now=NOW + 3)
+        with self.assertRaises(ValueError):
+            hpke.verify_envelope(foreign, issuer_public=issuer.public_key(),
+                                 responder_public=responder.public_key(),
+                                 audience=AUDIENCE,
+                                 expected_request_wire=wire, now=NOW + 3)
+
+    def test_future_observation_rejected_with_correct_keys(self):
+        participants = _participants()
+        issuer, responder, recipient, _public, wire, _env = _sealed(
+            participants=participants)
+        _, _, _, _, future_wire, future = _sealed(
+            observed_at=NOW + 30, participants=participants)
+        # All keys and signatures are correct; only observed_at is in the
+        # future relative to verification time.
+        with self.assertRaises(ValueError):
+            hpke.open_response(future, issuer_public=issuer.public_key(),
+                               responder_public=responder.public_key(),
+                               recipient_key=recipient, audience=AUDIENCE,
+                               expected_request_wire=future_wire, now=NOW + 3)
+        with self.assertRaises(ValueError):
+            hpke.verify_envelope(future, issuer_public=issuer.public_key(),
+                                 responder_public=responder.public_key(),
+                                 audience=AUDIENCE,
+                                 expected_request_wire=future_wire, now=NOW + 3)
+        self.assertEqual(hpke.open_response(
+            future, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), recipient_key=recipient,
+            audience=AUDIENCE, expected_request_wire=future_wire, now=NOW + 31),
+            {"observed_at": NOW + 30, "snapshot": SNAPSHOT})
+
     def test_v1_request_without_recipient_still_valid_but_not_sealable(self):
         issuer, responder, recipient, public = _participants()
         wire = make_request(public, {**BASE, "operation": "palantir_box_summary"},
@@ -182,6 +231,19 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                responder_key=responder,
                                recipient_public=recipient.public_key(),
                                audience=AUDIENCE, observed_at=NOW + 2)
+        # verify_envelope requires the binding as well: a structurally valid,
+        # genuinely signed envelope is still rejected for a V1 request.
+        recipient_hex = recipient.public_key().export_key(format="raw").hex()
+        foreign_payload = {**request, "recipient": recipient_hex}
+        foreign = hpke.seal_response(snapshot=SNAPSHOT, request=foreign_payload,
+                                     request_wire=wire, responder_key=responder,
+                                     recipient_public=recipient.public_key(),
+                                     audience=AUDIENCE, observed_at=NOW + 2)
+        with self.assertRaises(ValueError):
+            hpke.verify_envelope(foreign, issuer_public=issuer.public_key(),
+                                 responder_public=responder.public_key(),
+                                 audience=AUDIENCE,
+                                 expected_request_wire=wire, now=NOW + 3)
         # Issuer rejects a malformed recipient binding at signing time.
         for bad in ("z" * 64, "a" * 63, 7):
             with self.subTest(bad=bad):
@@ -217,11 +279,13 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
                                responder_public=responder.public_key(),
                                recipient_key=recipient, audience=AUDIENCE,
                                expected_request_wire=wire, now=BASE["expires_at"] + 1)
-        _, _, _, _, future_wire, future = _sealed(observed_at=NOW + 30)
+        participants = _participants()
+        _, _, _, _, future_wire, future = _sealed(
+            observed_at=NOW + 30, participants=participants)
         with self.assertRaises(ValueError):
-            hpke.open_response(future, issuer_public=issuer.public_key(),
-                               responder_public=responder.public_key(),
-                               recipient_key=recipient, audience=AUDIENCE,
+            hpke.open_response(future, issuer_public=participants[0].public_key(),
+                               responder_public=participants[1].public_key(),
+                               recipient_key=participants[2], audience=AUDIENCE,
                                expected_request_wire=future_wire, now=NOW + 3)
 
     def test_historical_verification_without_key_never_presented_as_current(self):

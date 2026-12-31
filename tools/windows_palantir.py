@@ -22,6 +22,7 @@ from Crypto.Signature import eddsa
 import requests
 
 from tools import github_diagnostic_protocol as protocol
+from tools import palantir_hpke_envelope as hpke
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 
@@ -254,6 +255,15 @@ def read_native(*, build_sha, database_identity, fetch=fetch_local, clock=time.t
         return protocol._safe_native_entry(result, int(clock()))
     except Exception:
         return {"state": "UNKNOWN"}
+
+
+def unseal_reply(wire, *, issuer_public, responder_public, recipient_seed,
+                 audience, expected_request_wire, now):
+    """Owner-side open of a sealed receipt; the seed never leaves this host."""
+    return hpke.open_response(
+        wire, issuer_public=issuer_public, responder_public=responder_public,
+        recipient_key=hpke.recipient_key_from_seed(recipient_seed),
+        audience=audience, expected_request_wire=expected_request_wire, now=now)
 
 
 def run_once(*, directory, settings, clock=lambda: int(time.time()),
