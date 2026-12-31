@@ -880,6 +880,22 @@ class VPSManager(tk.Tk):
             button.pack(side="left", padx=8)
             self.target_buttons.append(button)
         ttk.Label(top, textvariable=self.status).pack(anchor="w")
+        overview = ttk.LabelFrame(top, text="Наблюдение · не приёмка", padding=6)
+        overview.pack(fill="x", pady=(6, 0))
+        self.overview = {}
+        for index, (key, label) in enumerate((
+            ("backend", "Монолит"), ("robot", "Робот"),
+            ("scanner", "Сканер"), ("autopilot", "Автопилот"),
+            ("coverage", "Защита позиций"), ("position_count", "Позиций"),
+            ("telegram", "Telegram"), ("assessment", "Оценка"),
+        )):
+            value = tk.StringVar(value="UNKNOWN")
+            self.overview[key] = value
+            cell = ttk.Frame(overview)
+            cell.grid(row=index // 4, column=index % 4, sticky="w", padx=8)
+            overview.columnconfigure(index % 4, weight=1)
+            ttk.Label(cell, text=label).pack(anchor="w")
+            ttk.Label(cell, textvariable=value).pack(anchor="w")
         tabs = ttk.Notebook(self)
         tabs.pack(fill="x", padx=12, pady=(0, 9))
         groups = {}
@@ -983,6 +999,8 @@ class VPSManager(tk.Tk):
 
     def target_changed(self) -> None:
         """Invalidate the previous contour's observation."""
+        for value in self.overview.values():
+            value.set("UNKNOWN")
         self.status.set(self.target.get() + " · состояние неизвестно")
         self.write("Контур: " + self.target.get() + " · требуется новое наблюдение")
 
@@ -1399,6 +1417,20 @@ class VPSManager(tk.Tk):
                     self.write("Обновление проверено; передаю запуск новой версии.")
                     self.destroy()
                     return
+                if kind == "local-observed":
+                    import json
+                    try:
+                        snapshot = json.loads(result)
+                        for key, value in self.overview.items():
+                            field = snapshot.get(key)
+                            value.set(str(field) if field is not None else "UNKNOWN")
+                    except (ValueError, AttributeError):
+                        kind = "unproven"
+                        for value in self.overview.values():
+                            value.set("UNKNOWN")
+                else:
+                    for value in self.overview.values():
+                        value.set("UNKNOWN")
                 self.write_result(result)
                 self.busy = False
                 labels = {
