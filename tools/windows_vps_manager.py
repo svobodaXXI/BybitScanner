@@ -902,7 +902,7 @@ class VPSManager(tk.Tk):
             entry.pack(side="left", padx=6)
             entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
             ttk.Button(update_form, text="Вставить SHA",
-                       command=self.paste_sha).pack(side="left")
+                       command=lambda target=entry: self.paste_sha(target)).pack(side="left")
             self.sha_entry = entry
 
         id_controls = ttk.Frame(groups["Диагностика"])
@@ -966,6 +966,8 @@ class VPSManager(tk.Tk):
         if pending_id and pending_action:
             # Same local UUID, read-only status. Never replay submit on relaunch.
             self.after(200, lambda: self.run_control("resume"))
+        else:
+            self.after(200, lambda: self.run_control("preflight"))
 
     def update_desktop(self) -> None:
         """Update ONLY this local manager, never call owner VPS monolith."""
@@ -1044,7 +1046,7 @@ class VPSManager(tk.Tk):
         self.write(f"\n> {name}")
         threading.Thread(target=self.worker, args=(command,), daemon=True).start()
 
-    def paste_sha(self) -> None:
+    def paste_sha(self, entry=None) -> None:
         """Paste an exact release SHA locally; never send a remote operation."""
         try:
             value = self.clipboard_get().strip().lower()
@@ -1055,13 +1057,14 @@ class VPSManager(tk.Tk):
             messagebox.showerror("VPS Manager", "В буфере нет SHA релиза (40 hex символов)")
             return
         self.sha.set(value)
-        self.sha_entry.icursor("end")
-        self.sha_entry.focus_set()
+        target = entry if entry is not None else self.sha_entry
+        target.icursor("end")
+        target.focus_set()
 
     def paste_sha_hotkey(self, event: tk.Event) -> str | None:
         if (event.keysym.casefold() in ("v", "cyrillic_em")
                 or event.keycode == 86):
-            self.paste_sha()
+            self.paste_sha(event.widget)
             return "break"
         return None
 
