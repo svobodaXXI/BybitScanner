@@ -81,8 +81,8 @@ def verify_release(root: Path = ROOT, manifest_path: Path = MANIFEST, *,
         raise ReleaseIdentityBlocked("release_manifest_or_source_unreadable") from exc
 
 
-def create_manifest(root: Path, expected_sha: str) -> dict:
-    """Used only in a deployment staging checkout with .git and fixed HEAD."""
+def create_manifest(root: Path, expected_sha: str, *, windows_text_eol=False) -> dict:
+    """Verify tracked contents; VPS staging always requires byte equality."""
     if SHA40.fullmatch(expected_sha) is None:
         raise ReleaseIdentityBlocked("invalid_expected_sha")
     try:
@@ -115,11 +115,61 @@ def create_manifest(root: Path, expected_sha: str) -> dict:
             raise ReleaseIdentityBlocked("invalid_git_blob_sha")
         if name in blobs:
             raise ReleaseIdentityBlocked("duplicate_git_tree_path")
-        if git_blob_hash(_safe_file(root, name).read_bytes()) != digest:
-            raise ReleaseIdentityBlocked("staging_tracked_content_mismatch")
+        data = _safe_file(root, name).read_bytes()
+        if git_blob_hash(data) != digest:
+            # Git for Windows may check out UTF-8 text with CRLF. Only this
+            # explicit equivalence is permitted; never invoke custom filters.
+            if not windows_text_eol or b"\0" in data:
+                raise ReleaseIdentityBlocked("staging_tracked_content_mismatch")
+            try:
+                data.decode("utf-8")
+            except UnicodeError as exc:
+                raise ReleaseIdentityBlocked("staging_tracked_content_mismatch") from exc
+            if git_blob_hash(data.replace(b"\r\n", b"\n")) != digest:
+                raise ReleaseIdentityBlocked("staging_tracked_content_mismatch")
         blobs[name] = digest
     _validate_manifest({"build_sha": head, "blobs": blobs})
     return {"build_sha": head, "blobs": blobs}
+
+
+def windows_checkout_sha(root: Path = ROOT) -> str:
+    """Best-effort identity of a clean local Git checkout, not a VPS attestation."""
+    def git(*args):
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=root, capture_output=True, check=True, timeout=15,
+        ).stdout
+
+    try:
+        if Path(os.fsdecode(git("rev-parse", "--show-toplevel").strip())).resolve() != root.resolve():
+            return ""
+        head = git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        if (git("ls-files", "--others", "--exclude-standard", "-z")
+                or git("diff", "--cached", "--name-only", "HEAD")):
+            return ""
+        create_manifest(root, head, windows_text_eol=True)
+        if (git("rev-parse", "--verify", "HEAD").decode("ascii").strip() != head
+                or git("ls-files", "--others", "--exclude-standard", "-z")
+                or git("diff", "--cached", "--name-only", "HEAD")):
+            return ""
+        return head
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def paper_backend_build_sha() -> str:
+    """Preserve VPS/LIVE identity semantics; prove local PAPER identity at startup."""
+    inherited = os.environ.get("BYBITSCANNER_BUILD_SHA", "")
+    if sys.platform != "win32":
+        return inherited
+    from tools.runtime_intent import PAPER_SAFE_BACKEND_ENV
+    if not all(os.environ.get(key, value).lower() == value
+               for key, value in PAPER_SAFE_BACKEND_ENV.items() if key.startswith("LIVE_")):
+        return inherited
+    sha = windows_checkout_sha()
+    if not sha:
+        print("Windows checkout identity UNKNOWN; continuing without diagnostic identity",
+              file=sys.stderr)
+    return sha
 
 
 def main(argv=None) -> int:
