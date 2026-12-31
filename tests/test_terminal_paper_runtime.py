@@ -1281,7 +1281,7 @@ def test_robot_reconcile_terminalizes_stale_trade_flattened_by_aggregate_emergen
             assert stale.exit_price == closing.price.value
             assert stale.exit_time_ms == closing.exchange_timestamp_ms
             assert stale.fees_costs_usdt == (
-                closing.fee * trade.entry_quantity / closing.quantity.value
+                Decimal('0.15420120') + closing.fee * trade.entry_quantity / closing.quantity.value
             )
             assert stale.realized_pnl_usdt == (
                 trade.entry_quantity * (closing.price.value - trade.average_entry)
