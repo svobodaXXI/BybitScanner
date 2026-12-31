@@ -69,7 +69,19 @@ def enable_from_authorized_start(env: dict[str, str] | None = None) -> None:
     except (OSError, TypeError, ValueError) as exc:
         raise StartupBlocked("configured PAPER database identity is unproven") from exc
 
-    health = request("/api/health")
+    enable_authorized_paper_auto(expected_db=expected_db, token=token, fetch=request)
+    print("READY: PAPER backend + Scanner + Robot runtime intent + protection + PAPER_AUTO")
+
+
+def enable_authorized_paper_auto(*, expected_db: str, token: str, fetch) -> None:
+    """Shared readiness and owner-token gate for explicit start or owner control.
+
+    The caller owns authorization, exact release/instance and transport.
+    """
+    if not isinstance(token, str) or len(token.strip()) < 32:
+        raise StartupBlocked("PAPER_AUTO owner token is missing or invalid")
+    token = token.strip()
+    health = fetch("/api/health")
     if not (
         health.get("ok") is True
         and health.get("component") == "paper_backend"
@@ -80,34 +92,33 @@ def enable_from_authorized_start(env: dict[str, str] | None = None) -> None:
         and health.get("database_identity") == expected_db
     ):
         raise StartupBlocked("PAPER backend / LIVE isolation / admission not proven")
-    scanner = request("/api/scanner/status")
+    scanner = fetch("/api/scanner/status")
     if scanner.get("ok") is not True or scanner.get("mode") != "SCANNER_RUNNING":
         raise StartupBlocked("Scanner is not RUNNING")
-    protection = request("/api/robot/protection-health")
+    protection = fetch("/api/robot/protection-health")
     if protection.get("ok") is not True or protection.get("healthy") is not True:
         raise StartupBlocked("Robot STOP/TAKE protection is not healthy")
 
-    before = request("/api/robot/autopilot")
+    before = fetch("/api/robot/autopilot")
     if before.get("ok") is not True or before.get("trading_account_id") != {"value": "paper"}:
         raise StartupBlocked("PAPER autopilot account identity is unproven")
     if before.get("mode") != "PAPER_AUTO":
         if before.get("mode") != "OFF":
             raise StartupBlocked("Autopilot is neither OFF nor PAPER_AUTO; refusing override")
-        changed = request(
+        changed = fetch(
             "/api/robot/autopilot",
             data={"mode": "PAPER_AUTO", "confirm_paper_auto": True},
             token=token,
         )
         if changed.get("ok") is not True or changed.get("mode") != "PAPER_AUTO":
             raise StartupBlocked("PAPER_AUTO transition was not confirmed")
-    after = request("/api/robot/autopilot")
+    after = fetch("/api/robot/autopilot")
     if (
         after.get("ok") is not True
         or after.get("mode") != "PAPER_AUTO"
         or after.get("trading_account_id") != {"value": "paper"}
     ):
         raise StartupBlocked("PAPER_AUTO final state not confirmed")
-    print("READY: PAPER backend + Scanner + Robot runtime intent + protection + PAPER_AUTO")
 
 
 def main() -> int:

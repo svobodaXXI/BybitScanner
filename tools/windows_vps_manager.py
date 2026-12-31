@@ -117,9 +117,82 @@ PREFLIGHT = (
     "curl -fsS --connect-timeout 3 --max-time 6 http://127.0.0.1:8766/health; "
     "printf '\\nPREFLIGHT_READ_ONLY_DATA_COLLECTED_NOT_ACCEPTED\\n'"
 )
+VPS_OBSERVE = (
+    f"cd {PROJECT} && {VENV} -c "
+    + shlex.quote("import json,importlib.util; from tools.github_status_reporter import observe; "
+                  "from importlib import import_module; "
+                  "f=import_module('tools.command_center_observation').observe_contour "
+                  "if importlib.util.find_spec('tools.command_center_observation') else observe; "
+                  "print(json.dumps(f()))")
+)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EXACT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+LOCAL_ROOT = Path(r"C:\BybitScanner")
+LOCAL_ORIGINS = {
+    "https://github.com/svobodaXXI/BybitScanner.git",
+    "https://github.com/svobodaXXI/BybitScanner",
+    "git@github.com:svobodaXXI/BybitScanner.git",
+    "ssh://git@github.com/svobodaXXI/BybitScanner.git",
+}
+
+
+def local_git_observation(root: Path, *, preflight=False, sha="", run=None) -> str:
+    """Read the canonical PC worktree; never fetch, stage, merge or start runtime."""
+    run = subprocess.run if run is None else run
+    if preflight and sha and EXACT_SHA.fullmatch(sha) is None:
+        raise ValueError("INVALID_EXACT_SHA")
+    # Do not let inherited Git environment redirect observation to another worktree
+    # or consult an external fsmonitor. Disable optional index writes.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+              "-C", str(root)]
+
+    def git(*args, allowed=(0,)):
+        result = run(prefix + list(args), env=env, stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True, errors="replace",
+                     timeout=15, creationflags=NO_WINDOW, check=False)
+        if result.returncode not in allowed:
+            raise ValueError("GIT_OBSERVATION_UNPROVEN")
+        return result.returncode, result.stdout.strip()
+
+    _, top = git("rev-parse", "--show-toplevel")
+    if Path(top).resolve() != root.resolve():
+        raise ValueError("UNEXPECTED_WORKTREE")
+    _, head = git("rev-parse", "--verify", "HEAD")
+    if EXACT_SHA.fullmatch(head) is None:
+        raise ValueError("UNPROVEN_HEAD")
+    branch_rc, branch = git("symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
+    _, changes = git("status", "--porcelain=v1", "--untracked-files=normal")
+    rows = changes.splitlines()
+    report = ["CONTOUR=PC", "GIT_WORKTREE=PRESENT", "HEAD=" + head,
+              "BRANCH=" + (branch if branch_rc == 0 else "DETACHED"),
+              "GIT_STATUS=" + ("DIRTY" if rows else "CLEAN_OBSERVED"),
+              "CHANGED_ROWS=" + str(len(rows)), *rows[:100]]
+    if len(rows) > 100:
+        report.append("MORE_CHANGED_ROWS=" + str(len(rows) - 100))
+    if preflight:
+        origin_rc, origin = git("config", "--get", "remote.origin.url", allowed=(0, 1))
+        known = origin_rc == 0 and origin in LOCAL_ORIGINS
+        report.append("ORIGIN=" + ("EXPECTED" if known else "UNPROVEN"))
+        report.append("TARGET_SHA=" + (sha or "NOT_SPECIFIED"))
+        if sha and known:
+            rc, kind = git("cat-file", "-t", sha, allowed=(0, 128))
+            if rc == 0 and kind == "commit":
+                rc, _ = git("merge-base", "--is-ancestor", head, sha, allowed=(0, 1))
+                report.append("TARGET_ANCESTRY=" + ("FAST_FORWARD_OR_EQUAL" if rc == 0 else "NOT_FAST_FORWARD"))
+            else:
+                report.append("TARGET_ANCESTRY=UNKNOWN (commit not available locally)")
+        # This is not a release authorization, live runtime stop proof or installer.
+        report.append("DEPLOY_PREFLIGHT=NOT_PROVEN (read-only local Git evidence)")
+    _, after = git("rev-parse", "--verify", "HEAD")
+    if after != head:
+        raise ValueError("HEAD_CHANGED_DURING_OBSERVATION")
+    return "\n".join(report)
 
 
 def manager_version() -> str:
@@ -171,7 +244,7 @@ def recover_last_request_context(
     if (len(rows) not in (3, 4) or rows[1] not in CONTROL_ACTIONS.values()
             or (len(rows) == 4 and rows[3] not in ("PENDING", "DONE"))
             or (EXACT_SHA.fullmatch(rows[2]) is None
-                and not (rows[2] == "installed" and rows[1] in ("start", "stop")))):
+                and not (rows[2] == "installed" and rows[1] in INSTALLED_ACTIONS))):
         return rows[0], "", ""  # malformed context cannot authorize a postcheck
     return rows[0], rows[1], rows[2]
 
@@ -215,7 +288,7 @@ def remember_request_id(
         raise ValueError("invalid_request_id")
     if action and (action not in CONTROL_ACTIONS.values()
                    or (EXACT_SHA.fullmatch(sha) is None
-                       and not (sha == "installed" and action in ("start", "stop")))):
+                       and not (sha == "installed" and action in INSTALLED_ACTIONS))):
         raise ValueError("invalid_owner_context")
     target = path if path is not None else request_id_store()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -231,8 +304,35 @@ CONTROL_ACTIONS = {
     "Остановить PAPER-ядро": "stop",
     "Обновить и запустить PAPER": "update-and-start",
     "Сопрячь один ПК (EDITOR_ONLY)": "provision-owner-pc",
+    "Остановить Робота": "robot-stop",
+    "Выключить Автопилот": "autopilot-off",
+    "Включить PAPER_AUTO": "autopilot-paper-auto",
+    "Закрыть все позиции Робота": "robot-close-all",
+    "Запустить Робота": "start-robot",
+    "Запустить Сканер": "start-scanner",
+    "Пауза Сканера": "scanner-pause",
+    "Продолжить Сканер": "scanner-resume",
+    "Остановить Сканер": "scanner-stop",
 }
+COMPONENT_ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all",
+                     "start-robot", "start-scanner", "scanner-pause", "scanner-resume", "scanner-stop")
+INSTALLED_ACTIONS = ("start", "stop", *COMPONENT_ACTIONS)
 CONTROL_MODULE = "cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -m tools.vps_owner_control"
+
+
+def component_confirmation(mode: str, target: str) -> str:
+    if mode in ("start-robot", "start-scanner"):
+        component = "Робота" if mode == "start-robot" else "Сканер"
+        note = " Требуется уже работающий PAPER-ядро." if target == "VPS" else ""
+        return f"{target}: запустить {component} отдельно?{note}"
+    if mode == "autopilot-paper-auto":
+        return f"{target}: включить PAPER_AUTO? Робот сможет открывать новые PAPER-сделки после штатных проверок."
+    if mode == "robot-close-all":
+        return (f"{target}: закрыть все текущие позиции Робота в PAPER? "
+                "Ручные позиции не затрагиваются. Автопилот не выключается; "
+                "при включённом Автопилоте возможны новые входы. При неизвестном результате не повторяйте запрос.")
+    return ""
+
 
 
 def gui_owner_status(
@@ -510,7 +610,7 @@ def control_ssh_command(host: str, user: str, key: str, operation: str,
                         origin: str = "", verify_start_sha: str = "") -> list[str]:
     argv = ssh_command(host, user, "Состояние", key)
     if operation in CONTROL_ACTIONS.values():
-        if sha == "installed" and operation in ("start", "stop"):
+        if sha == "installed" and operation in INSTALLED_ACTIONS:
             pass
         elif EXACT_SHA.fullmatch(sha) is None:
             raise ValueError("Нужен точный SHA релиза (40 символов)")
@@ -721,7 +821,7 @@ def run_cli(options: argparse.Namespace) -> int:
     req = options.request_id or (uuid.uuid4().hex if options.operation in
                                   CONTROL_ACTIONS.values() else
                                   recover_last_request_id() if options.operation == "status" else "")
-    sha = options.sha or ("installed" if options.operation in ("start", "stop") else "")
+    sha = options.sha or ("installed" if options.operation in INSTALLED_ACTIONS else "")
     verify_start_sha = ""
     if options.operation == "status":
         saved_id, saved_action, saved_sha = recover_last_request_context()
@@ -845,6 +945,45 @@ def run_cli(options: argparse.Namespace) -> int:
     return 0
 
 
+class OverviewTracker:
+    """One bounded read per target; observations never carry command authority."""
+    def __init__(self):
+        self.sequence = 0
+        self.pending = {}
+        self.visible = {}
+        self.generation = {"PC": 0, "VPS": 0}
+
+    def begin(self, target, route, now):
+        if target in self.pending:
+            return None
+        self.sequence += 1
+        self.pending[target] = (self.sequence, route, now, self.generation[target])
+        return self.sequence
+
+    def finish(self, target, ticket, route, now):
+        record = self.pending.get(target)
+        if record is None or record[0] != ticket:
+            return False
+        self.pending.pop(target)
+        _, expected_route, started, generation = record
+        if (route != expected_route or generation != self.generation[target]
+                or now - started > 60):
+            return False
+        self.visible[target] = (route, started)
+        return True
+
+    def invalidate(self, target):
+        self.generation[target] += 1
+        self.visible.pop(target, None)
+
+    def expire(self, routes, now):
+        expired = [target for target, (route, started) in self.visible.items()
+                   if routes[target] != route or now - started > 60]
+        for target in expired:
+            self.visible.pop(target, None)
+        return expired
+
+
 class VPSManager(tk.Tk):
     def __init__(self, host: str = "", user: str = "bybitscanner", key: str | None = None) -> None:
         super().__init__()
@@ -867,67 +1006,139 @@ class VPSManager(tk.Tk):
         self._copy_seq = 0
         top = ttk.Frame(self, padding=12)
         top.pack(fill="x")
-        ttk.Label(top, text="VPS адрес:").grid(row=0, column=0, sticky="w")
-        host_entry = ttk.Entry(top, textvariable=self.host, width=30)
+        self.target = tk.StringVar(value="VPS")
+        selector = ttk.Frame(top)
+        selector.pack(fill="x")
+        ttk.Label(selector, text="\u041a\u043e\u043d\u0442\u0443\u0440:").pack(side="left")
+        self.target_buttons = []
+        for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
+            button = ttk.Radiobutton(
+                selector, text=label, value=value,
+                variable=self.target, command=self.target_changed
+            )
+            button.pack(side="left", padx=8)
+            self.target_buttons.append(button)
+        ttk.Label(top, textvariable=self.status).pack(anchor="w")
+        panels = ttk.Frame(top)
+        panels.pack(fill="x", pady=(6, 0))
+        self.overview = {}
+        self.observed_at = {}
+        self.contour_evidence = {}
+        self.independence = tk.StringVar(value="Разделение ПК/VPS: не доказано")
+        self.observation_tracker = OverviewTracker()
+        self.command_target = None
+        for column, target in enumerate(("PC", "VPS")):
+            overview = ttk.LabelFrame(panels, text=target + " · наблюдение, не приёмка", padding=6)
+            overview.grid(row=0, column=column, sticky="nsew", padx=3)
+            panels.columnconfigure(column, weight=1)
+            fields = self.overview[target] = {}
+            stamp = self.observed_at[target] = tk.StringVar(value="Нет наблюдения")
+            ttk.Label(overview, textvariable=stamp).grid(row=8, column=0, columnspan=2, sticky="w")
+            for index, (key, label) in enumerate((
+                ("backend", "Монолит"), ("robot", "Робот"),
+                ("scanner", "Сканер"), ("autopilot", "Автопилот"),
+                ("coverage", "Защита"), ("position_count", "Позиций"),
+                ("telegram", "Telegram"), ("assessment", "Оценка"),
+            )):
+                value = tk.StringVar(value="UNKNOWN")
+                fields[key] = value
+                ttk.Label(overview, text=label).grid(row=index, column=0, sticky="w")
+                ttk.Label(overview, textvariable=value).grid(row=index, column=1, sticky="w", padx=6)
+        ttk.Label(top, textvariable=self.independence).pack(anchor="w", pady=(3, 0))
+        tabs = ttk.Notebook(self)
+        tabs.pack(fill="x", padx=12, pady=(0, 9))
+        groups = {}
+        for category in ("Монолит", "Робот", "Сканер", "GitHub", "Диагностика", "Настройки"):
+            frame = ttk.Frame(tabs, padding=8)
+            tabs.add(frame, text=category)
+            groups[category] = frame
+            for column in range(3):
+                frame.columnconfigure(column, weight=1)
+
+        settings = ttk.Frame(groups["Настройки"])
+        settings.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(settings, text="VPS адрес:").grid(row=0, column=0, sticky="w")
+        host_entry = ttk.Entry(settings, textvariable=self.host, width=30)
         host_entry.grid(row=0, column=1, padx=6)
-        ttk.Label(top, text="SSH пользователь:").grid(row=0, column=2)
-        user_entry = ttk.Entry(top, textvariable=self.user, width=18)
+        ttk.Label(settings, text="SSH пользователь:").grid(row=0, column=2)
+        user_entry = ttk.Entry(settings, textvariable=self.user, width=18)
         user_entry.grid(row=0, column=3, padx=6)
-        ttk.Label(top, text="SSH ключ:").grid(row=1, column=0, sticky="w", pady=(7, 0))
-        key_entry = ttk.Entry(top, textvariable=self.key, width=60)
-        key_entry.grid(
-            row=1, column=1, columnspan=3, padx=6, pady=(7, 0), sticky="we"
-        )
-        ttk.Label(top, textvariable=self.status).grid(row=2, column=0, columnspan=4, sticky="w", pady=9)
-        ttk.Label(top, text="Целевой SHA (для обновления):").grid(row=3, column=0, sticky="w")
-        self.sha_entry = ttk.Entry(top, textvariable=self.sha, width=48)
-        self.sha_entry.grid(row=3, column=1, columnspan=2, sticky="we")
-        self.sha_entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
-        ttk.Button(top, text="Вставить SHA", command=self.paste_sha).grid(
-            row=3, column=3, padx=6, sticky="w")
+        ttk.Label(settings, text="SSH ключ:").grid(row=1, column=0, sticky="w")
+        key_entry = ttk.Entry(settings, textvariable=self.key, width=60)
+        key_entry.grid(row=1, column=1, columnspan=3, padx=6, sticky="ew")
         for entry in (host_entry, user_entry, key_entry):
             entry.bind("<Control-KeyPress>", self.paste_text_hotkey)
-        ttk.Label(top, text="Устройство: " + self.origin).grid(
-            row=4, column=0, columnspan=4, sticky="w")
-        ttk.Label(top, text="ID операции (для статуса):").grid(
-            row=5, column=0, sticky="w", pady=(5, 0))
-        id_controls = ttk.Frame(top)
-        id_controls.grid(row=5, column=1, columnspan=3, sticky="w", pady=(5, 0))
+        ttk.Label(settings, text="Устройство: " + self.origin).grid(
+            row=2, column=0, columnspan=4, sticky="w")
+
+        for category in ("Монолит", "GitHub"):
+            update_form = ttk.Frame(groups[category])
+            update_form.grid(row=0, column=0, columnspan=3, sticky="ew")
+            ttk.Label(update_form, text="Целевой SHA (для обновления):").pack(side="left")
+            entry = ttk.Entry(update_form, textvariable=self.sha, width=48)
+            entry.pack(side="left", padx=6)
+            entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
+            ttk.Button(update_form, text="Вставить SHA",
+                       command=lambda target=entry: self.paste_sha(target)).pack(side="left")
+            self.sha_entry = entry
+
+        id_controls = ttk.Frame(groups["Диагностика"])
+        id_controls.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Label(id_controls, text="ID операции:").pack(side="left")
         self.request_id_entry = ttk.Entry(
             id_controls, textvariable=self.request_id, width=36, show="")
         self.request_id_entry.pack(side="left", padx=6)
         self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
         ttk.Button(id_controls, text="Вставить ID",
                    command=self.paste_request_id).pack(side="left", padx=6)
-        buttons = ttk.Frame(self, padding=(12, 0, 12, 9))
-        buttons.pack(fill="x")
-        self.buttons = []
-        for index, name in enumerate(ACTIONS):
-            button = ttk.Button(buttons, text=name, command=lambda selected=name: self.run_action(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
+        self.buttons = list(self.target_buttons)
+        counts = dict.fromkeys(groups, 3)
+
+        def add_button(category, label, command):
+            index = counts[category]
+            button = ttk.Button(groups[category], text=label, command=command)
+            button.grid(row=index // 3, column=index % 3,
+                        padx=(0, 7), pady=3, sticky="ew")
+            counts[category] += 1
             self.buttons.append(button)
-        for index, (label, mode) in enumerate(CONTROL_ACTIONS.items(), start=len(ACTIONS)):
-            button = ttk.Button(buttons, text=label,
-                                command=lambda selected=mode: self.run_control(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
-            self.buttons.append(button)
-        for index, (label, mode) in enumerate((
-            ("Автопроверка VPS (только чтение)", "preflight"),
+
+        action_groups = {
+            "Состояние": "Монолит",
+            "Диагностика PAPER": "Диагностика",
+            "Git / локальные изменения": "GitHub",
+            "Предпроверка обновления": "GitHub",
+            "Последние журналы": "Диагностика",
+        }
+        for name in ACTIONS:
+            add_button(action_groups[name], name,
+                       lambda selected=name: self.run_action(selected))
+        control_groups = {
+            "update": "GitHub",
+            "start": "Монолит",
+            "stop": "Монолит",
+            "update-and-start": "Монолит",
+            "provision-owner-pc": "Настройки",
+            "robot-stop": "Робот",
+            "autopilot-off": "Робот",
+            "autopilot-paper-auto": "Робот",
+            "robot-close-all": "Робот",
+            "start-robot": "Робот",
+            "start-scanner": "Сканер",
+            "scanner-pause": "Сканер",
+            "scanner-resume": "Сканер",
+            "scanner-stop": "Сканер",
+        }
+        for label, mode in CONTROL_ACTIONS.items():
+            add_button(control_groups[mode], label,
+                       lambda selected=mode: self.run_control(selected))
+        for label, mode in (
+            ("Предпроверка контура (только чтение)", "preflight"),
             ("Статус по ID операции", "status"),
             ("Все операции монолита", "list"),
-        ), start=len(ACTIONS) + len(CONTROL_ACTIONS)):
-            button = ttk.Button(buttons, text=label,
-                                command=lambda selected=mode: self.run_control(selected))
-            button.grid(row=index // 3, column=index % 3, padx=(0, 7), pady=3, sticky="ew")
-            self.buttons.append(button)
-        update_button = ttk.Button(buttons, text="Обновление",
-                                   command=self.update_desktop)
-        update_index = len(ACTIONS) + len(CONTROL_ACTIONS) + 3
-        update_button.grid(row=update_index // 3, column=update_index % 3,
-                           padx=(0, 7), pady=3, sticky="ew")
-        self.buttons.append(update_button)
-        for column in range(3):
-            buttons.columnconfigure(column, weight=1)
+        ):
+            add_button("Диагностика", label,
+                       lambda selected=mode: self.run_control(selected))
+        add_button("Настройки", "Обновление приложения", self.update_desktop)
         ttk.Label(self, text="Журнал (только чтение)", padding=(12, 3)).pack(anchor="w")
         frame = ttk.Frame(self, padding=(12, 0, 12, 12))
         frame.pack(fill="both", expand=True)
@@ -937,10 +1148,110 @@ class VPSManager(tk.Tk):
         self.log.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.after(100, self.drain)
+        self.after(1000, self.refresh_overviews)
         pending_id, pending_action, _ = recover_pending_request()
         if pending_id and pending_action:
             # Same local UUID, read-only status. Never replay submit on relaunch.
-            self.after(200, lambda: self.run_control("resume"))
+            self.after(200, lambda: self.run_control("resume") if self.target.get() == "VPS" else None)
+        else:
+            self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
+
+    def overview_route(self, target):
+        return () if target == "PC" else (self.host.get(), self.user.get(), self.key.get())
+
+    def refresh_overviews(self) -> None:
+        """Independent read-only polls continue even while a command runs."""
+        self.poll_overviews()
+        self.after(30000, self.refresh_overviews)
+
+    def poll_overviews(self) -> None:
+        for target in ("PC", "VPS"):
+            if target in self.observation_tracker.pending:
+                continue
+            command = None
+            route = self.overview_route(target)
+            if target == "VPS":
+                try:
+                    command = ssh_command(route[0], route[1], "Состояние", route[2])
+                    command[-1] = VPS_OBSERVE
+                except ValueError:
+                    self.invalidate_overview(target)
+                    continue
+            ticket = self.observation_tracker.begin(target, route, time.monotonic())
+            threading.Thread(target=self.worker_overview,
+                             args=(target, command, ticket), daemon=True).start()
+
+    def clear_overview(self, target) -> None:
+        for value in self.overview[target].values():
+            value.set("UNKNOWN")
+        self.observed_at[target].set("Нет актуальных данных")
+        self.contour_evidence.pop(target, None)
+        self.update_independence()
+
+    def update_independence(self) -> None:
+        from tools.command_center_observation import compare_contours
+        result = compare_contours(self.contour_evidence.get("PC"), self.contour_evidence.get("VPS"))
+        labels = {
+            "UNKNOWN": "Разделение ПК/VPS: не доказано",
+            "PAPER_IDENTITY_COLLISION": "ВНИМАНИЕ: совпадает идентичность PAPER — контуры не доказаны",
+            "TELEGRAM_COLLISION": "ВНИМАНИЕ: один Telegram-бот на двух контурах",
+            "PAPER_SEPARATE_TELEGRAM_UNKNOWN": "PAPER: разные наблюдаемые владельцы · Telegram: не доказано",
+            "SEPARATE_OBSERVED": "PAPER и Telegram: разные наблюдаемые владельцы · не приёмка",
+        }
+        self.independence.set(labels[result])
+
+    def invalidate_overview(self, target) -> None:
+        self.observation_tracker.invalidate(target)
+        self.clear_overview(target)
+
+    def expire_overviews(self) -> None:
+        routes = {target: self.overview_route(target) for target in ("PC", "VPS")}
+        for target in self.observation_tracker.expire(routes, time.monotonic()):
+            self.clear_overview(target)
+
+    def worker_overview(self, target, command, ticket) -> None:
+        try:
+            import json
+            from tools.command_center_observation import observe_contour, validated_contour
+            if target == "PC":
+                snapshot = observe_contour()
+            elif target == "VPS" and command:
+                result, _ = run_readonly_ssh_with_laptop_agent_recovery(
+                    command, capture_output=True, text=True, errors="replace",
+                    timeout=35, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+                    check=False)
+                if result.returncode != 0:
+                    raise ValueError("VPS observation failed")
+                snapshot = json.loads(result.stdout)
+            else:
+                raise ValueError("unknown target")
+            payload = json.dumps(validated_contour(snapshot))
+        except Exception:
+            payload = ""
+        self.events.put(("overview-" + target, (ticket, payload)))
+
+    def accept_overview(self, target, ticket, payload) -> None:
+        import json
+        if not self.observation_tracker.finish(
+                target, ticket, self.overview_route(target), time.monotonic()):
+            return
+        self.clear_overview(target)
+        if not payload:
+            self.observation_tracker.invalidate(target)
+            return
+        observation = json.loads(payload)
+        snapshot = observation["status"]
+        self.contour_evidence[target] = observation["identity"]
+        self.update_independence()
+        for key, value in self.overview[target].items():
+            field = snapshot.get(key)
+            value.set(str(field) if field is not None else "UNKNOWN")
+        self.observed_at[target].set(time.strftime("%H:%M:%S") + " · наблюдение")
+
+    def target_changed(self) -> None:
+        """Select the command destination without changing either runtime."""
+        self.status.set("Управление: " + self.target.get())
+        self.write("Контур: " + self.target.get() + " · требуется новое наблюдение")
 
     def update_desktop(self) -> None:
         """Update ONLY this local manager, never call owner VPS monolith."""
@@ -950,6 +1261,7 @@ class VPSManager(tk.Tk):
                                   "Проверить и установить опубликованный релиз VPS Manager?"):
             return
         self.busy = True
+        self.command_target = None
         self.status.set("Обновление локального VPS Manager")
         for button in self.buttons:
             button.state(["disabled"])
@@ -1007,19 +1319,37 @@ class VPSManager(tk.Tk):
     def run_action(self, name: str) -> None:
         if self.busy:
             return
+        if self.target.get() == "PC":
+            if name in ("Состояние", "Диагностика PAPER"):
+                self.busy = True
+                self.command_target = "PC"
+                self.status.set("PC: collecting runtime status")
+                for button in self.buttons:
+                    button.state(["disabled"])
+                threading.Thread(
+                    target=self.worker_local_status, daemon=True
+                ).start()
+            elif name == "Git / локальные изменения":
+                self.run_local_git(preflight=False)
+            elif name == "Предпроверка обновления":
+                self.run_local_git(preflight=True)
+            else:
+                messagebox.showinfo("PC", "Local operation not connected.")
+            return
         try:
             command = ssh_command(self.host.get(), self.user.get(), name, self.key.get())
         except ValueError as exc:
             messagebox.showerror("VPS Manager", str(exc))
             return
         self.busy = True
+        self.command_target = "VPS"
         self.status.set(f"Выполняется: {name}")
         for button in self.buttons:
             button.state(["disabled"])
         self.write(f"\n> {name}")
         threading.Thread(target=self.worker, args=(command,), daemon=True).start()
 
-    def paste_sha(self) -> None:
+    def paste_sha(self, entry=None) -> None:
         """Paste an exact release SHA locally; never send a remote operation."""
         try:
             value = self.clipboard_get().strip().lower()
@@ -1030,13 +1360,14 @@ class VPSManager(tk.Tk):
             messagebox.showerror("VPS Manager", "В буфере нет SHA релиза (40 hex символов)")
             return
         self.sha.set(value)
-        self.sha_entry.icursor("end")
-        self.sha_entry.focus_set()
+        target = entry if entry is not None else self.sha_entry
+        target.icursor("end")
+        target.focus_set()
 
     def paste_sha_hotkey(self, event: tk.Event) -> str | None:
         if (event.keysym.casefold() in ("v", "cyrillic_em")
                 or event.keycode == 86):
-            self.paste_sha()
+            self.paste_sha(event.widget)
             return "break"
         return None
 
@@ -1080,11 +1411,170 @@ class VPSManager(tk.Tk):
             return "break"
         return None
 
+    def run_local_git(self, *, preflight: bool) -> None:
+        if self.busy:
+            return
+        sha = self.sha.get().strip() if preflight else ""
+        if sha and EXACT_SHA.fullmatch(sha) is None:
+            messagebox.showerror("ПК", "Введите точный SHA (40 hex символов)")
+            return
+        self.busy = True
+        self.command_target = None  # observation never mutates runtime
+        self.status.set("ПК: Git · только чтение")
+        for button in self.buttons:
+            button.state(["disabled"])
+        threading.Thread(target=self.worker_local_git,
+                         args=(preflight, sha), daemon=True).start()
+
+    def worker_local_git(self, preflight, sha) -> None:
+        try:
+            result = local_git_observation(LOCAL_ROOT, preflight=preflight, sha=sha)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
+                "INVALID_EXACT_SHA", "GIT_OBSERVATION_UNPROVEN", "UNEXPECTED_WORKTREE",
+                "UNPROVEN_HEAD", "HEAD_CHANGED_DURING_OBSERVATION",
+            } else type(exc).__name__
+            self.events.put(("unproven", "PC Git: " + reason))
+            return
+        self.events.put(("local-git-observed", result))
+
+    def run_local_control(self, mode: str) -> None:
+        if mode == "preflight":
+            self.run_local_git(preflight=True)
+            return
+        if mode in ("update", "update-and-start"):
+            sha = self.sha.get().strip()
+            if EXACT_SHA.fullmatch(sha) is None:
+                messagebox.showerror("ПК", "Введите точный SHA (40 hex символов)")
+                return
+            path = LOCAL_ROOT / "windows_release.bat"
+            if not path.is_file():
+                messagebox.showerror("ПК", "Штатный Windows-координатор не установлен. Поставка не выполнена.")
+                return
+            suffix = ("После установки запустить PAPER ALL." if mode == "update-and-start"
+                      else "После установки ядро останется остановленным.")
+            if not messagebox.askyesno("Подтверждение PAPER", 
+                    f"ПК: установить точный stable SHA {sha}?\n"
+                    "Штатный STOP; открытые сделки не закрываются принудительно. "
+                    "При отказе или неизвестном результате повторов нет. " + suffix):
+                return
+            self.busy = True
+            self.command_target = "PC"
+            self.status.set("ПК: локальная поставка")
+            for button in self.buttons:
+                button.state(["disabled"])
+            self.write("PC: " + mode + " " + sha)
+            threading.Thread(target=self.worker_local, args=(LOCAL_ROOT, path, [mode, sha]),
+                             daemon=True).start()
+            return
+        launchers = {
+            "start": ("start_robot_runtime.bat", "ALL"),
+            "start-robot": ("start_robot_runtime.bat", "ROBOT"),
+            "start-scanner": ("start_robot_runtime.bat", "SCANNER"),
+            "stop": ("stop_robot_runtime.bat",),
+            "robot-stop": ("command_center_runtime.bat", "robot-stop"),
+            "autopilot-off": ("command_center_runtime.bat", "autopilot-off"),
+            "autopilot-paper-auto": ("command_center_runtime.bat", "autopilot-paper-auto"),
+            "robot-close-all": ("command_center_runtime.bat", "robot-close-all"),
+            "scanner-pause": ("command_center_runtime.bat", "scanner-pause"),
+            "scanner-resume": ("command_center_runtime.bat", "scanner-resume"),
+            "scanner-stop": ("command_center_runtime.bat", "scanner-stop"),
+        }
+        if mode not in launchers:
+            messagebox.showinfo("PC", "Local operation not connected.")
+            return
+        warning = component_confirmation(mode, "ПК")
+        if not messagebox.askyesno(
+            "PAPER", warning or f"Execute {mode} on local PC?"
+        ):
+            return
+        root = LOCAL_ROOT
+        launcher, *args = launchers[mode]
+        if mode == "robot-close-all":
+            args.append(uuid.uuid4().hex)
+        path = root / launcher
+        if not path.is_file():
+            messagebox.showerror("PC", "Canonical launcher not found.")
+            return
+        self.busy = True
+        self.command_target = "PC"
+        self.status.set(f"PC: {mode} in progress")
+        for button in self.buttons:
+            button.state(["disabled"])
+        self.write(f"PC: {mode}" + (" · REQUEST_ID=" + args[1] if mode == "robot-close-all" else ""))
+        threading.Thread(
+            target=self.worker_local,
+            args=(root, path, args),
+            daemon=True,
+        ).start()
+
+    def worker_local_status(self) -> None:
+        try:
+            import json
+            from tools.github_status_reporter import observe
+            snapshot = observe()
+            result = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            self.events.put(("unproven", "PC: " + type(exc).__name__))
+            return
+        self.events.put(("local-observed", result))
+
+    def worker_local(self, root, path, args) -> None:
+        if getattr(path, "name", "") == "windows_release.bat":
+            try:
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(path), *args],
+                    cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
+                    text=True, errors="replace", stdin=subprocess.DEVNULL, check=False,
+                )
+                expected = ("LOCAL_RELEASE=INSTALLED_STOPPED " if args[0] == "update"
+                            else "LOCAL_RELEASE=INSTALLED_PAPER_INTENT_READY ") + args[1]
+                lines = result.stdout.splitlines()
+                if result.returncode == 0 and expected in lines:
+                    self.events.put(("local-release-observed", expected))
+                    return
+                refusal = next((line for line in lines if re.fullmatch(
+                    r"LOCAL_RELEASE_BLOCKED=[A-Z0-9_]{1,100}", line)), "")
+                output = refusal or "LOCAL_RELEASE_UNPROVEN; no retry"
+            except OSError:
+                output = "LOCAL_RELEASE_UNPROVEN; no retry"
+            self.events.put(("unproven", output))
+            return
+        if getattr(path, "name", "") == "command_center_runtime.bat":
+            try:
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(path), *args],
+                    cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
+                    text=True, errors="replace", timeout=230 if args[0] == "robot-close-all" else 90, check=False,
+                )
+                expected = "COMPONENT_POSTCONDITION=" + args[0]
+                ok = result.returncode == 0 and expected in result.stdout.splitlines()
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+            self.events.put(("component-observed" if ok else "unproven",
+                             "PC: " + (expected if ok else "COMPONENT_CONTROL_UNPROVEN; no retry")))
+            return
+        try:
+            result = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(path), *args],
+                cwd=str(root),
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                check=False,
+            )
+        except OSError as exc:
+            self.events.put(("failure", "PC: " + type(exc).__name__))
+            return
+        kind = "local-exited" if result.returncode == 0 else "failed"
+        self.events.put((kind, f"PC: launcher exit code={result.returncode}"))
+
     def run_control(self, mode: str) -> None:
         if self.busy:
             return
-        sha = self.sha.get().strip() or (
-            "installed" if mode in ("start", "stop") else "")
+        if self.target.get() == "PC":
+            self.run_local_control(mode)
+            return
+        sha = ("installed" if mode in COMPONENT_ACTIONS else
+               self.sha.get().strip() or ("installed" if mode in INSTALLED_ACTIONS else ""))
         request = (uuid.uuid4().hex if mode in CONTROL_ACTIONS.values()
                    else self.request_id.get().strip() if mode == "status"
                    else self.last_request_id)
@@ -1108,7 +1598,8 @@ class VPSManager(tk.Tk):
             return
         if mode in CONTROL_ACTIONS.values():
             if not messagebox.askyesno(
-                "Подтверждение PAPER", f"Отправить на VPS действие {mode} для {sha}?"):
+                "Подтверждение PAPER", component_confirmation(mode, "VPS")
+                or f"Отправить на VPS действие {mode} для {sha}?"):
                 return
             try:
                 remember_request_id(request, action=mode, sha=sha)
@@ -1120,6 +1611,7 @@ class VPSManager(tk.Tk):
             self.last_request_id = request
             self.request_id.set(request)
         self.busy = True
+        self.command_target = "VPS"
         self.status.set("Выполняется: " + mode)
         for button in self.buttons:
             button.state(["disabled"])
@@ -1278,16 +1770,33 @@ class VPSManager(tk.Tk):
             self.events.put(("failure", f"Ошибка SSH: {type(exc).__name__}"))
 
     def drain(self) -> None:
+        self.expire_overviews()
         try:
             while True:
                 kind, result = self.events.get_nowait()
+                if kind in ("overview-PC", "overview-VPS"):
+                    target = kind.split("-", 1)[1]
+                    ticket, payload = result
+                    self.accept_overview(target, ticket, payload)
+                    continue
                 if kind == "desktop-update-handoff":
                     self.write("Обновление проверено; передаю запуск новой версии.")
                     self.destroy()
                     return
+                if self.command_target is not None:
+                    # Invalidate only the contour that owned this operation.
+                    # A read started before its completion cannot restore stale data.
+                    self.invalidate_overview(self.command_target)
+                    self.after(100, self.poll_overviews)
+                self.command_target = None
                 self.write_result(result)
                 self.busy = False
                 labels = {
+                    "local-observed": "PC: status collected; readiness unproven",
+                    "local-git-observed": "ПК: Git-данные получены · поставка не подтверждена",
+                    "local-release-observed": "ПК: результат поставки подтверждён · приёмка отдельно",
+                    "local-exited": "PC: launcher exited; runtime readiness unproven",
+                    "component-observed": "ПК: состояние компонента подтверждено",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",
                     "degraded": "PAPER подтверждён · Telegram недоступен; полная приёмка не пройдена",
                     "observed": "Данные VPS получены · готовность ещё не доказана",

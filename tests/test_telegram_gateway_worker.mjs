@@ -216,3 +216,28 @@ test("existing getUpdates signs only real private owner release callbacks", asyn
     assert.equal(injected.status,400);
   } finally { globalThis.fetch = prev; }
 });
+
+test("successful authorized poll proves actual bot ID without token material", async () => {
+  const {createHash} = await import("node:crypto");
+  const previous = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok:true,result:[],poller_identity:"forged"
+    }),{status:200});
+    const options = {method:"POST", headers:authenticated, body:"{}"};
+    const identity = createHash("sha256").update("BybitScanner-Telegram-Bot-v1\x0012345").digest("hex");
+    const configured = {...env,TELEGRAM_BOT_TOKEN:"12345:secret-fixture"};
+    const reply = await worker.fetch(req("/v1/get-updates", options), configured);
+    const data = await reply.json();
+    assert.equal(data.poller_identity, identity);
+    assert.doesNotMatch(JSON.stringify(data), /secret-fixture/);
+    const rotated = await worker.fetch(req("/v1/get-updates",options),
+      {...configured,TELEGRAM_BOT_TOKEN:"12345:different-secret"});
+    assert.equal((await rotated.json()).poller_identity, identity);
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok:false,error_code:409,poller_identity:identity
+    }),{status:409});
+    const conflict = await worker.fetch(req("/v1/get-updates",options), configured);
+    assert.equal((await conflict.json()).poller_identity, undefined);
+  } finally { globalThis.fetch = previous; }
+});

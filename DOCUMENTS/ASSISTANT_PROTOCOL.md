@@ -633,19 +633,34 @@ protected artifacts.
 The owner's canonical manual runtime UX is the existing desktop shortcut surface.
 Do not make the owner re-discover or re-explain this path in future sessions.
 
-Current owner-facing surface (canonicalized 2026-09-28; do not rediscover):
+Legacy owner-facing surface (canonicalized 2026-09-28; remains in force until the separately approved Command Center cutover):
 - shortcut directory: `C:\\Users\\svobo\\OneDrive\\Рабочий стол`;
 - `start_scanner.lnk` -> tracked `C:\\BybitScanner\\start_scanner.bat`, Start In `C:\\BybitScanner`;
 - `Запуск робота.lnk` -> tracked `C:\\BybitScanner\\start_robot_runtime.bat`, Start In `C:\\BybitScanner`;
 - `Остановить робота.lnk` -> tracked `C:\\BybitScanner\\stop_robot_runtime.bat`, Start In `C:\\BybitScanner`.
 
-Current wiring contract:
+Legacy wiring contract:
 - desktop shortcuts must target tracked canonical launchers directly; local/untracked `start_robot.bat` and `stop_robot.bat` are not runtime authority and must not sit in the owner-critical path;
 - tracked `tools/sync_owner_shortcuts.ps1` repairs/verifies these three targets without renaming the owner-facing buttons;
 - tracked `start_scanner.bat` delegates to tracked `start_robot_runtime.bat` and therefore reaches the canonical readiness/identity/protection/ScannerControlRuntime path;
 - tracked `start_robot_runtime.bat` owns the one-action runtime-intent start path;
 - tracked `stop_robot_runtime.bat` owns the canonical full safe-stop path through `python -m tools.stop_robot_runtime`;
 - the previous local wrapper and `C:\\BybitScanner-box-robot-run\\start_robot_all.cmd` wiring are historical/legacy and are not owner desktop runtime authority.
+
+**Command Center cutover — owner decision 2026-12-31.** Once the unified
+PC/VPS Command Center and its required owner controls have been verified and
+the owner has separately approved installation/migration, retain the name and
+icon of `Запуск робота.lnk` but bind it to the existing installed
+`%LOCALAPPDATA%\BybitScanner\VPSManager\BybitScanner-VPS-Manager.exe` with
+empty arguments and that executable's directory as Start In. Opening it opens
+the interface only, not a runtime start. Keep the existing tracked launchers
+as the underlying runtime authority. Retire only the exact old manager and
+stop shortcuts, preserving originals in a local backup. Keep `start_scanner.lnk`
+unchanged. The explicit `-CommandCenter` mode of the same sync script owns the
+cutover; ordinary future sync must preserve the new binding and refuse an
+incomplete migration rather than falling back to an automatic runtime start.
+No actual desktop edit, install, START/STOP, or acceptance is authorized by
+this source change.
 
 Assistant obligations:
 

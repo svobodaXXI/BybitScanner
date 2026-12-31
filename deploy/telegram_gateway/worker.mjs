@@ -104,6 +104,18 @@ export default {
           signal: AbortSignal.timeout(38000), redirect:"error"
         });
         const payload = await remote.json();
+        if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+          delete payload.poller_identity;
+          if (remote.ok && !remote.redirected && payload.ok === true && Array.isArray(payload.result)) {
+            const match = /^([1-9][0-9]{0,15}):[^\s:]{1,256}$/.exec(String(env.TELEGRAM_BOT_TOKEN || ""));
+            if (match) {
+              try {
+                const input = new TextEncoder().encode("BybitScanner-Telegram-Bot-v1\x00" + match[1]);
+                payload.poller_identity = toHex(await crypto.subtle.digest("SHA-256", input));
+              } catch (_) { /* identity unavailable; polling semantics unchanged */ }
+            }
+          }
+        }
         if (remote.ok && !remote.redirected) await attachOwnerReleaseReceipts(payload, env);
         return reply(200, payload);
       } catch (_) { return reply(503, {ok:false,error:"telegram_poll_unavailable"}); }
