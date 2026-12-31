@@ -677,24 +677,20 @@ class TestWindowsVpsManager(unittest.TestCase):
                 ssh.assert_not_called()
                 fake.run_local_control.assert_not_called()
 
-    def test_component_start_routes_only_explicit_pc_intents(self):
-        fake = SimpleNamespace(
-            busy=False, target=Mock(get=Mock(return_value="PC")),
-            run_local_control=Mock(),
-        )
-        with patch("tools.windows_vps_manager.messagebox.showinfo") as info:
-            for intent in ("ROBOT", "SCANNER"):
-                VPSManager.run_component_start(fake, intent)
-                fake.run_local_control.assert_called_with("start-" + intent.lower())
-            fake.run_local_control.reset_mock()
-            VPSManager.run_component_start(fake, "ALL")
-            fake.target.get.return_value = "VPS"
-            VPSManager.run_component_start(fake, "ROBOT")
-            fake.target.get.return_value = "PC"
-            fake.busy = True
-            VPSManager.run_component_start(fake, "SCANNER")
-            fake.run_local_control.assert_not_called()
-            self.assertEqual(info.call_count, 2)
+    def test_component_start_routes_explicit_intents_by_target(self):
+        for mode in ("start-robot", "start-scanner"):
+            fake = SimpleNamespace(
+                busy=False, target=Mock(get=Mock(return_value="PC")),
+                run_local_control=Mock(),
+            )
+            with patch("tools.windows_vps_manager.control_ssh_command") as ssh:
+                VPSManager.run_control(fake, mode)
+                fake.run_local_control.assert_called_once_with(mode)
+                ssh.assert_not_called()
+            cmd = control_ssh_command("bybitscanner-vps", "", "", mode,
+                                      sha="installed", request_id="1" * 32,
+                                      origin="test")
+            self.assertIn("submit " + mode + " installed", cmd[-1])
 
     def test_pc_control_never_routes_to_ssh(self):
         fake = SimpleNamespace(

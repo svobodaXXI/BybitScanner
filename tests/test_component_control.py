@@ -70,7 +70,8 @@ class ComponentControlTests(TestCase):
         self.assertEqual(fetch.call_count, 2)
 
     def test_remote_commands_use_exact_existing_owner_submission(self):
-        for action in ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all"):
+        for action in ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all",
+                       "start-robot", "start-scanner", "scanner-pause", "scanner-resume", "scanner-stop"):
             with self.subTest(action=action):
                 cmd = control_ssh_command("bybitscanner-vps", "", "", action,
                                           sha="installed", request_id="1" * 32,
@@ -216,3 +217,64 @@ class ComponentControlTests(TestCase):
             owner_file.lstat.return_value.st_mode = stat.S_IFREG | 0o644
             self.assertEqual(maintenance.main([SHA, "--action", "autopilot-paper-auto"]), 2)
             run.assert_not_called()
+
+    def test_component_start_uses_existing_runtime_intent_not_all(self):
+        for action, intent, final, post in (
+            ("start-robot", "ROBOT", {"robot": "READY", "protection": "HEALTHY"},
+             [{"ok": True, "mode": "ROBOT_RUNNING", "recovery_status": "READY"},
+              {"ok": True, "healthy": True}]),
+            ("start-scanner", "SCANNER", {"scanner": "RUNNING"},
+             [{"ok": True, "mode": "SCANNER_RUNNING"}]),
+        ):
+            fetch = Mock(side_effect=[health(), health(),
+                                     {"ok": True, "intent": intent, "final": final, "blocked_by": []},
+                                     *post, health()])
+            self.assertEqual(self.execute(action, fetch), "COMPONENT_POSTCONDITION=" + action)
+            self.assertEqual([x.args for x in fetch.call_args_list if len(x.args) == 2],
+                             [("/api/runtime/intent", {"intent": intent})])
+            fetch = Mock(side_effect=[health(), health(),
+                                     {"ok": True, "intent": "ALL", "final": final, "blocked_by": []}])
+            with self.assertRaises(ControlBlocked):
+                self.execute(action, fetch)
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_scanner_pause_resume_only_explicit_expected_transition(self):
+        ready = {**health(), "scanner_acceptance_ready": True}
+        for action, current, expected in (("scanner-pause", "SCANNER_RUNNING", "SCANNER_PAUSED"),
+                                           ("scanner-resume", "SCANNER_PAUSED", "SCANNER_RUNNING")):
+            before, after = {"ok": True, "mode": current}, {"ok": True, "mode": expected}
+            fetch = Mock(side_effect=[ready, before, ready, after, after, ready])
+            self.assertEqual(self.execute(action, fetch), "COMPONENT_POSTCONDITION=" + action)
+            self.assertEqual([x.args for x in fetch.call_args_list if len(x.args) == 2],
+                             [("/api/scanner/" + action.split("-")[1], {})])
+        fetch = Mock(side_effect=[ready, {"ok": True, "mode": "SCANNER_STOPPED"}])
+        with self.assertRaises(ControlBlocked):
+            self.execute("scanner-resume", fetch)
+        self.assertEqual(fetch.call_count, 2)
+        fetch = Mock(side_effect=[ready, {"ok": True, "mode": "SCANNER_PAUSED"}, health()])
+        with self.assertRaises(ControlBlocked):
+            self.execute("scanner-resume", fetch)
+        self.assertEqual(fetch.call_count, 3)
+
+    def test_scanner_stop_waits_for_child_without_stopping_robot_or_backend(self):
+        running = {"ok": True, "mode": "SCANNER_RUNNING"}
+        stopped = {"ok": True, "mode": "SCANNER_STOPPED", "worker_quiescent": False}
+        settled = {**stopped, "worker_quiescent": True}
+        fetch = Mock(side_effect=[health(), running, health(), stopped, stopped, settled, health()])
+        sleep = Mock()
+        self.assertEqual(execute("scanner-stop", sha=SHA, database_identity=DB, fetch=fetch,
+                                 clock=lambda: 0, sleep=sleep),
+                         "COMPONENT_POSTCONDITION=scanner-stop")
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual([x.args for x in fetch.call_args_list if len(x.args) == 2],
+                         [("/api/scanner/stop", {})])
+        fetch = Mock(side_effect=[health(), running, health(), stopped, stopped])
+        with self.assertRaises(ControlBlocked):
+            execute("scanner-stop", sha=SHA, database_identity=DB, fetch=fetch,
+                    clock=Mock(side_effect=[0, 15]), sleep=Mock())
+        self.assertEqual(sum(len(x.args) == 2 for x in fetch.call_args_list), 1)
+        fetch = Mock(side_effect=[health(), running, health(), stopped,
+                                 {"ok": True, "mode": "SCANNER_STOPPED"}])
+        with self.assertRaises(ControlBlocked):
+            self.execute("scanner-stop", fetch)
+        self.assertEqual(sum(len(x.args) == 2 for x in fetch.call_args_list), 1)

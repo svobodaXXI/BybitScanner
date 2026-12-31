@@ -10,12 +10,14 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from tools.runtime_intent import expected_database_identity
 
-ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all")
+ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all",
+           "start-robot", "start-scanner", "scanner-pause", "scanner-resume", "scanner-stop")
 BASE = "http://127.0.0.1:8765"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 IDENTITY = re.compile(r"[0-9a-f]{64}\Z")
@@ -41,7 +43,7 @@ def request(path, payload=None, *, token=None):
     req = Request(BASE + path, method="GET" if payload is None else "POST",
                   data=None if payload is None else json.dumps(payload).encode("utf-8"),
                   headers=headers)
-    with opener.open(req, timeout=180 if path == "/api/robot/close-all-now" else 40 if payload is not None else 5) as response:
+    with opener.open(req, timeout=180 if path in ("/api/robot/close-all-now", "/api/runtime/intent") else 40 if payload is not None else 5) as response:
         raw = response.read(MAX_REPLY + 1)
         if response.status != 200 or len(raw) > MAX_REPLY:
             raise ControlBlocked("unexpected_response")
@@ -51,12 +53,13 @@ def request(path, payload=None, *, token=None):
     return result
 
 
-def execute(action, *, sha, database_identity, fetch=request, token="", request_id=""):
+def execute(action, *, sha, database_identity, fetch=request, token="", request_id="",
+            clock=time.monotonic, sleep=time.sleep):
     """Return a receipt only for a proven state on the same backend instance."""
     if (action not in ACTIONS or not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(database_identity, str) or not IDENTITY.fullmatch(database_identity)):
         raise ControlBlocked("invalid_target")
-    def health(require_admission=False):
+    def health(require_admission=False, require_scanner=False):
         body = fetch("/api/health")
         if (body.get("ok") is not True or body.get("component") != "paper_backend"
                 or body.get("mode") != "paper" or body.get("paper_live_safe") is not True
@@ -67,6 +70,8 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
         if require_admission and (body.get("robot_admission_ready") is not True
                                   or body.get("scanner_acceptance_ready") is not True):
             raise ControlBlocked("paper_admission_changed_before_dispatch")
+        if require_scanner and body.get("scanner_acceptance_ready") is not True:
+            raise ControlBlocked("scanner_acceptance_unproven")
         return body["process_instance_id"]
 
     if action == "robot-close-all":
@@ -75,6 +80,67 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
     elif request_id:
         raise ControlBlocked("unexpected_request_id")
     instance = health()
+    if action in ("start-robot", "start-scanner"):
+        # The VPS Backend is systemd-owned. Do not start it, Telegram or the
+        # other component here. The canonical Runtime Intent owns convergence.
+        intent = "ROBOT" if action == "start-robot" else "SCANNER"
+        if health() != instance:
+            raise ControlBlocked("owner_changed_before_dispatch")
+        reply = fetch("/api/runtime/intent", {"intent": intent})
+        expected = ({"robot": "READY", "protection": "HEALTHY"} if intent == "ROBOT"
+                    else {"scanner": "RUNNING"})
+        if (reply.get("ok") is not True or reply.get("intent") != intent
+                or reply.get("blocked_by") != [] or reply.get("final") != expected):
+            raise ControlBlocked("runtime_intent_unproven")
+        if intent == "ROBOT":
+            state = fetch("/api/robot/state")
+            protection = fetch("/api/robot/protection-health")
+            if (state.get("ok") is not True or state.get("mode") != "ROBOT_RUNNING"
+                    or state.get("recovery_status") != "READY"
+                    or protection.get("ok") is not True or protection.get("healthy") is not True):
+                raise ControlBlocked("robot_start_postcondition_unproven")
+        else:
+            state = fetch("/api/scanner/status")
+            if state.get("ok") is not True or state.get("mode") != "SCANNER_RUNNING":
+                raise ControlBlocked("scanner_start_postcondition_unproven")
+        if health() != instance:
+            raise ControlBlocked("postcondition_unproven")
+        return "COMPONENT_POSTCONDITION=" + action
+    if action in ("scanner-pause", "scanner-resume", "scanner-stop"):
+        transition = {
+            "scanner-pause": ("pause", "SCANNER_RUNNING", "SCANNER_PAUSED"),
+            "scanner-resume": ("resume", "SCANNER_PAUSED", "SCANNER_RUNNING"),
+            "scanner-stop": ("stop", None, "SCANNER_STOPPED"),
+        }
+        verb, required, expected = transition[action]
+        state = fetch("/api/scanner/status")
+        if (state.get("ok") is not True
+                or state.get("mode") not in ("SCANNER_RUNNING", "SCANNER_PAUSED", "SCANNER_STOPPED")
+                or required is not None and state.get("mode") != required):
+            raise ControlBlocked("scanner_transition_unproven")
+        # A resume is not a start: never translate it to the SCANNER intent
+        # (which could start a STOPPED scanner after a concurrent state change).
+        if health(require_scanner=verb == "resume") != instance:
+            raise ControlBlocked("scanner_owner_or_readiness_unproven")
+        result = fetch("/api/scanner/" + verb, {})
+        if result.get("ok") is not True or result.get("mode") != expected:
+            raise ControlBlocked("scanner_command_unproven")
+        # STOPPED is committed before the child drains (same boundary as the
+        # canonical runtime shutdown). Poll only the read-only status, bounded;
+        # never re-POST STOP or progress to Robot/Backend shutdown.
+        deadline = clock() + 15
+        while True:
+            after = fetch("/api/scanner/status")
+            if after.get("ok") is not True or after.get("mode") != expected:
+                raise ControlBlocked("scanner_postcondition_unproven")
+            if verb != "stop" or after.get("worker_quiescent") is True:
+                break
+            if after.get("worker_quiescent") is not False or clock() >= deadline:
+                raise ControlBlocked("scanner_worker_quiescence_unproven")
+            sleep(min(0.5, max(0, deadline - clock())))
+        if health() != instance:
+            raise ControlBlocked("scanner_postcondition_unproven")
+        return "COMPONENT_POSTCONDITION=" + action
     if action == "autopilot-paper-auto":
         from tools.vps_paper_auto_start import enable_authorized_paper_auto
 

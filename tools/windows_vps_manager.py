@@ -239,13 +239,23 @@ CONTROL_ACTIONS = {
     "Выключить Автопилот": "autopilot-off",
     "Включить PAPER_AUTO": "autopilot-paper-auto",
     "Закрыть все позиции Робота": "robot-close-all",
+    "Запустить Робота": "start-robot",
+    "Запустить Сканер": "start-scanner",
+    "Пауза Сканера": "scanner-pause",
+    "Продолжить Сканер": "scanner-resume",
+    "Остановить Сканер": "scanner-stop",
 }
-COMPONENT_ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all")
+COMPONENT_ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all",
+                     "start-robot", "start-scanner", "scanner-pause", "scanner-resume", "scanner-stop")
 INSTALLED_ACTIONS = ("start", "stop", *COMPONENT_ACTIONS)
 CONTROL_MODULE = "cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -m tools.vps_owner_control"
 
 
 def component_confirmation(mode: str, target: str) -> str:
+    if mode in ("start-robot", "start-scanner"):
+        component = "Робота" if mode == "start-robot" else "Сканер"
+        note = " Требуется уже работающий PAPER-ядро." if target == "VPS" else ""
+        return f"{target}: запустить {component} отдельно?{note}"
     if mode == "autopilot-paper-auto":
         return f"{target}: включить PAPER_AUTO? Робот сможет открывать новые PAPER-сделки после штатных проверок."
     if mode == "robot-close-all":
@@ -1000,6 +1010,11 @@ class VPSManager(tk.Tk):
             "autopilot-off": "Робот",
             "autopilot-paper-auto": "Робот",
             "robot-close-all": "Робот",
+            "start-robot": "Робот",
+            "start-scanner": "Сканер",
+            "scanner-pause": "Сканер",
+            "scanner-resume": "Сканер",
+            "scanner-stop": "Сканер",
         }
         for label, mode in CONTROL_ACTIONS.items():
             add_button(control_groups[mode], label,
@@ -1011,10 +1026,6 @@ class VPSManager(tk.Tk):
         ):
             add_button("Диагностика", label,
                        lambda selected=mode: self.run_control(selected))
-        add_button("Робот", "Запустить Робота (ПК)",
-                   lambda: self.run_component_start("ROBOT"))
-        add_button("Сканер", "Запустить Сканер (ПК)",
-                   lambda: self.run_component_start("SCANNER"))
         add_button("Настройки", "Обновление приложения", self.update_desktop)
         ttk.Label(self, text="Журнал (только чтение)", padding=(12, 3)).pack(anchor="w")
         frame = ttk.Frame(self, padding=(12, 0, 12, 12))
@@ -1235,14 +1246,6 @@ class VPSManager(tk.Tk):
             return "break"
         return None
 
-    def run_component_start(self, intent: str) -> None:
-        if self.busy:
-            return
-        if self.target.get() != "PC" or intent not in ("ROBOT", "SCANNER"):
-            messagebox.showinfo("PAPER", "Команда доступна только для ПК.")
-            return
-        self.run_local_control("start-" + intent.lower())
-
     def run_local_control(self, mode: str) -> None:
         launchers = {
             "start": ("start_robot_runtime.bat", "ALL"),
@@ -1253,6 +1256,9 @@ class VPSManager(tk.Tk):
             "autopilot-off": ("command_center_runtime.bat", "autopilot-off"),
             "autopilot-paper-auto": ("command_center_runtime.bat", "autopilot-paper-auto"),
             "robot-close-all": ("command_center_runtime.bat", "robot-close-all"),
+            "scanner-pause": ("command_center_runtime.bat", "scanner-pause"),
+            "scanner-resume": ("command_center_runtime.bat", "scanner-resume"),
+            "scanner-stop": ("command_center_runtime.bat", "scanner-stop"),
         }
         if mode not in launchers:
             messagebox.showinfo("PC", "Local operation not connected.")
