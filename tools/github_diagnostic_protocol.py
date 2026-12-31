@@ -21,6 +21,7 @@ MAX_AGE = 300
 # Existing VPS recipient is not authorized for the Windows-only operation.
 VPS_DIAGNOSTIC_AUDIENCE = "a8d0642430be4f578f86824885f8e370"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SIGNATURE = re.compile(r"[0-9a-f]{128}")
 _REQUEST_FIELDS = {"version", "operation", "audience", "request_id", "issued_at", "expires_at"}
 # Shared wire constants from the responder protocol (#1877).
