@@ -13,6 +13,8 @@ from tools.github_diagnostic_transport import ISSUE_URL, REQUEST_MARKER
 
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
+PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
+PC_OPERATIONS = frozenset(("palantir_native_entry", "palantir_bundle"))
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -22,6 +24,32 @@ def _object(path):
     if len(raw) > 4096:
         raise ValueError("oversize issuer input")
     return json.loads(raw, object_pairs_hook=protocol._unique_pairs)
+
+
+def _validate_public(public):
+    if (type(public) is not dict
+            or set(public) != {"audience", "issuer_public", "responder_public"}
+            or any(type(public[k]) is not str or not HEX64.fullmatch(public[k])
+                   for k in ("issuer_public", "responder_public"))
+            or public["issuer_public"] == public["responder_public"]
+            or type(public["audience"]) is not str
+            or not protocol._HEX32.fullmatch(public["audience"])):
+        raise ValueError("invalid issuer configuration")
+    return public
+
+
+def _pc_target(public, pc_public):
+    # The existing pin is the VPS route. Only the fixed PC operations
+    # may select another recipient; its signing key stays the same.
+    original = _validate_public(public)
+    pc = _validate_public(pc_public)
+    if (pc["issuer_public"] != original["issuer_public"]
+            or pc["audience"] in (original["audience"], protocol.VPS_DIAGNOSTIC_AUDIENCE)
+            or pc["responder_public"] == original["responder_public"]):
+        raise ValueError("separate PC recipient unproven")
+    # Reject an invalid encoded responder key before signing or publication.
+    protocol._key(eddsa.import_public_key(bytes.fromhex(pc["responder_public"])), False)
+    return pc
 
 
 def make_request(public, request, seed, now):
@@ -54,7 +82,7 @@ def make_request(public, request, seed, now):
                 or not 0 <= request["bundle_page"] < protocol.BUNDLE_MAX_PAGES):
             raise ValueError("invalid issuer configuration")
     if "operation" in request and request["operation"] not in (
-            "paper_activity", "palantir_box_summary", "palantir_native_entry",
+            "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry",
             "palantir_bundle"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
@@ -63,6 +91,15 @@ def make_request(public, request, seed, now):
     operation = request.get("operation", "owner_status" if protocol.OWNER_STATUS_FIELDS <= set(request) else "observe")
     payload = dict(request, version=1, operation=operation, audience=public["audience"])
     return protocol.sign_request(payload, issuer_key=key, audience=public["audience"], now=now)
+
+
+def make_routed_request(public, request, seed, now, *, pc_public=None):
+    """Reuse the trusted issuer's separate PC pin for native and sealed bundles."""
+    _validate_public(public)
+    target = (_pc_target(public, pc_public)
+              if type(request) is dict and request.get("operation") in PC_OPERATIONS
+              else public)
+    return make_request(target, request, seed, now)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -112,7 +149,13 @@ def main():
         if key.public_key().export_key(format="raw").hex() != public.get("issuer_public"):
             raise ValueError("issuer key mismatch")
         stage = "REQUEST_VALIDATION"
-        wire = make_request(public, request, seed, int(time.time()))
+        pc_public = None
+        if type(request) is dict and request.get("operation") in PC_OPERATIONS:
+            stage = "PC_PIN"
+            pc_public = _object(PC_PUBLIC)
+            stage = "REQUEST_VALIDATION"
+        wire = make_routed_request(public, request, seed, int(time.time()),
+                                   pc_public=pc_public)
         stage = "PUBLISH"
         publish(wire, os.environ["DIAGNOSTIC_GITHUB_TOKEN"])
         print("SIGNED_OBSERVATION_REQUEST_PUBLISHED")

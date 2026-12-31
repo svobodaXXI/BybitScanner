@@ -197,6 +197,31 @@ class WindowsPalantirTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             issuer_module.make_request(public | {"audience": VPS_AUDIENCE}, request, seed, NOW)
 
+    def test_trusted_issuer_routes_bundle_to_distinct_pc_pin(self):
+        vps = dict(audience=VPS_AUDIENCE,
+                   issuer_public=self.issuer.public_key().export_key(format="raw").hex(),
+                   responder_public=ECC.generate(curve="Ed25519").public_key().export_key(format="raw").hex())
+        pc = dict(vps, audience=AUDIENCE,
+                  responder_public=self.responder.public_key().export_key(format="raw").hex())
+        base = {k: v for k, v in self.payload.items() if k not in ("version", "audience", "operation")}
+        recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
+        bundle = dict(base, operation="palantir_bundle", recipient=recipient,
+                      bundle_id="f" * 32, bundle_page=0)
+        seed = self.issuer.seed.hex()
+        for request in (bundle, dict(base, operation=OPERATION)):
+            wire = issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=pc)
+            self.assertEqual(protocol._verify("request", wire, self.issuer.public_key())["audience"],
+                             AUDIENCE)
+            for invalid in (None, vps, dict(pc, responder_public=vps["responder_public"]),
+                            dict(pc, issuer_public=vps["responder_public"])):
+                with self.assertRaises(ValueError):
+                    issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=invalid)
+        for request in (base, dict(base, operation="paper_activity"),
+                        dict(base, operation="palantir_pin_status")):
+            wire = issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=pc)
+            self.assertEqual(protocol._verify("request", wire, self.issuer.public_key())["audience"],
+                             VPS_AUDIENCE)
+
     def test_windows_bundle_route(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
