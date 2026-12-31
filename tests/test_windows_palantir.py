@@ -197,6 +197,193 @@ class WindowsPalantirTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             issuer_module.make_request(public | {"audience": VPS_AUDIENCE}, request, seed, NOW)
 
+    def test_trusted_issuer_routes_bundle_to_distinct_pc_pin(self):
+        vps = dict(audience=VPS_AUDIENCE,
+                   issuer_public=self.issuer.public_key().export_key(format="raw").hex(),
+                   responder_public=ECC.generate(curve="Ed25519").public_key().export_key(format="raw").hex())
+        pc = dict(vps, audience=AUDIENCE,
+                  responder_public=self.responder.public_key().export_key(format="raw").hex())
+        base = {k: v for k, v in self.payload.items() if k not in ("version", "audience", "operation")}
+        recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
+        bundle = dict(base, operation="palantir_bundle", recipient=recipient,
+                      bundle_id="f" * 32, bundle_page=0)
+        seed = self.issuer.seed.hex()
+        for request in (bundle, dict(base, operation=OPERATION)):
+            wire = issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=pc)
+            self.assertEqual(protocol._verify("request", wire, self.issuer.public_key())["audience"],
+                             AUDIENCE)
+            for invalid in (None, vps, dict(pc, responder_public=vps["responder_public"]),
+                            dict(pc, issuer_public=vps["responder_public"])):
+                with self.assertRaises(ValueError):
+                    issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=invalid)
+        for request in (base, dict(base, operation="paper_activity"),
+                        dict(base, operation="palantir_pin_status")):
+            wire = issuer_module.make_routed_request(vps, request, seed, NOW, pc_public=pc)
+            self.assertEqual(protocol._verify("request", wire, self.issuer.public_key())["audience"],
+                             VPS_AUDIENCE)
+
+    def test_windows_bundle_route(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from terminal.domain.models import TradingAccountId
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools import palantir_hpke_envelope as hpke
+        from tools.github_diagnostic_transport import (
+            ISSUE_URL, REQUEST_MARKER, RESPONSE_MARKER,
+        )
+
+        # Exercise the actual journal, read-only store, signed request,
+        # HPKE and GitHub transport. Only the external HTTP peers are fixtures.
+        # Round-trip model: PyCryptodome v3.23.0,
+        # lib/Crypto/SelfTest/Protocol/test_HPKE.py (HPKE_Tests.round_trip).
+        journal = self.journal()
+        journal.initialize()
+        path = self.directory / "fixture.sqlite3"
+        account = TradingAccountId("paper")
+        with SQLiteStore.open(path) as store:
+            store.initialize_robot_runtime_state(account, updated_at_ms=NOW * 1000)
+            store.initialize_robot_autopilot_state(account, updated_at_ms=NOW * 1000)
+            identity = store.database_identity
+        before = path.read_bytes()
+        witness = health() | {"database_identity": identity}
+        recipient = ECC.generate(curve="Curve25519")
+        payload = self.payload | {
+            "operation": "palantir_bundle",
+            "recipient": recipient.public_key().export_key(format="raw").hex(),
+            "bundle_id": "f" * 32,
+        }
+        settings = {
+            "BYBITSCANNER_PALANTIR_ENABLED": "1",
+            "BYBITSCANNER_PALANTIR_AUDIENCE": AUDIENCE,
+            "BYBITSCANNER_PALANTIR_ISSUER_PUBLIC":
+                self.issuer.public_key().export_key(format="raw").hex(),
+            "BYBITSCANNER_PALANTIR_RESPONDER_SEED": self.responder.seed.hex(),
+            "BYBITSCANNER_PALANTIR_BUILD_SHA": BUILD,
+            "BYBITSCANNER_PALANTIR_DATABASE_IDENTITY": identity,
+            "BYBITSCANNER_PALANTIR_GITHUB_TOKEN": "x" * 40,
+            "BYBITSCANNER_PAPER_DB": str(path),
+        }
+        requests_on_channel, posted = [], []
+
+        def exchange(method, url, **kwargs):
+            self.assertEqual(url, ISSUE_URL)
+            self.assertFalse(kwargs["allow_redirects"])
+            response = MagicMock()
+            if method == "GET":
+                body = [{"body": REQUEST_MARKER + wire.decode("ascii")}
+                        for wire in requests_on_channel]
+                response.status_code = 200
+            else:
+                self.assertEqual(method, "POST")
+                body = kwargs["json"]["body"]
+                self.assertTrue(body.startswith(RESPONSE_MARKER))
+                posted.append(body[len(RESPONSE_MARKER):].encode("ascii"))
+                body = {"id": len(posted), "body": body}
+                response.status_code = 201
+            response.__enter__.return_value = response
+            response.iter_content.return_value = [json.dumps(body).encode("ascii")]
+            return response
+
+        session = SimpleNamespace(request=exchange, trust_env=True)
+        args = dict(directory=self.directory, settings=settings,
+                    clock=lambda: NOW, journal_factory=lambda _: self.journal(),
+                    session_factory=lambda: nullcontext(session),
+                    fetch={HEALTH: witness, NATIVE: snapshot()}.__getitem__)
+        pages = []
+        total = 1
+        while len(pages) < total:
+            page = len(pages)
+            self.assertLess(page, protocol.BUNDLE_MAX_PAGES)
+            wire = protocol.sign_request(
+                payload | {"bundle_page": page, "request_id": "%032x" % (page + 1)},
+                issuer_key=self.issuer, audience=AUDIENCE, now=NOW)
+            requests_on_channel.append(wire)
+            self.assertEqual(run_once(**args),
+                             {"enabled": True, "observed": 1, "delivered": 1})
+            self.assertEqual(len(posted), page + 1)
+            self.assertTrue(hpke.is_envelope(posted[-1]))
+            with self.assertRaises(ValueError):
+                protocol.verify_response(
+                    posted[-1], expected_request=wire,
+                    issuer_public=self.issuer.public_key(),
+                    responder_public=self.responder.public_key(), audience=AUDIENCE, now=NOW)
+            opened = hpke.open_response(
+                posted[-1], issuer_public=self.issuer.public_key(),
+                responder_public=self.responder.public_key(),
+                recipient_key=recipient, audience=AUDIENCE,
+                expected_request_wire=wire, now=NOW)["snapshot"]
+            self.assertEqual(opened["page"], page)
+            if page == 0:
+                total = opened["total"]
+                self.assertGreaterEqual(total, 1)
+                self.assertLessEqual(total, protocol.BUNDLE_MAX_PAGES)
+            self.assertEqual(opened["total"], total)
+            pages.append(opened)
+
+        self.assertEqual(run_once(**args),
+                         {"enabled": True, "observed": 0, "delivered": 0})
+        self.assertEqual(len(posted), total)
+        sources = protocol.merge_bundle_pages(pages)["sources"]
+        self.assertEqual(tuple(sources), protocol.BUNDLE_SOURCES)
+        self.assertEqual(sources["paper_activity"]["state"], "OBSERVED")
+        self.assertEqual(sources["paper_activity"]["sample_count"], 0)
+        self.assertEqual(sources["palantir_box_summary"]["state"], "OBSERVED")
+        self.assertEqual(sources["palantir_box_summary"]["scanned_all_patterns"], 0)
+        self.assertEqual(sources["palantir_pin_status"], {"state": "UNPROVEN"})
+        native = sources["palantir_native_entry"]
+        self.assertEqual(native["state"], "OBSERVED")
+        self.assertEqual(native["top_counts"], {"window_unproven": 10})
+        self.assertEqual(native["boundary_counts"], {"commit_quote_book_unavailable": 2})
+        self.assertNotIn("SECRET", json.dumps(sources))
+        self.assertNotIn(identity, json.dumps(sources))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(session.trust_env)
+
+    def test_real_local_snapshot_readers(self):
+        from terminal.domain.models import TradingAccountId
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools.palantir_snapshot_readers import (
+            read_local_snapshot, _paper_activity_snapshot, _palantir_box_snapshot,
+        )
+        path = self.directory / "fixture.sqlite3"
+        account = TradingAccountId("paper")
+        with SQLiteStore.open(path) as store:
+            store.initialize_robot_runtime_state(account, updated_at_ms=NOW * 1000)
+            store.initialize_robot_autopilot_state(account, updated_at_ms=NOW * 1000)
+            identity = store.database_identity
+        before = path.read_bytes()
+        witness = health() | {"database_identity": identity}
+        args = dict(path=path, build_sha=BUILD, database_identity=identity,
+                    fetch=lambda _: witness, clock=lambda: NOW)
+        activity = read_local_snapshot(**args, reader=lambda store, now:
+                                       _paper_activity_snapshot(store, now, BUILD))
+        box = read_local_snapshot(**args, reader=lambda store, now:
+                                  _palantir_box_snapshot(store, since_ms=now-86400000,
+                                                         until_ms=now))
+        self.assertEqual(activity["state"], "OBSERVED")
+        self.assertEqual(activity["sample_count"], 0)
+        self.assertEqual(box["state"], "OBSERVED")
+        self.assertEqual(box["scanned_all_patterns"], 0)
+        self.assertEqual(path.read_bytes(), before)
+        responses = iter([witness, witness | {"process_instance_id": "changed"}])
+        self.assertEqual(read_local_snapshot(
+            **(args | {"fetch": lambda _: next(responses)}),
+            reader=lambda store, now: _paper_activity_snapshot(store, now, BUILD)),
+            {"state": "UNKNOWN"})
+
+    def test_local_snapshot_rejects_wrong_identity(self):
+        from tools.palantir_snapshot_readers import read_local_snapshot
+        path = self.directory / "fixture.sqlite3"
+        path.touch()
+        result = read_local_snapshot(
+            path=path, build_sha=BUILD, database_identity=DATABASE,
+            fetch=lambda _: health() | {"database_identity": "f" * 64},
+            clock=lambda: NOW,
+            reader=lambda *_: self.fail("unexpected database read"))
+        self.assertEqual(result, {"state": "UNKNOWN"})
+        self.assertEqual(path.stat().st_size, 0)
+
     def test_disabled_and_vps_audience_do_not_access_anything(self):
         def forbidden(*args, **kwargs):
             self.fail("disabled or wrong target accessed host")
