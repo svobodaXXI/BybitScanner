@@ -237,10 +237,23 @@ CONTROL_ACTIONS = {
     "Сопрячь один ПК (EDITOR_ONLY)": "provision-owner-pc",
     "Остановить Робота": "robot-stop",
     "Выключить Автопилот": "autopilot-off",
+    "Включить PAPER_AUTO": "autopilot-paper-auto",
+    "Закрыть все позиции Робота": "robot-close-all",
 }
-COMPONENT_ACTIONS = ("robot-stop", "autopilot-off")
+COMPONENT_ACTIONS = ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all")
 INSTALLED_ACTIONS = ("start", "stop", *COMPONENT_ACTIONS)
 CONTROL_MODULE = "cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -m tools.vps_owner_control"
+
+
+def component_confirmation(mode: str, target: str) -> str:
+    if mode == "autopilot-paper-auto":
+        return f"{target}: включить PAPER_AUTO? Робот сможет открывать новые PAPER-сделки после штатных проверок."
+    if mode == "robot-close-all":
+        return (f"{target}: закрыть все текущие позиции Робота в PAPER? "
+                "Ручные позиции не затрагиваются. Автопилот не выключается; "
+                "при включённом Автопилоте возможны новые входы. При неизвестном результате не повторяйте запрос.")
+    return ""
+
 
 
 def gui_owner_status(
@@ -985,6 +998,8 @@ class VPSManager(tk.Tk):
             "provision-owner-pc": "Настройки",
             "robot-stop": "Робот",
             "autopilot-off": "Робот",
+            "autopilot-paper-auto": "Робот",
+            "robot-close-all": "Робот",
         }
         for label, mode in CONTROL_ACTIONS.items():
             add_button(control_groups[mode], label,
@@ -1236,16 +1251,21 @@ class VPSManager(tk.Tk):
             "stop": ("stop_robot_runtime.bat",),
             "robot-stop": ("command_center_runtime.bat", "robot-stop"),
             "autopilot-off": ("command_center_runtime.bat", "autopilot-off"),
+            "autopilot-paper-auto": ("command_center_runtime.bat", "autopilot-paper-auto"),
+            "robot-close-all": ("command_center_runtime.bat", "robot-close-all"),
         }
         if mode not in launchers:
             messagebox.showinfo("PC", "Local operation not connected.")
             return
+        warning = component_confirmation(mode, "ПК")
         if not messagebox.askyesno(
-            "PAPER", f"Execute {mode} on local PC?"
+            "PAPER", warning or f"Execute {mode} on local PC?"
         ):
             return
         root = Path(r"C:\BybitScanner")
         launcher, *args = launchers[mode]
+        if mode == "robot-close-all":
+            args.append(uuid.uuid4().hex)
         path = root / launcher
         if not path.is_file():
             messagebox.showerror("PC", "Canonical launcher not found.")
@@ -1254,7 +1274,7 @@ class VPSManager(tk.Tk):
         self.status.set(f"PC: {mode} in progress")
         for button in self.buttons:
             button.state(["disabled"])
-        self.write(f"PC: {mode}")
+        self.write(f"PC: {mode}" + (" · REQUEST_ID=" + args[1] if mode == "robot-close-all" else ""))
         threading.Thread(
             target=self.worker_local,
             args=(root, path, args),
@@ -1278,7 +1298,7 @@ class VPSManager(tk.Tk):
                 result = subprocess.run(
                     ["cmd.exe", "/d", "/c", str(path), *args],
                     cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
-                    text=True, errors="replace", timeout=90, check=False,
+                    text=True, errors="replace", timeout=230 if args[0] == "robot-close-all" else 90, check=False,
                 )
                 expected = "COMPONENT_POSTCONDITION=" + args[0]
                 ok = result.returncode == 0 and expected in result.stdout.splitlines()
@@ -1331,7 +1351,8 @@ class VPSManager(tk.Tk):
             return
         if mode in CONTROL_ACTIONS.values():
             if not messagebox.askyesno(
-                "Подтверждение PAPER", f"Отправить на VPS действие {mode} для {sha}?"):
+                "Подтверждение PAPER", component_confirmation(mode, "VPS")
+                or f"Отправить на VPS действие {mode} для {sha}?"):
                 return
             try:
                 remember_request_id(request, action=mode, sha=sha)

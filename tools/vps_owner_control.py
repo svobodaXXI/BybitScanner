@@ -462,6 +462,7 @@ def submit(action: str, sha: str, request: str, origin: str,
         "--unit=" + unit,
         "--description=" + description,
         PYTHON, "-m", "tools.paper_maintenance", sha, "--action", action,
+        *(["--component-request-id", request] if action == "robot-close-all" else []),
         *(["--expected-installed-sha", expected_installed_sha]
           if expected_installed_sha is not None else []),
     ]

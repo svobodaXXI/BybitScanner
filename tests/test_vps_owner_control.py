@@ -53,6 +53,15 @@ class OwnerControlTests(unittest.TestCase):
             self.assertIn("--no-block", calls[-1])
             self.assertIn("--unit=" + control.unit_name(request), calls[-1])
 
+    def test_robot_close_all_passes_same_owner_uuid_to_maintenance(self):
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return completed(cmd, out="LoadState=not-found\n" if cmd[0] == "systemctl" else "")
+        self.assertEqual(control.submit("robot-close-all", SHA, R, "test", run=run, uid=0), 0)
+        self.assertEqual(calls[-1][-6:], ["tools.paper_maintenance", SHA, "--action",
+                                         "robot-close-all", "--component-request-id", R])
+
     def test_unknown_status_reports_only_valid_bound_request_intent(self):
         import json
         from contextlib import redirect_stdout

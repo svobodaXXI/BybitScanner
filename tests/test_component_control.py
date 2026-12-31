@@ -70,7 +70,7 @@ class ComponentControlTests(TestCase):
         self.assertEqual(fetch.call_count, 2)
 
     def test_remote_commands_use_exact_existing_owner_submission(self):
-        for action in ("robot-stop", "autopilot-off"):
+        for action in ("robot-stop", "autopilot-off", "autopilot-paper-auto", "robot-close-all"):
             with self.subTest(action=action):
                 cmd = control_ssh_command("bybitscanner-vps", "", "", action,
                                           sha="installed", request_id="1" * 32,
@@ -112,4 +112,95 @@ class ComponentControlTests(TestCase):
               patch("tools.vps_release_identity.verify_release", return_value="c" * 40),
               patch("tools.component_control.run") as run):
             self.assertEqual(maintenance.main([SHA, "--action", "robot-stop"]), 2)
+            run.assert_not_called()
+
+    def test_paper_auto_uses_shared_readiness_gate_and_owner_token(self):
+        from tools.vps_paper_auto_start import StartupBlocked
+        ready = {**health(), "robot_admission_ready": True, "scanner_acceptance_ready": True}
+        paper = {"ok": True, "trading_account_id": {"value": "paper"}}
+        scanner = {"ok": True, "mode": "SCANNER_RUNNING"}
+        protection = {"ok": True, "healthy": True}
+        fetch = Mock(side_effect=[ready, ready, scanner, protection, {**paper, "mode": "OFF"},
+                                 ready, {**paper, "mode": "PAPER_AUTO"},
+                                 {**paper, "mode": "PAPER_AUTO"}, ready])
+        self.assertEqual(execute("autopilot-paper-auto", sha=SHA, database_identity=DB,
+                                 token="t"*40, fetch=fetch),
+                         "COMPONENT_POSTCONDITION=autopilot-paper-auto")
+        posts = [x for x in fetch.call_args_list if len(x.args) == 2]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0].args, ("/api/robot/autopilot", {
+            "mode": "PAPER_AUTO", "confirm_paper_auto": True}))
+        self.assertEqual(posts[0].kwargs, {"token": "t"*40})
+        for seq, token in (
+            ([ready], ""),
+            ([ready, {**ready, "robot_admission_ready": False}], "t"*40),
+            ([ready, ready, {"ok": True, "mode": "SCANNER_STOPPED"}], "t"*40),
+            ([ready, ready, scanner, {"ok": True, "healthy": False}], "t"*40),
+            ([ready, ready, scanner, protection, {**paper, "mode": "SHADOW"}], "t"*40),
+        ):
+            fetch = Mock(side_effect=seq)
+            with self.assertRaises(StartupBlocked):
+                execute("autopilot-paper-auto", sha=SHA, database_identity=DB, token=token, fetch=fetch)
+            self.assertTrue(all(len(x.args) == 1 for x in fetch.call_args_list))
+
+    def test_close_all_uses_bound_uuid_and_preserves_manual_positions(self):
+        state = {"ok": True, "mode": "ROBOT_RUNNING", "recovery_status": "READY"}
+        response = {"ok": True, "client_action_id": "cc-" + "1"*32,
+                    "results": [{"status": "completed", "reconciliation_required": False}],
+                    "positions": [{"symbol": "MANUALUSDT"}]}
+        fetch = Mock(side_effect=[health(), state, health(), response, state, health()])
+        self.assertEqual(execute("robot-close-all", sha=SHA, database_identity=DB,
+                                 request_id="1"*32, fetch=fetch),
+                         "COMPONENT_POSTCONDITION=robot-close-all")
+        self.assertEqual([x.args for x in fetch.call_args_list if len(x.args) == 2],
+                         [("/api/robot/close-all-now", {"client_action_id": "cc-" + "1"*32})])
+        for tail in (
+            [TimeoutError()],
+            [{**response, "client_action_id": "other"}],
+            [{**response, "results": [{"status": "unknown", "reconciliation_required": True}]}],
+            [response, {**state, "recovery_status": "RECONCILIATION_REQUIRED"}],
+            [response, state, health("two")],
+        ):
+            fetch = Mock(side_effect=[health(), state, health(), *tail])
+            with self.assertRaises((ControlBlocked, TimeoutError)):
+                execute("robot-close-all", sha=SHA, database_identity=DB,
+                        request_id="1"*32, fetch=fetch)
+            self.assertEqual(sum(len(x.args) == 2 for x in fetch.call_args_list), 1)
+        fetch = Mock()
+        with self.assertRaises(ControlBlocked):
+            execute("robot-close-all", sha=SHA, database_identity=DB, fetch=fetch)
+        fetch.assert_not_called()
+
+    def test_configured_mirror_refuses_manual_paper_auto(self):
+        from tools.component_control import run
+        with patch("tools.component_control.execute") as dispatch:
+            for key in ("BYBITSCANNER_MIRROR_STANDALONE_ROBOT", "BYBITSCANNER_MIRROR_RETEST_ROBOT"):
+                self.assertEqual(run("autopilot-paper-auto", sha=SHA, root=".", env={key: "1"}), 2)
+            dispatch.assert_not_called()
+
+    @skipIf(os.name == "nt", "VPS lifecycle guard runs only on Linux")
+    def test_vps_autopilot_loads_protected_owner_env_and_close_passes_uuid(self):
+        import stat
+        from tools import paper_maintenance as maintenance
+        env = {"BYBITSCANNER_PAPER_DB": "paper_runtime.sqlite3"}
+        owner_file = Mock()
+        owner_file.lstat.return_value = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with (patch.object(maintenance, "_owner_action_lifecycle_guard", return_value=nullcontext()),
+              patch.object(maintenance, "_environment", side_effect=lambda _: dict(env)),
+              patch.object(maintenance.os, "geteuid", return_value=0),
+              patch("tools.vps_release_identity.verify_release", return_value=SHA),
+              patch("tools.vps_check.OWNER_ENV_FILE", owner_file),
+              patch("tools.vps_check.parse_env_file", return_value={"BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "t"*40}),
+              patch("tools.component_control.run", return_value=0) as run):
+            self.assertEqual(maintenance.main([SHA, "--action", "autopilot-paper-auto"]), 0)
+            run.assert_called_once_with("autopilot-paper-auto", sha=SHA, root=maintenance.REPO,
+                                        env={**env, "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "t"*40})
+            run.reset_mock()
+            self.assertEqual(maintenance.main([SHA, "--action", "robot-close-all",
+                                              "--component-request-id", "1"*32]), 0)
+            run.assert_called_once_with("robot-close-all", sha=SHA, root=maintenance.REPO,
+                                        env=env, request_id="1"*32)
+            run.reset_mock()
+            owner_file.lstat.return_value.st_mode = stat.S_IFREG | 0o644
+            self.assertEqual(maintenance.main([SHA, "--action", "autopilot-paper-auto"]), 2)
             run.assert_not_called()

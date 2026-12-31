@@ -4763,6 +4763,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
     parser.add_argument("sha")
     parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal", *component_actions),
                         help="single owner action: canonical STOP, PAPER START, or exact stable UPDATE")
+    parser.add_argument("--component-request-id", default="", help="exact owner UUID for Robot Close All")
     parser.add_argument("--env-file", type=Path, default=Path("/etc/bybitscanner/paper.env"))
     parser.add_argument("--wait-seconds", type=float, default=0)
     parser.add_argument("--resume-installed-editor-only", action="store_true",
@@ -4794,6 +4795,9 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
     parser.add_argument("--expected-installed-sha", metavar="SHA",
                         help="exact independently authorized installed release for staged owner operation")
     args = parser.parse_args(argv)
+    if (args.action == "robot-close-all" and not re.fullmatch(r"[0-9a-f]{32}", args.component_request_id)
+            or args.component_request_id and args.action != "robot-close-all"):
+        parser.error("component-request-id is required only for Robot Close All")
     if args.action == "stop-after-unsealed-refusal" and args.expected_installed_sha is None:
         parser.error("standalone STOP continuation requires an exact installed predecessor")
     if args.expected_installed_sha is not None and (
@@ -4834,9 +4838,23 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
                             print("BLOCKED: component_release_identity_unproven")
                             return 2
                         env = _environment(args.env_file)
+                        if args.action == "autopilot-paper-auto":
+                            from tools.vps_check import OWNER_ENV_FILE, parse_env_file
+                            try:
+                                meta = OWNER_ENV_FILE.lstat()
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0
+                                        or meta.st_mode & 0o077):
+                                    raise ValueError("untrusted_owner_env")
+                                env.update(parse_env_file(OWNER_ENV_FILE))
                     except Exception:
                         print("BLOCKED: component_release_or_configuration_unproven")
                         return 2
+                    if args.action == "robot-close-all":
+                        return run(args.action, sha=args.sha, root=REPO, env=env,
+                                   request_id=args.component_request_id)
                     return run(args.action, sha=args.sha, root=REPO, env=env)
                 if args.action == "github-diagnostic-enable":
                     from tools.github_diagnostic_runtime import enable_diagnostic
