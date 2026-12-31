@@ -1,5 +1,8 @@
 """Offline-only Simulator 2.0 scenario reports, not claims about Robot strategy."""
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from unittest.mock import patch
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,6 +43,20 @@ def session(run_id="report"):
 
 
 class ReplayReportTests(unittest.TestCase):
+    def test_performance_output_leaves_report_unchanged(self):
+        bars = [chunk([bar(0), bar(1)])]
+        outputs = []
+        reports = []
+        for enabled in ("0", "1"):
+            output = StringIO()
+            with patch.dict("os.environ", {"REPLAY_PERFORMANCE": enabled}), redirect_stderr(output):
+                reports.append(run_verified_chunks(session(), bars).to_payload())
+            outputs.append(output.getvalue())
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(outputs[0], "")
+        self.assertIn("[REPLAY]", outputs[1])
+        self.assertIn("simulated=2.0min", outputs[1])
+
     def test_three_minute_trade_sequence_total_net_return_and_drawdown(self):
         s = session()
         bars = [bar(0), bar(1, "100", "110"), bar(2, "105", "100")]
