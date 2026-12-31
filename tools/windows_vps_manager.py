@@ -1047,7 +1047,16 @@ class VPSManager(tk.Tk):
         if self.busy:
             return
         if self.target.get() == "PC":
-            messagebox.showinfo("PC", "Local operation not connected.")
+            if name == "\u0421\u043e\u0441\u0442\u043e\u044f\u043d\u0438\u0435":
+                self.busy = True
+                self.status.set("PC: collecting runtime status")
+                for button in self.buttons:
+                    button.state(["disabled"])
+                threading.Thread(
+                    target=self.worker_local_status, daemon=True
+                ).start()
+            else:
+                messagebox.showinfo("PC", "Local operation not connected.")
             return
         try:
             command = ssh_command(self.host.get(), self.user.get(), name, self.key.get())
@@ -1151,6 +1160,17 @@ class VPSManager(tk.Tk):
             args=(root, path, args),
             daemon=True,
         ).start()
+
+    def worker_local_status(self) -> None:
+        try:
+            import json
+            from tools.github_status_reporter import observe
+            snapshot = observe()
+            result = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            self.events.put(("unproven", "PC: " + type(exc).__name__))
+            return
+        self.events.put(("local-observed", result))
 
     def worker_local(self, root, path, args) -> None:
         try:
@@ -1377,6 +1397,7 @@ class VPSManager(tk.Tk):
                 self.write_result(result)
                 self.busy = False
                 labels = {
+                    "local-observed": "PC: status collected; readiness unproven",
                     "local-exited": "PC: launcher exited; runtime readiness unproven",
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",
                     "degraded": "PAPER подтверждён · Telegram недоступен; полная приёмка не пройдена",

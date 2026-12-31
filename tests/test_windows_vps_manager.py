@@ -593,6 +593,17 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertEqual(worker.call_args.kwargs["args"][1:], ("status", request))
         fake.buttons[0].state.assert_called_once_with(["disabled"])
 
+    def test_local_status_reuses_existing_observer(self):
+        fake = SimpleNamespace(events=Mock())
+        with patch("tools.github_status_reporter.observe",
+                   return_value={"assessment": "UNKNOWN"}) as observe:
+            VPSManager.worker_local_status(fake)
+        observe.assert_called_once_with()
+        fake.events.put.assert_called_once()
+        kind, payload = fake.events.put.call_args.args[0]
+        self.assertEqual(kind, "local-observed")
+        self.assertIn("UNKNOWN", payload)
+
     def test_local_worker_exit_is_not_runtime_acceptance(self):
         fake = SimpleNamespace(events=Mock())
         for rc, expected in ((0, "local-exited"), (1, "failed")):
