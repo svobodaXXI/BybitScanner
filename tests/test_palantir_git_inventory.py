@@ -6,7 +6,7 @@ from tools.github_diagnostic_issuer import make_request
 
 NOW = 1800000000
 OP = "palantir_sync_inventory"
-SUMMARY = {"state": "OBSERVED", "head": "1"*40, "stable": "2"*40,
+SUMMARY = {"state": "OBSERVED", "head": "1"*40, "stable_cached": "2"*40,
            "tracked_dirty": 0, "untracked": 3, "worktrees": 2,
            "stashes": 1, "truncated": True}
 
@@ -82,7 +82,7 @@ def test_real_git_inventory(tmp_path):
             print("Rejected config categories:", categories)
         return result
     result = read_inventory(tmp_path, runner=trace_runner)
-    assert result == {"state": "OBSERVED", "head": head, "stable": head,
+    assert result == {"state": "OBSERVED", "head": head, "stable_cached": head,
                       "tracked_dirty": 0, "untracked": 1, "worktrees": 1,
                       "stashes": 0, "truncated": True}
     assert git("status", "--porcelain=v1", "-z") == before
@@ -175,7 +175,7 @@ def test_inventory_preserves_owner_data(tmp_path, monkeypatch):
     assert result["untracked"] == 1
     assert result["worktrees"] == 2
     assert result["stashes"] == 1
-    assert result["head"] != result["stable"]
+    assert result["head"] != result["stable_cached"]
     assert protected() == before
     git("config", "filter.owner.clean", "unexpected-external-command")
     assert read_inventory(root) == {"state": "UNPROVEN"}
