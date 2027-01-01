@@ -274,3 +274,25 @@ def test_inventory_rejects_concurrent_observation(tmp_path, changed):
 
     assert read_inventory(tmp_path, runner=changing_runner) == {"state": "UNPROVEN"}
     assert calls == 2
+
+
+def test_bounded_git_output():
+    import os
+    import subprocess
+    import sys
+    from tools.palantir_git_inventory import bounded_run, MAX_OUTPUT
+
+    def run(code, timeout=10):
+        return bounded_run([sys.executable, "-c", code], env=os.environ.copy(),
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=timeout, check=False)
+
+    result = run("import sys; sys.stdout.buffer.write(b'ok'); sys.stderr.write('ignored')")
+    assert result.returncode == 0
+    assert result.stdout == b"ok"
+    assert result.stderr == b""
+    assert len(run(f"import sys; sys.stdout.buffer.write(b'x'*{MAX_OUTPUT})").stdout) == MAX_OUTPUT
+    with pytest.raises(ValueError):
+        run(f"import sys; sys.stdout.buffer.write(b'x'*{MAX_OUTPUT + 1})")
+    with pytest.raises(subprocess.TimeoutExpired):
+        run("import time; time.sleep(30)", timeout=0.5)
