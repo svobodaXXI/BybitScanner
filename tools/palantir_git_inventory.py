@@ -33,6 +33,14 @@ def read_inventory(root, *, runner=subprocess.run):
             raise ValueError("wrong worktree")
         if git("remote", "get-url", "origin").decode("ascii").strip() not in ORIGINS:
             raise ValueError("wrong origin")
+        # Config inspection itself does not invoke worktree filters.
+        keys = git("config", "--null", "--name-only", "--list").split(b"\0")
+        if keys[-1] != b"" or any(
+                key.lower().startswith((b"filter.", b"diff.", b"credential."))
+                or key.lower() in (b"core.hookspath", b"core.sshcommand",
+                                   b"core.alternaterefscommand")
+                for key in keys[:-1]):
+            raise ValueError("external Git handler unproven")
         head, stable = revision("HEAD"), revision(TRACKING)
         records = git("status", "--porcelain=v1", "-z", "--untracked-files=all",
                       "--ignore-submodules=all", "--no-renames").split(b"\0")
