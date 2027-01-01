@@ -2,13 +2,58 @@
 import os
 from pathlib import Path
 import subprocess
+import threading
 
 from tools.windows_release import ORIGINS, SHA
 
 TRACKING = "refs/remotes/origin/stable/adfb50b-forward"
 
 
-def read_inventory(root, *, runner=subprocess.run):
+MAX_OUTPUT = 4 * 1024 * 1024
+
+
+def bounded_run(args, *, env, stdin, capture_output, timeout, check):
+    """Bound stdout memory; discard stderr; kill and reap on failure."""
+    with subprocess.Popen(args, env=env, stdin=stdin, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        output = bytearray()
+        errors = []
+
+        def drain():
+            try:
+                while True:
+                    chunk = process.stdout.read(min(65536, MAX_OUTPUT + 1 - len(output)))
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+                    if len(output) > MAX_OUTPUT:
+                        process.kill()
+                        return
+            except OSError as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=drain, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            process.kill()
+            process.wait()
+            worker.join()
+            raise subprocess.TimeoutExpired(args, timeout)
+        if errors or len(output) > MAX_OUTPUT:
+            process.kill()
+            process.wait()
+            raise ValueError("Git output unproven")
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+        return subprocess.CompletedProcess(args, code, bytes(output), b"")
+
+
+def read_inventory(root, *, runner=bounded_run):
     try:
         root = Path(root).resolve(strict=True)
     except (OSError, ValueError, RuntimeError):
