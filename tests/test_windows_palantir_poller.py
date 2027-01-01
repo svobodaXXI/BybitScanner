@@ -87,6 +87,7 @@ class PollerTests(unittest.TestCase):
 
     def test_hex_dpapi_legacy_seed_format(self):
         self.assertEqual(p._seed_ciphertext(b"0102aF"), b"\x01\x02\xaf")
+        self.assertEqual(p._seed_ciphertext("0102aF".encode("utf-16")), b"\x01\x02\xaf")
         self.assertEqual(p._seed_hex(SEED), SEED.hex())
 
     def test_task_uses_boot_and_indefinite_serial_polling(self):

@@ -69,7 +69,8 @@ def _seed_ciphertext(raw):
     # The original owner provisioning may have used raw ProtectedData,
     # base64 ProtectedData or PowerShell's no-key SecureString hex encoding.
     try:
-        text = raw.decode("utf-8-sig").strip()
+        encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        text = raw.decode(encoding).strip()
     except UnicodeError:
         return raw
     if re.fullmatch(r"[0-9a-fA-F]+", text) and len(text) % 2 == 0:
