@@ -1109,7 +1109,7 @@ class VPSManager(tk.Tk):
     def __init__(self, host: str = "", user: str = "bybitscanner", key: str | None = None) -> None:
         super().__init__()
         self.title(manager_title())
-        self.geometry("880x510")
+        self.geometry("880x660")
         self.minsize(780, 380)
         automatic = preferred_route() if not host else (host, user)
         self.host = tk.StringVar(value=automatic[0])
