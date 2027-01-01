@@ -14,7 +14,8 @@ from tools.github_diagnostic_transport import ISSUE_URL, REQUEST_MARKER
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
 PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
-PC_OPERATIONS = frozenset(("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory"))
+PC_OPERATIONS = frozenset(("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory",
+                           protocol.PREPARE_OPERATION))
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -63,7 +64,10 @@ def make_request(public, request, seed, now):
         raise ValueError("invalid issuer configuration")
     base_fields = set(request) - {protocol.RECIPIENT_FIELD, "bundle_page",
                                   protocol.BUNDLE_ID_FIELD}
-    if base_fields not in ({"request_id", "issued_at", "expires_at"},
+    if request.get("operation") == protocol.PREPARE_OPERATION:
+        if base_fields != {"request_id", "issued_at", "expires_at", "operation"} | protocol.PREPARE_FIELDS:
+            raise ValueError("invalid preparation issuer input")
+    elif base_fields not in ({"request_id", "issued_at", "expires_at"},
                            {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
                            {"request_id", "issued_at", "expires_at", "operation"}):
         raise ValueError("invalid issuer configuration")
@@ -83,7 +87,7 @@ def make_request(public, request, seed, now):
             raise ValueError("invalid issuer configuration")
     if "operation" in request and request["operation"] not in (
             "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry",
-            "palantir_bundle", "palantir_sync_inventory"):
+            "palantir_bundle", "palantir_sync_inventory", protocol.PREPARE_OPERATION):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
