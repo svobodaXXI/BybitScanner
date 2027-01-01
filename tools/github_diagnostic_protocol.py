@@ -106,10 +106,14 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if (operation in ("palantir_native_entry", "palantir_bundle")
+    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory")
             and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
-    if operation == "palantir_bundle":
+    if operation == "palantir_sync_inventory":
+        if RECIPIENT_FIELD not in payload:
+            raise ValueError("inventory requires sealed recipient")
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD}
+    elif operation == "palantir_bundle":
         # The full diagnostic bundle is sealed-only, recipient-bound and
         # anchored to one issuer-signed bundle identity.
         if RECIPIENT_FIELD not in payload or BUNDLE_ID_FIELD not in payload:
@@ -505,7 +509,27 @@ def _safe_native_entry(raw, observed_at):
     return raw
 
 
+def _safe_sync_inventory(raw):
+    """Bounded first-page Git summary; never a complete sync inventory."""
+    if type(raw) is dict and raw == {"state": "UNPROVEN"}:
+        return raw
+    fields = {"state", "head", "stable_cached", "tracked_dirty", "untracked",
+              "worktrees", "stashes", "truncated"}
+    if (type(raw) is not dict or set(raw) != fields
+            or raw["state"] != "OBSERVED"
+            or any(type(raw[k]) is not str or not _OWNER_SHA.fullmatch(raw[k])
+                   for k in ("head", "stable_cached"))
+            or any(type(raw[k]) is not int or not 0 <= raw[k] <= 1000000
+                   for k in ("tracked_dirty", "untracked", "worktrees", "stashes"))
+            or raw["worktrees"] < 1
+            or raw["truncated"] is not True):
+        raise ValueError("unsafe Git inventory summary")
+    return raw
+
+
 def _safe_reply(snapshot, request, observed_at=None):
+    if request["operation"] == "palantir_sync_inventory":
+        return _safe_sync_inventory(snapshot)
     if request["operation"] == "observe":
         return _safe_snapshot(snapshot)
     if request["operation"] == "paper_activity":
@@ -532,7 +556,7 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
                     owner_status=None, paper_activity=None, palantir_box_summary=None,
                     palantir_pin_status=None, native_entry=None,
-                    bundle_pages=None) -> bytes:
+                    bundle_pages=None, sync_inventory=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -570,6 +594,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         if native_entry is None:
             raise ValueError("native entry reader unavailable")
         snapshot = native_entry()
+    elif request["operation"] == "palantir_sync_inventory":
+        if sync_inventory is None:
+            raise ValueError("Git inventory reader unavailable")
+        snapshot = _safe_sync_inventory(sync_inventory())
     elif request["operation"] == "palantir_bundle":
         if any(reader is None for reader in (
                 paper_activity, palantir_box_summary, palantir_pin_status,

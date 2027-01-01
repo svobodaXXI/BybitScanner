@@ -27,6 +27,8 @@ from tools.palantir_snapshot_readers import (
     read_local_snapshot, _paper_activity_snapshot, _palantir_box_snapshot,
 )
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
+from tools.palantir_git_inventory import read_inventory
+from tools.windows_paper_owner import local_paper_root
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 
 OPERATION = "palantir_native_entry"
@@ -269,6 +271,14 @@ def unseal_reply(wire, *, issuer_public, responder_public, recipient_seed,
         audience=audience, expected_request_wire=expected_request_wire, now=now)
 
 
+def read_owner_inventory(settings):
+    """Missing or invalid owner binding is an explicit observation failure."""
+    try:
+        return read_inventory(local_paper_root(settings))
+    except (OSError, ValueError, RuntimeError):
+        return {"state": "UNPROVEN"}
+
+
 def run_once(*, directory, settings, clock=lambda: int(time.time()),
              fetch=fetch_local, session_factory=requests.Session, journal_factory=WindowsJournal):
     if settings.get("BYBITSCANNER_PALANTIR_ENABLED") != "1":
@@ -302,7 +312,8 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
         return journal.run_once(
             enabled=True, issuer_public=issuer, responder_key=responder, audience=audience,
             clock=clock, fetch=fetch, transport=GitHubDiagnosticTransport(request=session.request, token=token),
-            operations={OPERATION, "palantir_bundle"},
+            operations={OPERATION, "palantir_bundle", "palantir_sync_inventory"},
+            sync_inventory=lambda: read_owner_inventory(settings),
             paper_activity=lambda: snapshot(
                 lambda store, now: _paper_activity_snapshot(store, now, build_sha)),
             palantir_box_summary=lambda: snapshot(

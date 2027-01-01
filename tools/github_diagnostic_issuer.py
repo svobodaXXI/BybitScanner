@@ -14,7 +14,7 @@ from tools.github_diagnostic_transport import ISSUE_URL, REQUEST_MARKER
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
 PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
-PC_OPERATIONS = frozenset(("palantir_native_entry", "palantir_bundle"))
+PC_OPERATIONS = frozenset(("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory"))
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -83,7 +83,7 @@ def make_request(public, request, seed, now):
             raise ValueError("invalid issuer configuration")
     if "operation" in request and request["operation"] not in (
             "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry",
-            "palantir_bundle"):
+            "palantir_bundle", "palantir_sync_inventory"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:

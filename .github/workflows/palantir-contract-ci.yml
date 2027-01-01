@@ -13,6 +13,9 @@ on:
       - 'tools/github_diagnostic_transport.py'
       - 'tests/test_palantir_hpke_envelope.py'
       - 'tests/test_palantir_bundle.py'
+      - 'tests/test_palantir_git_inventory.py'
+      - 'tools/palantir_git_inventory.py'
+      - 'tools/windows_paper_owner.py'
       - 'tools/windows_palantir.py'
       - 'tools/windows_palantir_poller.py'
       - 'tools/windows_palantir_control.py'
@@ -62,4 +65,4 @@ jobs:
       - name: Install focused test dependencies
         run: python -m pip install pytest pycryptodome==3.23.0 requests==2.34.2
       - name: Windows receipt and ACL tests
-        run: python -m pytest -q tests/test_windows_palantir.py tests/test_windows_palantir_poller.py tests/test_windows_palantir_control.py tests/test_palantir_hpke_envelope.py tests/test_palantir_bundle.py
+        run: python -m pytest -q tests/test_windows_palantir.py tests/test_windows_palantir_poller.py tests/test_windows_palantir_control.py tests/test_palantir_hpke_envelope.py tests/test_palantir_bundle.py tests/test_palantir_git_inventory.py
