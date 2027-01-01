@@ -502,3 +502,19 @@ def test_windows_poller_application_route_requires_both_pins(ctx, monkeypatch):
     assert result["observed"] == 1
     assert len(calls) == 1
     assert agent.run_once(**kw, prepare_binding=_binding(prepare_owner), apply_binding=apply_binding)["observed"] == 0
+
+
+def test_proven_no_mutation_requires_new_signed_request_without_uncertainty_latch(ctx):
+    journal, _, _, _, _, verify, *_ = ctx
+    _prepare_with_witness(ctx)
+    first, args, _, owner = _application(ctx)
+    args["sync_apply"] = lambda _: {"state": "REFUSED_NO_MUTATION"}
+    reply = journal.process(first, **args)
+    assert hpke.open_response(reply, **dict(verify, expected_request_wire=first))["snapshot"] == {"state": "REFUSED_NO_MUTATION"}
+    with journal._lock():
+        assert "apply_block" not in journal._load()
+    with pytest.raises(ValueError):
+        journal.process(first, **args)
+    second, second_args, applied, _ = _application(ctx, key=owner, rid="3" * 32)
+    journal.process(second, **second_args)
+    assert len(applied) == 1

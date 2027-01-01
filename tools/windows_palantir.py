@@ -376,7 +376,7 @@ def apply_owner_revision(request, *, settings, directory, binding, apply_binding
                     and expected_database_identity(root, env) == settings["BYBITSCANNER_PALANTIR_DATABASE_IDENTITY"]
                     and preparation_context(settings, directory, binding) == request["owner_context"])
         if not guard():
-            return {"state": "UNPROVEN"}
+            return {"state": "REFUSED_NO_MUTATION"}
         return apply_revision(request, root=root, binding=binding,
                               min_free_bytes=apply_binding["min_free_bytes"],
                               guard=guard, env=env)

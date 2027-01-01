@@ -256,7 +256,7 @@ def _receipt_authority(request):
 
 
 def _safe_apply_snapshot(snapshot, request):
-    if type(snapshot) is dict and snapshot == {"state": "UNPROVEN"}:
+    if type(snapshot) is dict and snapshot in ({"state": "UNPROVEN"}, {"state": "REFUSED_NO_MUTATION"}):
         return snapshot
     expected = {"state": "APPLIED_STOPPED", "target": request["target"],
                 "baseline": request["baseline"]}

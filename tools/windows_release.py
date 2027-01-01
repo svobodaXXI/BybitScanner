@@ -126,8 +126,8 @@ def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
             raise ReleaseBlocked("PREPARED_BASELINE_CHANGED")
         # No STOP/START in this route. Prove stopped before importing objects.
         stop = shutdown_factory(root, env)
-        stopped_proof(stop, root, env)
         prepared.before_import()
+        stopped_proof(stop, root, env)
         git("fetch", "--no-tags", "--no-prune", "--no-prune-tags",
             "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
             "--refmap=", str(prepared.repository), prepared.ref)
@@ -170,9 +170,10 @@ def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
         if not (result.ok and result.runtime_stopped):
             raise ReleaseBlocked("SAFE_STOP_UNPROVEN_NO_RETRY")
     unchanged()
-    stopped_proof(stop, root, env)
     if prepared is not None:
         prepared.before_merge()
+        unchanged()
+    stopped_proof(stop, root, env)
     # Do not overwrite ignored local config or ignored runtime artifacts.
     git("merge", "--ff-only", "--no-overwrite-ignore", "--no-edit", target)
     if current() != target:

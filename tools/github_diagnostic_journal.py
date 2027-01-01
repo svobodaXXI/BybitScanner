@@ -309,7 +309,7 @@ class DiagnosticJournal:
             if request["operation"] == protocol.APPLY_OPERATION:
                 if state.get("apply_block") != _digest(wire):
                     raise ValueError("application reservation changed")
-                if data["snapshot"]["state"] == "APPLIED_STOPPED":
+                if data["snapshot"]["state"] in ("APPLIED_STOPPED", "REFUSED_NO_MUTATION"):
                     del state["apply_block"]
             self._save_state(state)
         return reply

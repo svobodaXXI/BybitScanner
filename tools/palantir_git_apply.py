@@ -16,7 +16,7 @@ import unicodedata
 from tools import palantir_git_prepare as prepare
 from tools.palantir_git_inventory import bounded_run
 from tools.palantir_storage_guard import volume_identity, storage_verified
-from tools.windows_lifecycle import lifecycle_lock
+from tools.windows_lifecycle import lifecycle_lock, LifecycleBusy
 from tools.windows_release import execute, ReleaseBlocked, ORIGINS, SHA, STABLE
 
 
@@ -156,6 +156,7 @@ class PreparedRelease:
         self.repository = service / "repository.git"
         self.target, self.baseline = target, baseline
         self.binding, self.min_free_bytes, self.guard = binding, min_free_bytes, guard
+        self.mutation_started = False
         executable = shutil.which("git")
         if not executable:
             raise ReleaseBlocked("GIT_UNAVAILABLE")
@@ -173,6 +174,7 @@ class PreparedRelease:
                        "-c", "core.hooksPath=/dev/null", "-c", "core.protectNTFS=true",
                        "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
                        "-c", "fetch.fsckObjects=true", "-c", "fetch.writeCommitGraph=false",
+                       "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1",
                        "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                        "-c", "submodule.recurse=false", "-c", "merge.autoStash=false"]
         self._owner_config()
@@ -181,9 +183,14 @@ class PreparedRelease:
         self.previous, _ = _manifest(self.git(self.repository, "ls-tree", "-r", "-l", "-z", baseline))
         self.next, self.expanded = _manifest(self.git(self.repository, "ls-tree", "-r", "-l", "-z", target))
         # Case-only renames and directory/file transitions are unsupported.
-        old_alias = {unicodedata.normalize("NFC", k).casefold(): k for k in self.previous}
-        if any(old_alias.get(unicodedata.normalize("NFC", k).casefold(), k) != k for k in self.next):
+        def prefixes(paths):
+            return {"/".join(name.split("/")[:i]) for name in paths
+                    for i in range(1, len(name.split("/")) + 1)}
+        old_alias = {unicodedata.normalize("NFC", k).casefold(): k for k in prefixes(self.previous)}
+        if any(old_alias.get(unicodedata.normalize("NFC", k).casefold(), k) != k
+               for k in prefixes(self.next)):
             raise ReleaseBlocked("CASE_RENAME_UNSUPPORTED")
+        self.tracked_directories = prefixes(self.previous) - self.previous.keys()
         self.changed = {p for p in self.previous.keys() | self.next.keys()
                         if self.previous.get(p) != self.next.get(p)}
         self.metadata = self._metadata()
@@ -204,6 +211,10 @@ class PreparedRelease:
         # forward runtime startup or arbitrary environment to this executor.
         if args[:6] != ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(self.root)]:
             raise ReleaseBlocked("UNEXPECTED_RELEASE_COMMAND")
+        if args[6] in ("fetch", "merge"):
+            if not self.guard():
+                raise ReleaseBlocked("APPLICATION_AUTHORITY_STALE")
+            self.mutation_started = True
         result = self._run(self.prefix + ["-C", str(self.root), *args[6:]], kwargs["timeout"])
         return subprocess.CompletedProcess(args, result.returncode, result.stdout.decode("utf-8", "strict"), "")
 
@@ -304,6 +315,8 @@ class PreparedRelease:
                     break
                 if os.path.lexists(parent):
                     _plain(parent, directory=True)
+                    if parent.relative_to(self.root).as_posix() not in self.tracked_directories:
+                        raise ReleaseBlocked("LOCAL_DIRECTORY_COLLISION_PRESERVED")
             if os.path.lexists(path):
                 if name not in self.previous:
                     raise ReleaseBlocked("LOCAL_COLLISION_PRESERVED")
@@ -330,6 +343,7 @@ class PreparedRelease:
 def apply_revision(request, *, root, binding, min_free_bytes, guard, env,
                    shutdown_factory=None, stopped_proof=None):
     """No entry point from CLI. Default production path is Windows-only."""
+    plan = None
     try:
         if os.name != "nt":
             raise ReleaseBlocked("WINDOWS_REQUIRED")
@@ -350,6 +364,12 @@ def apply_revision(request, *, root, binding, min_free_bytes, guard, env,
                 if receipt != "LOCAL_RELEASE=INSTALLED_STOPPED " + plan.target:
                     raise ReleaseBlocked("APPLICATION_RESULT_UNPROVEN")
         return {"state": "APPLIED_STOPPED", "target": request["target"], "baseline": request["baseline"]}
+    except (ReleaseBlocked, LifecycleBusy, OSError):
+        # A proven pre-import refusal is not an uncertain partial checkout.
+        # A new owner-signed ID is still required; no retry of this request.
+        if plan is None or not plan.mutation_started:
+            return {"state": "REFUSED_NO_MUTATION"}
+        return {"state": "UNPROVEN"}
     except Exception:
         # Journal's durable application reservation remains blocked on every
         # uncertain outcome, including a partial checkout or lost receipt.

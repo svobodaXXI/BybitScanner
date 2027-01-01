@@ -29,7 +29,7 @@ class PreparedApplicationTests(unittest.TestCase):
         git(source, "config", "user.name", "Fixture")
         git(source, "config", "user.email", "fixture@example.invalid")
         (source / "file.txt").write_text("baseline\n")
-        (source / ".gitignore").write_text("local.txt\nprivate.txt\n")
+        (source / ".gitignore").write_text("local.txt\nprivate.txt\nnewdir/\n")
         git(source, "add", ".")
         git(source, "commit", "-m", "baseline")
         self.baseline = git(source, "rev-parse", "HEAD").decode()
@@ -50,7 +50,9 @@ class PreparedApplicationTests(unittest.TestCase):
         (self.owner / ".git/FETCH_HEAD").write_text("prior fetch evidence\n")
         (source / "file.txt").write_text("target\n")
         (source / "local.txt").write_text("target new file\n")
-        git(source, "add", "-f", "local.txt", "file.txt")
+        (source / "newdir").mkdir()
+        (source / "newdir/generated.txt").write_text("new target content")
+        git(source, "add", "-f", "local.txt", "file.txt", "newdir/generated.txt")
         git(source, "commit", "-m", "target")
         self.target = git(source, "rev-parse", "HEAD").decode()
         self.service = self.root / "service"
@@ -115,6 +117,15 @@ class PreparedApplicationTests(unittest.TestCase):
         self.assertEqual(self.witness(), before)
         self.assertEqual(git(self.owner, "rev-parse", "HEAD").decode(), self.baseline)
 
+    def test_existing_ignored_directory_refused_even_without_leaf_collision(self):
+        directory = self.owner / "newdir"
+        directory.mkdir()
+        (directory / "draft.txt").write_text("unrelated project")
+        with self.assertRaisesRegex(ReleaseBlocked, "DIRECTORY_COLLISION"):
+            self.plan()
+        self.assertEqual((directory / "draft.txt").read_text(), "unrelated project")
+        self.assertFalse((directory / "generated.txt").exists())
+
     def test_dirty_and_hidden_index_changes_refuse(self):
         (self.owner / "file.txt").write_text("owner edit")
         with self.assertRaisesRegex(ReleaseBlocked, "DIRTY"):
@@ -166,15 +177,41 @@ class PreparedApplicationTests(unittest.TestCase):
     def test_application_refuses_lifecycle_and_service_contention(self):
         binding = dict(self.binding, service_root=str(self.service))
         req = dict(target=self.target, baseline=self.baseline)
-        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "appdata")}):
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "appdata")}), patch.object(apply, "PreparedRelease") as plan:
             with apply.lifecycle_lock(self.owner):
                 self.assertEqual(apply.apply_revision(req, root=self.owner, binding=binding,
-                    min_free_bytes=0, guard=self.guard, env={}), {"state": "UNPROVEN"})
+                    min_free_bytes=0, guard=self.guard, env={}), {"state": "REFUSED_NO_MUTATION"})
             with prepare.locked_service(service_root=self.service, expected_guid="test",
                                         max_bytes=1024, backing_image="test"):
                 self.assertEqual(apply.apply_revision(req, root=self.owner, binding=binding,
-                    min_free_bytes=0, guard=self.guard, env={}), {"state": "UNPROVEN"})
+                    min_free_bytes=0, guard=self.guard, env={}), {"state": "REFUSED_NO_MUTATION"})
+            plan.assert_not_called()
         self.assertEqual(git(self.owner, "rev-parse", "HEAD").decode(), self.baseline)
+
+    @unittest.skipUnless(os.name == "nt", "Windows native shared locks")
+    def test_application_wrapper_holds_native_locks_and_never_starts(self):
+        binding = dict(self.binding, service_root=str(self.service))
+        req = dict(target=self.target, baseline=self.baseline)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "appdata")}):
+            result = apply.apply_revision(req, root=self.owner, binding=binding,
+                min_free_bytes=0, guard=self.guard, env={},
+                shutdown_factory=lambda *_: self.stop, stopped_proof=lambda *_: None)
+        self.assertEqual(result, dict(state="APPLIED_STOPPED", **req))
+        self.stop.run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows native shared locks")
+    def test_runtime_proof_lost_after_import_is_uncertain_not_retryable(self):
+        binding = dict(self.binding, service_root=str(self.service))
+        req = dict(target=self.target, baseline=self.baseline)
+        proof = Mock(side_effect=[None, ReleaseBlocked("RUNTIME_STOPPED_UNPROVEN")])
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "appdata")}):
+            result = apply.apply_revision(req, root=self.owner, binding=binding,
+                min_free_bytes=0, guard=self.guard, env={},
+                shutdown_factory=lambda *_: self.stop, stopped_proof=proof)
+        self.assertEqual(result, {"state": "UNPROVEN"})
+        self.assertEqual(git(self.owner, "rev-parse", "HEAD").decode(), self.baseline)
+        git(self.owner, "cat-file", "-e", self.target)
+        self.stop.run.assert_not_called()
 
     def test_interrupted_merge_is_not_retried_or_rolled_back(self):
         plan = self.plan()
