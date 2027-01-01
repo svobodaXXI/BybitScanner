@@ -6,7 +6,7 @@ import socket
 import sqlite3
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from unittest.mock import Mock, patch
 
 from terminal.domain.models import TradingAccountId, Symbol
@@ -154,12 +154,12 @@ class OfflineStopTests(unittest.TestCase):
                 self.fail("created database")
         self.assertFalse(missing.exists())
         wrong = self.root / "old.sqlite"
-        with sqlite3.connect(wrong) as con:
+        with closing(sqlite3.connect(wrong)) as con:
             con.execute("PRAGMA user_version=1")
         with self.assertRaises(offline.OfflineStopBlocked):
             with offline.existing_store(wrong):
                 self.fail("opened incompatible schema")
-        with sqlite3.connect(wrong) as con:
+        with closing(sqlite3.connect(wrong)) as con:
             self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 1)
 
 
