@@ -296,3 +296,71 @@ def test_bounded_git_output():
         run(f"import sys; sys.stdout.buffer.write(b'x'*{MAX_OUTPUT + 1})")
     with pytest.raises(subprocess.TimeoutExpired):
         run("import time; time.sleep(30)", timeout=0.5)
+
+
+def test_bounded_inherited_stdout():
+    import os
+    import sys
+    import time
+    import subprocess
+    import pytest
+    from tools.palantir_git_inventory import bounded_run
+
+    for delay in (30, 0):
+        code = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(5)']); "
+            f"time.sleep({delay})"
+        )
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            bounded_run(
+                [sys.executable, "-c", code],
+                env=os.environ.copy(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1,
+                check=False,
+            )
+        assert time.monotonic() - started < 3
+
+
+def test_bounded_process_tree(tmp_path):
+    import os
+    import sys
+    import time
+    import subprocess
+    import pytest
+    from tools.palantir_git_inventory import bounded_run
+
+    for delay in (30, 0):
+        started = tmp_path / f"started-{delay}"
+        survived = tmp_path / f"survived-{delay}"
+        child = (
+            "import time; from pathlib import Path; "
+            f"Path({str(started)!r}).touch(); "
+            "time.sleep(4); "
+            f"Path({str(survived)!r}).touch()"
+        )
+        parent = (
+            "import subprocess, sys, time; from pathlib import Path; "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+            f"p = Path({str(started)!r}); "
+            "exec('while not p.exists(): time.sleep(0.01)'); "
+            f"time.sleep({delay})"
+        )
+        before = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            bounded_run(
+                [sys.executable, "-c", parent],
+                env=os.environ.copy(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=2,
+                check=False,
+            )
+        assert started.exists(), "CHILD_START_UNPROVEN"
+        assert time.monotonic() - before < 3, "DEADLINE_VIOLATED"
+        time.sleep(4.5)
+        assert not survived.exists(), "DESCENDANT_SURVIVED"

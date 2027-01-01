@@ -2,7 +2,9 @@
 import os
 from pathlib import Path
 import subprocess
-import threading
+import time
+import sys
+import signal
 
 from tools.windows_release import ORIGINS, SHA
 
@@ -12,45 +14,167 @@ TRACKING = "refs/remotes/origin/stable/adfb50b-forward"
 MAX_OUTPUT = 4 * 1024 * 1024
 
 
+
+class _InventoryJob:
+    def __init__(self, kernel32, handle):
+        self.kernel32 = kernel32
+        self.handle = handle
+
+    def close(self):
+        if self.handle:
+            import ctypes
+
+            if not self.kernel32.CloseHandle(self.handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.handle = None
+
+    def terminate(self):
+        import ctypes
+
+        if not self.kernel32.TerminateJobObject(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _bind_inventory_job(process):
+    import ctypes
+    from ctypes import wintypes
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", ctypes.c_ulonglong * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    handle = kernel32.CreateJobObjectW(None, None)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    job = _InventoryJob(kernel32, handle)
+    info = _Extended()
+    info.BasicLimitInformation.LimitFlags = 0x2000
+    process_handle = getattr(process, "_handle", None)
+    if (process_handle is None
+            or not kernel32.SetInformationJobObject(
+                handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+            or not kernel32.AssignProcessToJobObject(handle, int(process_handle))):
+        error = ctypes.get_last_error()
+        job.close()
+        raise ctypes.WinError(error)
+    return job
+
+
+
+def _read_available(stream, limit):
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+        peek.argtypes = (
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        )
+        peek.restype = wintypes.BOOL
+        available = wintypes.DWORD()
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            error = ctypes.get_last_error()
+            if error == 109:
+                return b""
+            raise ctypes.WinError(error)
+        if not available.value:
+            return None
+        return os.read(stream.fileno(), min(limit, available.value))
+    try:
+        return os.read(stream.fileno(), limit)
+    except BlockingIOError:
+        return None
+
+
 def bounded_run(args, *, env, stdin, capture_output, timeout, check):
-    """Bound stdout memory; discard stderr; kill and reap on failure."""
-    with subprocess.Popen(args, env=env, stdin=stdin, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        output = bytearray()
-        errors = []
-
-        def drain():
-            try:
-                while True:
-                    chunk = process.stdout.read(min(65536, MAX_OUTPUT + 1 - len(output)))
-                    if not chunk:
-                        return
-                    output.extend(chunk)
-                    if len(output) > MAX_OUTPUT:
-                        process.kill()
-                        return
-            except OSError as exc:
-                errors.append(exc)
-
-        worker = threading.Thread(target=drain, daemon=True)
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():
-            process.kill()
-            process.wait()
-            worker.join()
+    """Bound stdout and observation time without a blocking reader thread."""
+    deadline = time.monotonic() + timeout
+    job = None
+    windows = os.name == "nt"
+    command = args
+    if windows:
+        command = [
+            sys.executable, "-I", "-S", "-c",
+            "import sys, subprocess; "
+            "token = sys.stdin.buffer.read(1); "
+            "sys.exit(subprocess.call(sys.argv[1:], "
+            "stdin=subprocess.DEVNULL) if token == b'G' else 125)",
+            *args,
+        ]
+    process = subprocess.Popen(
+        command, env=env,
+        stdin=subprocess.PIPE if windows else stdin,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        bufsize=0, start_new_session=not windows,
+    )
+    output = bytearray()
+    try:
+        if windows:
+            job = _bind_inventory_job(process)
+            process.stdin.write(b"G")
+            process.stdin.close()
+        if os.name != "nt":
+            os.set_blocking(process.stdout.fileno(), False)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(args, timeout)
+            chunk = _read_available(
+                process.stdout,
+                min(65536, MAX_OUTPUT + 1 - len(output)),
+            )
+            if chunk is None:
+                time.sleep(min(0.01, remaining))
+                continue
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > MAX_OUTPUT:
+                raise ValueError("Git output unproven")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise subprocess.TimeoutExpired(args, timeout)
-        if errors or len(output) > MAX_OUTPUT:
-            process.kill()
-            process.wait()
-            raise ValueError("Git output unproven")
-        try:
-            code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            raise
+        code = process.wait(timeout=remaining)
         return subprocess.CompletedProcess(args, code, bytes(output), b"")
+    finally:
+        try:
+            if job is not None:
+                try:
+                    job.terminate()
+                finally:
+                    job.close()
+            elif not windows:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=1)
+        finally:
+            if windows:
+                process.stdin.close()
+            process.stdout.close()
 
 
 def read_inventory(root, *, runner=bounded_run):
