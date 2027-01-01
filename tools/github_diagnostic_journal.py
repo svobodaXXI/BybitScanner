@@ -160,7 +160,7 @@ class DiagnosticJournal:
 
     def process(self, wire, *, issuer_public, responder_key, audience, clock, fetch,
                 owner_status=None, paper_activity=None, palantir_box_summary=None,
-                 palantir_pin_status=None, native_entry=None):
+                 palantir_pin_status=None, native_entry=None, sync_inventory=None):
         """Consume before observation; save signed receipt before returning it."""
         bundle_pages = bundle_set = None
         request = protocol._verify("request", wire, issuer_public)
@@ -218,7 +218,7 @@ class DiagnosticJournal:
             owner_status=owner_status, paper_activity=paper_activity,
             palantir_box_summary=palantir_box_summary,
             palantir_pin_status=palantir_pin_status, native_entry=native_entry,
-            bundle_pages=bundle_pages)
+            bundle_pages=bundle_pages, sync_inventory=sync_inventory)
         request = protocol._verify("request", wire, issuer_public)
         if protocol.RECIPIENT_FIELD in request:
             # Recipient-bound requests never produce a plaintext receipt: the
@@ -334,7 +334,7 @@ class DiagnosticJournal:
     def run_once(self, *, enabled, issuer_public, responder_key, audience,
                  clock, fetch, transport, owner_status=None, paper_activity=None,
                  palantir_box_summary=None, palantir_pin_status=None, native_entry=None,
-                 operations=None):
+                 operations=None, sync_inventory=None):
         """Drain pending replies first, then consume at most one new request.
 
         The caller provides the trusted local enable decision and pinned keys.
@@ -372,7 +372,8 @@ class DiagnosticJournal:
                          clock=clock, fetch=fetch, owner_status=owner_status,
                          paper_activity=paper_activity,
                          palantir_box_summary=palantir_box_summary,
-                          palantir_pin_status=palantir_pin_status, native_entry=native_entry)
+                          palantir_pin_status=palantir_pin_status, native_entry=native_entry,
+                         sync_inventory=sync_inventory)
             return {"enabled": True, "observed": 1,
                     "delivered": delivered + self.deliver_pending(**delivery)}
         return {"enabled": True, "observed": 0, "delivered": delivered}
