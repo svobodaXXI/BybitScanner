@@ -152,7 +152,8 @@ class PalantirHpkeEnvelopeTests(unittest.TestCase):
         # Tampering the signed recipient field breaks the signature.
         text = envelope.decode("ascii")
         recipient_pos = text.index('"recipient":"') + len('"recipient":"')
-        forged = (text[:recipient_pos] + "0" + text[recipient_pos + 1:]).encode("ascii")
+        replacement = "0" if text[recipient_pos] != "0" else "1"
+        forged = (text[:recipient_pos] + replacement + text[recipient_pos + 1:]).encode("ascii")
         with self.assertRaises(ValueError):
             hpke.open_response(forged, issuer_public=issuer.public_key(),
                                responder_public=responder.public_key(),
