@@ -54,3 +54,28 @@ def test_requires_recipient_and_pc_audience(participants):
 def test_invalid_summary(change):
     with pytest.raises(ValueError):
         protocol._safe_sync_inventory(dict(SUMMARY, **change))
+
+
+def test_real_git_inventory(tmp_path):
+    import subprocess
+    from tools.palantir_git_inventory import read_inventory, TRACKING
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+
+    git("init")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", "https://github.com/svobodaXXI/BybitScanner.git")
+    head = git("rev-parse", "HEAD").decode().strip()
+    git("update-ref", TRACKING, head)
+    (tmp_path / "owner.txt").write_text("preserve")
+    before = git("status", "--porcelain=v1", "-z")
+    result = read_inventory(tmp_path)
+    assert result == {"state": "OBSERVED", "head": head, "stable": head,
+                      "tracked_dirty": 0, "untracked": 1, "worktrees": 1,
+                      "stashes": 0, "truncated": True}
+    assert git("status", "--porcelain=v1", "-z") == before
+    assert (tmp_path / "owner.txt").read_text() == "preserve"
+    git("remote", "set-url", "origin", "https://example.invalid/foreign")
+    assert read_inventory(tmp_path) == {"state": "UNPROVEN"}
