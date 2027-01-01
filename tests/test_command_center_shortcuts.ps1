@@ -6,18 +6,28 @@ function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 try {
-    $repo = Join-Path $root 'repo'
+    $repo = Join-Path $root 'BybitScanner-Paper-Release'
+    $editor = Join-Path $root 'BybitScanner'
     $desktop = Join-Path $root 'desktop'
     $env:LOCALAPPDATA = Join-Path $root 'appdata'
     $managerRoot = Join-Path $env:LOCALAPPDATA 'BybitScanner\VPSManager'
-    foreach ($directory in @($repo, $desktop, $managerRoot)) {
+    foreach ($directory in @($repo, $editor, $desktop, $managerRoot)) {
         New-Item -ItemType Directory -Path $directory | Out-Null
     }
     $sync = Join-Path (Split-Path $PSScriptRoot -Parent) 'tools\sync_owner_shortcuts.ps1'
     $manager = Join-Path $managerRoot 'BybitScanner-VPS-Manager.exe'
     New-Item -ItemType File -Path $manager | Out-Null
-    foreach ($name in @('start_scanner.bat', 'start_robot_runtime.bat', 'stop_robot_runtime.bat')) {
-        New-Item -ItemType File -Path (Join-Path $repo $name) | Out-Null
+    $versionRoot = Join-Path $managerRoot ('release-' + ('f' * 40))
+    New-Item -ItemType Directory -Path $versionRoot | Out-Null
+    $legacyExe = Join-Path $versionRoot 'BybitScanner-VPS-Manager.exe'
+    New-Item -ItemType File -Path $legacyExe | Out-Null
+    $binding = Join-Path $managerRoot 'paper-runtime-root.txt'
+    foreach ($checkout in @($repo, $editor)) {
+        New-Item -ItemType Directory -Path (Join-Path $checkout '.git') | Out-Null
+        foreach ($name in @('start_scanner.bat', 'start_robot_runtime.bat', 'stop_robot_runtime.bat',
+                             'command_center_runtime.bat', 'windows_release.bat')) {
+            New-Item -ItemType File -Path (Join-Path $checkout $name) | Out-Null
+        }
     }
     function Decode([string]$Encoded) {
         [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded))
@@ -46,7 +56,7 @@ try {
     Write-Link $robot (Join-Path $repo 'start_robot_runtime.bat') 'ALL' $repo
     Write-Link $stop (Join-Path $repo 'stop_robot_runtime.bat') '' $repo
     Write-Link $scanner (Join-Path $repo 'start_scanner.bat') '' $repo
-    Write-Link $oldManager $manager '' $managerRoot
+    Write-Link $oldManager $legacyExe '' $versionRoot
     $icon = (Read-TestLink $robot).IconLocation
 
     & $sync -RepoRoot $repo -DesktopDirectory $desktop
@@ -64,7 +74,47 @@ try {
     Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $before) 'robot changed on refusal'
     Assert (Test-Path -LiteralPath $stop) 'stop retired on refusal'
     Assert (Test-Path -LiteralPath $oldManager) 'foreign shortcut retired'
-    Write-Link $oldManager $manager '' $managerRoot
+    Write-Link $oldManager $legacyExe '' $versionRoot
+
+    # A split checkout must not be silently retargeted, in either mode.
+    foreach ($cutover in @($false, $true)) {
+        $refused = $false
+        try { & $sync -RepoRoot $editor -DesktopDirectory $desktop -CommandCenter:$cutover }
+        catch { $refused = $_.Exception.Message -like '*PAPER_OWNER_ROOT_MISMATCH*' -or
+                           $_.Exception.Message -like '*UNEXPECTED_ROBOT_SHORTCUT*' }
+        Assert $refused 'wrong checkout accepted'
+        Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $before) 'wrong checkout rewrote robot'
+        Assert (-not (Test-Path -LiteralPath $binding)) 'wrong checkout bound'
+    }
+    # Exact filename outside a direct release-<SHA> directory is insufficient.
+    $wrongDir = Join-Path $managerRoot 'release-not-a-sha'
+    New-Item -ItemType Directory -Path $wrongDir | Out-Null
+    $wrongExe = Join-Path $wrongDir 'BybitScanner-VPS-Manager.exe'
+    New-Item -ItemType File -Path $wrongExe | Out-Null
+    foreach ($wrong in @(
+        @{Target=$wrongExe; Workdir=$wrongDir; Arguments=''},
+        @{Target=$legacyExe; Workdir=$managerRoot; Arguments=''},
+        @{Target=$legacyExe; Workdir=$versionRoot; Arguments='--operation start'}
+    )) {
+        Write-Link $oldManager $wrong.Target $wrong.Arguments $wrong.Workdir
+        $refused = $false
+        try { & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter }
+        catch { $refused = $_.Exception.Message -like '*UNEXPECTED_MANAGER_SHORTCUT*' }
+        Assert $refused 'invalid versioned manager accepted'
+        Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $before) 'robot changed on refusal'
+        Assert (-not (Test-Path -LiteralPath $binding)) 'invalid manager bound'
+    }
+    Write-Link $oldManager $legacyExe '' $versionRoot
+    # The old PAPER release must be upgraded separately before cutover.
+    Remove-Item -LiteralPath (Join-Path $repo 'windows_release.bat')
+    $refused = $false
+    try { & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter }
+    catch { $refused = $_.Exception.Message -like '*PC_PAPER_RELEASE_INCOMPATIBLE*' }
+    Assert $refused 'incompatible trading release accepted'
+    Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $before) 'incompatible release rewrote robot'
+    Assert (-not (Test-Path -LiteralPath $binding)) 'incompatible release bound'
+    New-Item -ItemType File -Path (Join-Path $repo 'windows_release.bat') | Out-Null
+    $scannerHash = (Get-FileHash -LiteralPath $scanner).Hash
 
     $result = & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter
     Assert ($result -contains 'OWNER SHORTCUTS = COMMAND_CENTER') 'migration receipt missing'
@@ -73,6 +123,8 @@ try {
     Assert ($link.Arguments -eq '') 'runtime arguments leaked'
     Assert ($link.WorkingDirectory -eq $managerRoot) 'wrong workdir'
     Assert ($link.IconLocation -eq $icon) 'icon changed'
+    Assert ([IO.File]::ReadAllText($binding) -eq $repo) 'wrong PAPER binding'
+    Assert (Test-Path -LiteralPath $legacyExe) 'legacy installed EXE removed'
     Assert (-not (Test-Path -LiteralPath $stop)) 'obsolete stop still present'
     Assert (-not (Test-Path -LiteralPath $oldManager)) 'duplicate manager still present'
     $backup = @((Get-ChildItem -LiteralPath (Join-Path $managerRoot 'shortcut-backups') -Directory))
@@ -81,11 +133,29 @@ try {
         Assert (Test-Path -LiteralPath (Join-Path $backup[0].FullName ([IO.Path]::GetFileName($path)))) 'backup link missing'
     }
     $migratedHash = (Get-FileHash -LiteralPath $robot).Hash
-    & $sync -RepoRoot $repo -DesktopDirectory $desktop
+    Assert ((Read-TestLink (Join-Path $backup[0].FullName ([IO.Path]::GetFileName($oldManager)))).TargetPath -eq $legacyExe) 'versioned manager backup changed'
+    & $sync -RepoRoot $editor -DesktopDirectory $desktop
     & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter
     Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $migratedHash) 'migration was reverted or rewritten'
     Assert ((Read-TestLink $scanner).TargetPath -eq (Join-Path $repo 'start_scanner.bat')) 'scanner target changed'
     Assert (@(Get-ChildItem -LiteralPath (Join-Path $managerRoot 'shortcut-backups') -Directory).Count -eq 1) 'migration was repeated'
+
+    Assert ((Get-FileHash -LiteralPath $scanner).Hash -eq $scannerHash) 'scanner rewritten'
+    # Existing successful old cutover can recover binding from its start/stop
+    # backup only; an editor checkout may not claim it.
+    Remove-Item -LiteralPath $binding
+    $refused = $false
+    try { & $sync -RepoRoot $editor -DesktopDirectory $desktop }
+    catch { $refused = $_.Exception.Message -like '*PC_PAPER_OWNER_UNBOUND*' }
+    Assert $refused 'ordinary sync invented binding'
+    $refused = $false
+    try { & $sync -RepoRoot $editor -DesktopDirectory $desktop -CommandCenter }
+    catch { $refused = $_.Exception.Message -like '*PC_PAPER_OWNER_UNPROVEN*' }
+    Assert $refused 'old cutover bound wrong checkout'
+    & $sync -RepoRoot $repo -DesktopDirectory $desktop -CommandCenter
+    Assert ([IO.File]::ReadAllText($binding) -eq $repo) 'old cutover binding recovery failed'
+    Assert ((Get-FileHash -LiteralPath $robot).Hash -eq $migratedHash) 'repair rewrote robot'
+    Assert ((Get-FileHash -LiteralPath $scanner).Hash -eq $scannerHash) 'repair rewrote scanner'
 
     Remove-Item -LiteralPath $manager
     $refused = $false

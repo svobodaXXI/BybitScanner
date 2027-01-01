@@ -28,6 +28,7 @@ $stopShortcut = Decode-Utf8Base64 '0J7RgdGC0LDQvdC+0LLQuNGC0Ywg0YDQvtCx0L7RgtCwL
 $managerShortcut = 'BybitScanner VPS Manager.lnk'
 $managerRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'BybitScanner\VPSManager'))
 $managerExe = Join-Path $managerRoot 'BybitScanner-VPS-Manager.exe'
+$bindingPath = Join-Path $managerRoot 'paper-runtime-root.txt'
 $robotPath = Join-Path $desktop $robotShortcut
 $stopPath = Join-Path $desktop $stopShortcut
 $managerPath = Join-Path $desktop $managerShortcut
@@ -61,9 +62,82 @@ function Save-Link($Link, [string]$Path) {
     Copy-Item -LiteralPath $Link.FullName -Destination $Path -Force
 }
 
-function Assert-ManagerLink($Link) {
-    if (-not (Same-Path $Link.TargetPath $managerExe) -or $Link.Arguments -ne '') {
+function Assert-ManagerLink($Link, [switch]$AllowLegacyVersion) {
+    if (-not $Link.TargetPath) { throw 'UNEXPECTED_MANAGER_SHORTCUT_TARGET_OR_ARGUMENTS' }
+    $target = [IO.Path]::GetFullPath($Link.TargetPath)
+    $parent = [IO.Path]::GetDirectoryName($target)
+    $canonical = Same-Path $target $managerExe
+    $legacy = ($AllowLegacyVersion -and
+        (Same-Path ([IO.Path]::GetDirectoryName($parent)) $managerRoot) -and
+        ([IO.Path]::GetFileName($parent) -match '^release-[0-9a-f]{40}$') -and
+        ([IO.Path]::GetFileName($target) -eq [IO.Path]::GetFileName($managerExe)))
+    if ((-not $canonical -and -not $legacy) -or $Link.Arguments -ne '' -or
+        -not (Same-Path $Link.WorkingDirectory $parent) -or
+        -not (Test-Path -LiteralPath $target -PathType Leaf) -or
+        ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'UNEXPECTED_MANAGER_SHORTCUT_TARGET_OR_ARGUMENTS'
+    }
+}
+
+function Assert-PaperRoot([string]$Root) {
+    # GUI launch uses cmd.exe; do not allow paths that can be expanded as shell syntax.
+    if (-not [IO.Path]::IsPathRooted($Root) -or $Root -notmatch '^[A-Za-z]:\\' -or
+        $Root -match '[\x00-\x1f"%&|<>^()!]' -or
+        -not [string]::Equals($Root, [IO.Path]::GetFullPath($Root), [StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath $Root -PathType Container) -or
+        ((Get-Item -LiteralPath $Root).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        -not (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
+        throw 'PC_PAPER_OWNER_UNPROVEN'
+    }
+    foreach ($name in @('start_robot_runtime.bat', 'stop_robot_runtime.bat',
+                         'command_center_runtime.bat', 'windows_release.bat')) {
+        $path = Join-Path $Root $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+            ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'PC_PAPER_RELEASE_INCOMPATIBLE'
+        }
+    }
+}
+
+function Assert-LegacyPaperLinks($Start, $Stop, [string]$Root) {
+    if (-not (Same-Path $Start.TargetPath (Join-Path $Root 'start_robot_runtime.bat')) -or
+        -not (Same-Path $Start.WorkingDirectory $Root) -or $Start.Arguments -notin @('', 'ALL')) {
+        throw 'UNEXPECTED_ROBOT_SHORTCUT_TARGET_OR_ARGUMENTS'
+    }
+    if (-not (Same-Path $Stop.TargetPath (Join-Path $Root 'stop_robot_runtime.bat')) -or
+        -not (Same-Path $Stop.WorkingDirectory $Root) -or $Stop.Arguments -ne '') {
+        throw 'UNEXPECTED_STOP_SHORTCUT_TARGET_OR_ARGUMENTS'
+    }
+}
+
+function Read-PaperBinding {
+    if (-not (Test-Path -LiteralPath $bindingPath)) { return $null }
+    $item = Get-Item -LiteralPath $bindingPath
+    if ($item.PSIsContainer -or $item.Length -gt 4096 -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'PC_PAPER_OWNER_UNPROVEN'
+    }
+    $value = [IO.File]::ReadAllText($bindingPath, [Text.UTF8Encoding]::new($false, $true))
+    Assert-PaperRoot $value
+    return $value
+}
+
+function Save-PaperBinding([string]$Root) {
+    $existing = Read-PaperBinding
+    if ($existing) {
+        if (-not (Same-Path $existing $Root)) { throw 'PC_PAPER_OWNER_BINDING_CONFLICT' }
+        return
+    }
+    # Publish once, without overwriting an existing binding, in the same
+    # installation directory used by canonical AND versioned Manager builds.
+    $stage = $bindingPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($stage, $Root, [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($stage, $bindingPath)
+    }
+    finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
     }
 }
 
@@ -80,30 +154,55 @@ if ($CommandCenter -or $migrated) {
     }
     if ($migrated) {
         Assert-ManagerLink $robotLink
-        if (-not (Same-Path $robotLink.WorkingDirectory $managerRoot)) {
-            throw 'UNEXPECTED_COMMAND_CENTER_WORKDIR'
-        }
         if ((Test-Path -LiteralPath $stopPath) -or (Test-Path -LiteralPath $managerPath)) {
             throw 'COMMAND_CENTER_MIGRATION_INCOMPLETE'
         }
-        if ($CommandCenter) {
-            'OWNER SHORTCUTS = COMMAND_CENTER'
-            return
+        $existing = Read-PaperBinding
+        if (-not $existing) {
+            # An earlier Manager-only cutover did not save its root. Require
+            # explicit repair and the original backed-up start AND stop links,
+            # not a scanner link that might have been pointed elsewhere.
+            if (-not $CommandCenter -or -not $PSBoundParameters.ContainsKey('RepoRoot')) {
+                throw 'PC_PAPER_OWNER_UNBOUND'
+            }
+            $backupRoot = Join-Path $managerRoot 'shortcut-backups'
+            $proven = $false
+            if (Test-Path -LiteralPath $backupRoot -PathType Container) {
+                foreach ($dir in (Get-ChildItem -LiteralPath $backupRoot -Directory)) {
+                    $savedStart = Join-Path $dir.FullName $robotShortcut
+                    $savedStop = Join-Path $dir.FullName $stopShortcut
+                    if ((Test-Path -LiteralPath $savedStart -PathType Leaf) -and
+                        (Test-Path -LiteralPath $savedStop -PathType Leaf)) {
+                        try {
+                            Assert-LegacyPaperLinks (Read-Link $savedStart) (Read-Link $savedStop) $repo
+                            $proven = $true
+                        } catch { continue }
+                    }
+                }
+            }
+            if (-not $proven) { throw 'PC_PAPER_OWNER_UNPROVEN' }
+            Assert-PaperRoot $repo
+            Save-PaperBinding $repo
         }
+        elseif ($CommandCenter -and -not (Same-Path $existing $repo)) {
+            throw 'PC_PAPER_OWNER_BINDING_CONFLICT'
+        }
+        'OWNER SHORTCUTS = COMMAND_CENTER'
+        return
     }
     else {
         # Only the explicitly requested cutover can archive the old shortcuts.
         # Validate all three links before touching any of them.
-        if (-not (Same-Path $robotLink.TargetPath (Join-Path $repo 'start_robot_runtime.bat')) -or
-            $robotLink.Arguments -notin @('', 'ALL')) {
-            throw 'UNEXPECTED_ROBOT_SHORTCUT_TARGET_OR_ARGUMENTS'
+        if (-not $PSBoundParameters.ContainsKey('RepoRoot')) {
+            throw 'PC_PAPER_OWNER_ROOT_REQUIRED'
         }
-        $stopLink = Read-Link $stopPath
-        if (-not (Same-Path $stopLink.TargetPath (Join-Path $repo 'stop_robot_runtime.bat')) -or
-            $stopLink.Arguments -ne '') {
-            throw 'UNEXPECTED_STOP_SHORTCUT_TARGET_OR_ARGUMENTS'
+        Assert-LegacyPaperLinks $robotLink (Read-Link $stopPath) $repo
+        Assert-ManagerLink (Read-Link $managerPath) -AllowLegacyVersion
+        Assert-PaperRoot $repo
+        $existing = Read-PaperBinding
+        if ($existing -and -not (Same-Path $existing $repo)) {
+            throw 'PC_PAPER_OWNER_BINDING_CONFLICT'
         }
-        Assert-ManagerLink (Read-Link $managerPath)
 
         # Preserve the old icon even when Windows used the BAT file association.
         $icon = $robotLink.IconLocation
@@ -139,6 +238,7 @@ if ($CommandCenter -or $migrated) {
             foreach ($oldPath in $retired) {
                 Move-Item -LiteralPath $oldPath -Destination (Join-Path $backup ([IO.Path]::GetFileName($oldPath)))
             }
+            Save-PaperBinding $repo
         }
         catch {
             # No executable is launched. Restore the original links on failure;
@@ -158,12 +258,17 @@ if ($CommandCenter -or $migrated) {
     }
 }
 
+# A routine checkout sync must not steal an already canonical legacy
+# trading shortcut from a separate PAPER checkout.
+if ([IO.Path]::GetFileName($robotLink.TargetPath) -eq 'start_robot_runtime.bat' -and
+    -not (Same-Path $robotLink.TargetPath (Join-Path $repo 'start_robot_runtime.bat'))) {
+    throw 'PC_PAPER_OWNER_ROOT_MISMATCH'
+}
+
 $targets = [ordered]@{}
 $targets.Add('start_scanner.lnk', 'start_scanner.bat')
-if (-not $migrated) {
-    $targets.Add($robotShortcut, 'start_robot_runtime.bat')
-    $targets.Add($stopShortcut, 'stop_robot_runtime.bat')
-}
+$targets.Add($robotShortcut, 'start_robot_runtime.bat')
+$targets.Add($stopShortcut, 'stop_robot_runtime.bat')
 
 # "Zapusk robota" is the owner's normal one-action full PAPER runtime start:
 # pass ALL explicitly so Robot + Scanner semantics never depend on an implicit default.
@@ -212,12 +317,7 @@ foreach ($name in $targets.Keys) {
     }
 }
 
-if ($migrated) {
-    'OWNER SHORTCUTS = COMMAND_CENTER'
-}
-else {
-    'OWNER SHORTCUTS = CANONICAL'
-}
+'OWNER SHORTCUTS = CANONICAL'
 }
 finally {
     Remove-Item -LiteralPath $stageRoot -Recurse -Force
