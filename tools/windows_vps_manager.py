@@ -180,6 +180,9 @@ def local_recent_incidents(root: Path) -> str:
     import json
     from robot_failure_diagnostics import load_recent_robot_incidents
 
+    # Windows temporary and user profile roots can use short-name aliases.
+    # Normalize only the already bound root; descendants must remain unlinked.
+    root = root.resolve(strict=True)
     # These are the existing recorder's default layouts: source defaults and
     # a PAPER_DB file at the bound worktree root. Other machine-local overrides
     # are not inferred from the GUI's different process environment.

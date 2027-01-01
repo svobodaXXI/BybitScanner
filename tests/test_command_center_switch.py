@@ -255,7 +255,7 @@ class LocalIncidentArchiveTests(unittest.TestCase):
             self.assertEqual(snapshot["effective_runtime_config"], "UNPROVEN")
             self.assertEqual(snapshot["assessment"], "UNKNOWN")
             self.assertEqual([x["event"] for x in snapshot["recent_incidents"]],
-                             ["ROBOT_CANDIDATE_FAILURE", "OWNER_SLOW"])
+                             ["ROBOT_CANDIDATE_FAILURE", "OWNER_SLOW"], snapshot["sources"])
             self.assertEqual(snapshot["recent_incidents"][1]["processing_ms"], 205.5)
 
     def test_missing_archive_is_not_a_healthy_empty_log_or_created(self):
