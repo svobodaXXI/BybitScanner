@@ -28,6 +28,7 @@ from tools.palantir_snapshot_readers import (
 )
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
 from tools.palantir_git_inventory import read_inventory
+from tools.windows_paper_owner import local_paper_root
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 
 OPERATION = "palantir_native_entry"
@@ -304,7 +305,7 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
             enabled=True, issuer_public=issuer, responder_key=responder, audience=audience,
             clock=clock, fetch=fetch, transport=GitHubDiagnosticTransport(request=session.request, token=token),
             operations={OPERATION, "palantir_bundle", "palantir_sync_inventory"},
-            sync_inventory=lambda: read_inventory(Path(__file__).resolve().parents[1]),
+            sync_inventory=lambda: read_inventory(local_paper_root(settings)),
             paper_activity=lambda: snapshot(
                 lambda store, now: _paper_activity_snapshot(store, now, build_sha)),
             palantir_box_summary=lambda: snapshot(
