@@ -4779,16 +4779,25 @@ class SQLiteStore:
         if expected_version < 1 or updated_at_ms < 0:
             raise ValueError("invalid Robot runtime revision or timestamp")
         with self._transaction():
-            cursor = self._connection.execute(
-                """UPDATE robot_runtime_state
-                   SET mode=?, recovery_status=?, reason=?, version=version+1, updated_at_ms=?
-                   WHERE trading_account_id=? AND version=? AND updated_at_ms<=?""",
-                (mode, recovery_status, reason, updated_at_ms, trading_account_id.value,
-                 expected_version, updated_at_ms),
+            self._update_robot_runtime_state_locked(
+                trading_account_id, mode=mode, recovery_status=recovery_status,
+                reason=reason, expected_version=expected_version, updated_at_ms=updated_at_ms,
             )
-            if cursor.rowcount != 1:
-                raise ConcurrentUpdate("Robot runtime state changed or timestamp regressed")
         return self.get_robot_runtime_state(trading_account_id)  # type: ignore[return-value]
+
+    def _update_robot_runtime_state_locked(
+        self, trading_account_id: TradingAccountId, *, mode: str, recovery_status: str,
+        reason: str | None, expected_version: int, updated_at_ms: int,
+    ) -> None:
+        cursor = self._connection.execute(
+            """UPDATE robot_runtime_state
+               SET mode=?, recovery_status=?, reason=?, version=version+1, updated_at_ms=?
+               WHERE trading_account_id=? AND version=? AND updated_at_ms<=?""",
+            (mode, recovery_status, reason, updated_at_ms, trading_account_id.value,
+             expected_version, updated_at_ms),
+        )
+        if cursor.rowcount != 1:
+            raise ConcurrentUpdate("Robot runtime state changed or timestamp regressed")
 
     def initialize_robot_autopilot_state(
         self, trading_account_id: TradingAccountId, *, updated_at_ms: int,
@@ -5268,16 +5277,25 @@ class SQLiteStore:
         if expected_version < 1 or updated_at_ms < 0:
             raise ValueError("invalid Scanner runtime revision or timestamp")
         with self._transaction():
-            cursor = self._connection.execute(
-                """UPDATE scanner_runtime_state
-                   SET mode=?, reason=?, version=version+1, updated_at_ms=?
-                   WHERE trading_account_id=? AND version=? AND updated_at_ms<=?""",
-                (mode, reason, updated_at_ms, trading_account_id.value,
-                 expected_version, updated_at_ms),
+            self._update_scanner_runtime_state_locked(
+                trading_account_id, mode=mode, reason=reason,
+                expected_version=expected_version, updated_at_ms=updated_at_ms,
             )
-            if cursor.rowcount != 1:
-                raise ConcurrentUpdate("Scanner runtime state changed or timestamp regressed")
         return self.get_scanner_runtime_state(trading_account_id)  # type: ignore[return-value]
+
+    def _update_scanner_runtime_state_locked(
+        self, trading_account_id: TradingAccountId, *, mode: str, reason: str | None,
+        expected_version: int, updated_at_ms: int,
+    ) -> None:
+        cursor = self._connection.execute(
+            """UPDATE scanner_runtime_state
+               SET mode=?, reason=?, version=version+1, updated_at_ms=?
+               WHERE trading_account_id=? AND version=? AND updated_at_ms<=?""",
+            (mode, reason, updated_at_ms, trading_account_id.value,
+             expected_version, updated_at_ms),
+        )
+        if cursor.rowcount != 1:
+            raise ConcurrentUpdate("Scanner runtime state changed or timestamp regressed")
 
     def _box_ownership_candidate(self, candidate_id: str) -> RobotCandidateRecord:
         candidate = self.get_robot_candidate(candidate_id)
@@ -8366,6 +8384,64 @@ class SQLiteStore:
         self._assert_owner()
         with self._transaction():
             return self._paper_shutdown_blocker_locked(account)
+
+    def recover_offline_paper_stop(
+        self, account: TradingAccountId, *, expected_version: int,
+        expected_updated_at_ms: int, updated_at_ms: int, prove_absent,
+        execute: bool = False,
+    ) -> tuple[RobotRuntimeStateRecord, ScannerRuntimeStateRecord]:
+        """Repair a stale RUNNING/READY or PAUSED epoch after loss of its owner.
+
+        Caller must hold the Windows lifecycle and exclusive listener fences.
+        The existing full PAPER shutdown predicate is evaluated under the same
+        writer reservation as both state transitions. No order, candidate,
+        position or Autopilot write; inert approvals are preserved only when
+        the canonical predicate proves them inert. Never recover REQUIRED.
+        """
+        self._assert_owner()
+        if (account.value != "paper" or type(execute) is not bool
+                or type(expected_version) is not int or expected_version < 1
+                or type(expected_updated_at_ms) is not int or expected_updated_at_ms < 0
+                or type(updated_at_ms) is not int or updated_at_ms <= expected_updated_at_ms):
+            raise ValueError("invalid offline PAPER STOP identity")
+        with self._transaction():
+            robot = self.get_robot_runtime_state(account)
+            scanner = self.get_scanner_runtime_state(account)
+            if (robot is None or robot.mode != "ROBOT_RUNNING"
+                    or robot.recovery_status not in {"READY", "PAUSED"}
+                    or robot.reason is not None
+                    or robot.version != expected_version
+                    or robot.updated_at_ms != expected_updated_at_ms):
+                raise ConcurrentUpdate("offline Robot epoch changed or not recoverable")
+            if (scanner is None or scanner.mode not in SCANNER_MODES
+                    or scanner.version < 1 or updated_at_ms <= scanner.updated_at_ms):
+                raise PersistenceError("offline Scanner state unproven")
+            blocker = self._paper_shutdown_blocker_locked(account)
+            if blocker is not None:
+                raise PersistenceError("offline PAPER STOP blocked: " + blocker)
+            if prove_absent() is not True:
+                raise PersistenceError("offline PAPER owner absence unproven")
+            if not execute:
+                return robot, scanner
+            if scanner.mode != "SCANNER_STOPPED":
+                self._update_scanner_runtime_state_locked(
+                    account, mode="SCANNER_STOPPED", reason=None,
+                    expected_version=scanner.version, updated_at_ms=updated_at_ms,
+                )
+            self._update_robot_runtime_state_locked(
+                account, mode="ROBOT_STOPPED", recovery_status="ROBOT_STOPPED", reason=None,
+                expected_version=robot.version, updated_at_ms=updated_at_ms,
+            )
+            # Roll back both transitions if any proof or final epoch is lost.
+            robot = self.get_robot_runtime_state(account)
+            scanner = self.get_scanner_runtime_state(account)
+            if (robot is None or (robot.mode, robot.recovery_status, robot.version) !=
+                    ("ROBOT_STOPPED", "ROBOT_STOPPED", expected_version + 1)
+                    or scanner is None or scanner.mode != "SCANNER_STOPPED"
+                    or self._paper_shutdown_blocker_locked(account) is not None
+                    or prove_absent() is not True):
+                raise PersistenceError("offline PAPER STOP postcondition unproven")
+            return robot, scanner
 
     def complete_interrupted_robot_stop(
         self, account: TradingAccountId, *, expected_reason: str,
