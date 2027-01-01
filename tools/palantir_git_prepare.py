@@ -36,7 +36,16 @@ def prepare_revision(
         if lock.is_symlink() or lock.is_junction():
             return {"state": "UNPROVEN"}
 
+        if lock.exists():
+            info = lock.lstat()
+            if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                return {"state": "UNPROVEN"}
+
         with lock.open("a+b") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return {"state": "UNPROVEN"}
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             try:
