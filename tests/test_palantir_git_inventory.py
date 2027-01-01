@@ -212,3 +212,35 @@ def test_owner_inventory_uses_bound_root(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "read_inventory", reader)
     assert adapter.read_owner_inventory({"LOCALAPPDATA": str(tmp_path)}) == SUMMARY
     assert calls == [root.resolve()]
+
+
+def test_linked_inventory_identity(tmp_path):
+    import subprocess
+    from tools.palantir_git_inventory import read_inventory, TRACKING
+
+    root = tmp_path / "primary"
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args])
+
+    git("init")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", "https://github.com/svobodaXXI/BybitScanner.git")
+    head = git("rev-parse", "HEAD").decode().strip()
+    git("update-ref", TRACKING, head)
+    linked = tmp_path / "linked"
+    git("worktree", "add", "--detach", str(linked), head)
+    assert read_inventory(linked)["state"] == "OBSERVED"
+
+    def wrong_common(args, **kwargs):
+        result = subprocess.run(args, **kwargs)
+        if "--git-common-dir" in args:
+            return subprocess.CompletedProcess(args, 0,
+                str(tmp_path).encode() + b"\n", b"")
+        return result
+
+    assert read_inventory(linked, runner=wrong_common) == {"state": "UNPROVEN"}
+    assert read_inventory(root, runner=wrong_common) == {"state": "UNPROVEN"}
+    assert read_inventory(tmp_path / "missing") == {"state": "UNPROVEN"}
