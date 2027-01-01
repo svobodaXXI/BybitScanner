@@ -180,3 +180,35 @@ def test_inventory_preserves_owner_data(tmp_path, monkeypatch):
     git("config", "filter.owner.clean", "unexpected-external-command")
     assert read_inventory(root) == {"state": "UNPROVEN"}
     assert protected() == before
+
+
+def test_owner_inventory_binding_failure(monkeypatch):
+    from tools import windows_palantir as adapter
+
+    def forbidden(*args):
+        pytest.fail("unbound repository must not be inspected")
+
+    monkeypatch.setattr(adapter, "read_inventory", forbidden)
+    assert adapter.read_owner_inventory({}) == {"state": "UNPROVEN"}
+
+
+def test_owner_inventory_uses_bound_root(tmp_path, monkeypatch):
+    from tools import windows_palantir as adapter
+
+    root = tmp_path / "owner"
+    root.mkdir()
+    (root / ".git").mkdir()
+    for name in ("start_robot_runtime.bat", "stop_robot_runtime.bat"):
+        (root / name).touch()
+    binding = tmp_path / "BybitScanner" / "VPSManager" / "paper-runtime-root.txt"
+    binding.parent.mkdir(parents=True)
+    binding.write_text(str(root.resolve()), encoding="utf-8")
+    calls = []
+
+    def reader(path):
+        calls.append(path)
+        return SUMMARY
+
+    monkeypatch.setattr(adapter, "read_inventory", reader)
+    assert adapter.read_owner_inventory({"LOCALAPPDATA": str(tmp_path)}) == SUMMARY
+    assert calls == [root.resolve()]
