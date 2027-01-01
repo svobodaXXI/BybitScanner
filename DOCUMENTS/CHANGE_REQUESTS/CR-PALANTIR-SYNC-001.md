@@ -53,3 +53,7 @@ disabled, update_head option); Git fetch prefetch namespace and no-auto-maintena
 Git merge fast-forward-only. Flux source reconciliation separates source revision
 and artifact verification. These are design references, not evidence that our
 implementation has passed the preservation tests.
+
+## Owner-approved trust boundary (2027-01-01)
+
+Read-only inventory is authorized for the trusted local repository only. It is not a sandbox for hostile Git configuration or concurrent adversarial writers. Detected ambiguity returns UNPROVEN; repeated observations are not atomic and cannot exclude ABA changes. Preparation of updates must use a separate isolated repository, not a namespace in the owner's working repository. The prohibition on overwriting or deleting local projects remains in force. This approval grants no merge, installation, runtime or trading authority.
