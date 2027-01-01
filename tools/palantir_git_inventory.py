@@ -148,7 +148,7 @@ def read_inventory(root, *, runner=bounded_run):
         stashes = len(first[2].splitlines())
         if directories != identity() or (head, stable) != (revision("HEAD"), revision(TRACKING)):
             raise ValueError("revision changed")
-        return {"state": "OBSERVED", "head": head, "stable": stable,
+        return {"state": "OBSERVED", "head": head, "stable_cached": stable,
                 "tracked_dirty": len(rows) - untracked, "untracked": untracked,
                 "worktrees": worktrees, "stashes": stashes, "truncated": True}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
