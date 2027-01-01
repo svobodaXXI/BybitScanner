@@ -1,4 +1,4 @@
-"""Repeatable, read-only Windows Palantir task. No runtime or key changes."""
+"""Repeatable Windows Palantir task. No trading/runtime or key changes."""
 import argparse
 import base64
 import ctypes
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
 import time
 import warnings
@@ -19,6 +20,7 @@ from tools import windows_palantir as agent
 
 TASK_NAME = "BybitScanner-Palantir-PC"
 TOKEN_NAME = "github-token.dpapi"
+PREPARE_BINDING_NAME = "prepare.json"
 MAX_FILE = 8192
 NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TOKEN = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
@@ -128,7 +130,11 @@ def load_settings(root, *, private=agent.check_private, decrypt=dpapi,
         if not TOKEN.fullmatch(token):
             raise ValueError("invalid diagnostic credential")
         values["GITHUB_TOKEN"] = token
-    return {"BYBITSCANNER_PALANTIR_" + name: value for name, value in values.items()}
+    settings = {"BYBITSCANNER_PALANTIR_" + name: value for name, value in values.items()}
+    # The canonical PAPER owner binding is a local path, not inherited secrets.
+    if os.environ.get("LOCALAPPDATA"):
+        settings["LOCALAPPDATA"] = os.environ["LOCALAPPDATA"]
+    return settings
 
 
 def provision_token(root, token, *, private=agent.check_private, protect=dpapi):
@@ -145,9 +151,27 @@ def provision_token(root, token, *, private=agent.check_private, protect=dpapi):
     private(path)
 
 
-def poll(root, *, loader=load_settings, runner=agent.run_once):
+def load_prepare_binding(root, *, private=agent.check_private):
+    """Absent, malformed or unprotected opt-in leaves the poller read-only."""
+    path = root / PREPARE_BINDING_NAME
+    if not os.path.lexists(path):
+        return None
+    try:
+        private(root / "journal", True)
+        binding = json.loads(read_private(path, private=private),
+                             object_pairs_hook=agent.protocol._unique_pairs)
+        return agent.validate_prepare_binding(binding)
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeError,
+            subprocess.SubprocessError):
+        return None
+
+
+def poll(root, *, loader=load_settings, runner=agent.run_once,
+         prepare_loader=load_prepare_binding):
     settings = loader(root)
-    result = runner(directory=root / "journal", settings=settings)
+    binding = prepare_loader(root)
+    extra = {} if binding is None else {"prepare_binding": binding}
+    result = runner(directory=root / "journal", settings=settings, **extra)
     if result.get("enabled") is not True:
         raise ValueError("poll not enabled")
     return result

@@ -1,4 +1,4 @@
-"""Owner-started Windows read-only Palantir; no trading/runtime lifecycle commands.
+"""Owner-started Windows Palantir; no trading/runtime lifecycle commands.
 
 Uses the existing GitHub diagnostic transport and signed receipt state machine.
 The dedicated SQLite file is ONLY a durable diagnostic receipt journal, never
@@ -9,7 +9,7 @@ import argparse
 import ctypes
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
 import stat
@@ -28,6 +28,8 @@ from tools.palantir_snapshot_readers import (
 )
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
 from tools.palantir_git_inventory import read_inventory
+from tools.palantir_git_prepare import prepare_revision
+from tools.palantir_storage_guard import VOLUME_GUID, volume_identity
 from tools.windows_paper_owner import local_paper_root
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
 
@@ -279,8 +281,56 @@ def read_owner_inventory(settings):
         return {"state": "UNPROVEN"}
 
 
+def validate_prepare_binding(binding):
+    """Only explicit, trusted local provisioning can make preparation available."""
+    fields = {"version", "enabled", "owner_public", "service_root",
+              "backing_image", "volume_guid", "max_bytes"}
+    if (type(binding) is not dict or set(binding) != fields
+            or type(binding["version"]) is not int or binding["version"] != 1
+            or binding["enabled"] is not True
+            or type(binding["owner_public"]) is not str
+            or not HEX64.fullmatch(binding["owner_public"])
+            or type(binding["volume_guid"]) is not str
+            or not VOLUME_GUID.fullmatch(binding["volume_guid"])
+            or type(binding["max_bytes"]) is not int or binding["max_bytes"] <= 0):
+        raise ValueError("invalid preparation binding")
+    for field in ("service_root", "backing_image"):
+        value = binding[field]
+        if (type(value) is not str or any(ord(char) < 32 for char in value)):
+            raise ValueError("invalid local preparation path")
+        path = PureWindowsPath(value)
+        if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
+                or ".." in path.parts or path == PureWindowsPath(path.anchor)):
+            raise ValueError("invalid local preparation path")
+    if PureWindowsPath(binding["backing_image"]).suffix.casefold() != ".vhd":
+        raise ValueError("fixed VHD required")
+    return dict(binding)
+
+
+def prepare_owner_revision(target, baseline, *, settings, directory, binding):
+    """Called only after independent authorization and durable consumption."""
+    try:
+        owner = local_paper_root(settings)
+        service = Path(binding["service_root"])
+        service_volume = volume_identity(service)
+        if (service_volume == volume_identity(owner)
+                or service_volume == volume_identity(directory)):
+            return {"state": "UNPROVEN"}
+        observation = read_inventory(owner)
+        if (observation.get("state") != "OBSERVED"
+                or baseline not in (observation.get("head"), observation.get("stable_cached"))):
+            return {"state": "UNPROVEN"}
+        return prepare_revision(
+            target, baseline, service_root=service,
+            expected_guid=binding["volume_guid"], max_bytes=binding["max_bytes"],
+            backing_image=binding["backing_image"])
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return {"state": "UNPROVEN"}
+
+
 def run_once(*, directory, settings, clock=lambda: int(time.time()),
-             fetch=fetch_local, session_factory=requests.Session, journal_factory=WindowsJournal):
+             fetch=fetch_local, session_factory=requests.Session, journal_factory=WindowsJournal,
+             prepare_binding=None):
     if settings.get("BYBITSCANNER_PALANTIR_ENABLED") != "1":
         return {"enabled": False, "observed": 0, "delivered": 0}
     def required(name, regex):
@@ -306,13 +356,32 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
             database_identity=database_identity,
             fetch=fetch, clock=clock, reader=reader)
 
+    # No prepare authority is derived from environment settings or from the
+    # diagnostic issuer. The poller may supply a separately private binding.
+    operations = {OPERATION, "palantir_bundle", "palantir_sync_inventory"}
+    prepare_args = {}
+    if prepare_binding is not None:
+        try:
+            binding = validate_prepare_binding(prepare_binding)
+            owner_public = eddsa.import_public_key(bytes.fromhex(binding["owner_public"]))
+            protocol._key(owner_public, False)
+            if owner_public in (issuer, responder.public_key()):
+                raise ValueError("independent prepare key required")
+        except (ValueError, TypeError):
+            pass  # keep observation available, preparation disabled
+        else:
+            operations.add(protocol.PREPARE_OPERATION)
+            prepare_args = dict(prepare_public=owner_public,
+                sync_prepare=lambda target, baseline: prepare_owner_revision(
+                    target, baseline, settings=settings, directory=directory, binding=binding))
+
     journal = journal_factory(directory)
     with session_factory() as session:
         session.trust_env = False
         return journal.run_once(
             enabled=True, issuer_public=issuer, responder_key=responder, audience=audience,
             clock=clock, fetch=fetch, transport=GitHubDiagnosticTransport(request=session.request, token=token),
-            operations={OPERATION, "palantir_bundle", "palantir_sync_inventory"},
+            operations=operations, **prepare_args,
             sync_inventory=lambda: read_owner_inventory(settings),
             paper_activity=lambda: snapshot(
                 lambda store, now: _paper_activity_snapshot(store, now, build_sha)),
@@ -325,7 +394,7 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Windows read-only diagnostic (one shot)")
+    parser = argparse.ArgumentParser(description="Windows Palantir diagnostic (one shot)")
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--initialize", action="store_true")
     args = parser.parse_args()

@@ -148,7 +148,7 @@ def seal_response(*, snapshot, request, request_wire, responder_key,
     if request.get(protocol.RECIPIENT_FIELD) != recipient:
         raise ValueError("recipient does not match authenticated request")
     snapshot = protocol._safe_reply(snapshot, request, observed_at)
-    plaintext = protocol._canonical({"authority": "OBSERVATION_ONLY",
+    plaintext = protocol._canonical({"authority": protocol._receipt_authority(request),
                                      "snapshot": snapshot})
     if len(plaintext) > MAX_PLAINTEXT:
         raise ValueError("plaintext exceeds envelope bound")
@@ -210,6 +210,7 @@ def open_response(wire, *, issuer_public, responder_public, recipient_key,
     verify_envelope(wire, issuer_public=issuer_public,
                     responder_public=responder_public, audience=audience,
                     expected_request_wire=expected_request_wire, now=now)
+    request = protocol._verify("request", expected_request_wire, issuer_public)
     recipient = recipient_key.public_key().export_key(format="raw").hex()
     if envelope["recipient"] != recipient:
         raise ValueError("envelope recipient mismatch")
@@ -224,12 +225,11 @@ def open_response(wire, *, issuer_public, responder_public, recipient_key,
                           object_pairs_hook=protocol._unique_pairs)
         if (type(body) is not dict
                 or set(body) != {"authority", "snapshot"}
-                or body["authority"] != "OBSERVATION_ONLY"
+                or body["authority"] != protocol._receipt_authority(request)
                 or plaintext != protocol._canonical(body)):
             raise ValueError("invalid sealed body")
     except (ValueError, TypeError, RecursionError, UnicodeError):
         raise ValueError("envelope unseal failed") from None
-    request = protocol._verify("request", expected_request_wire, issuer_public)
     return {"observed_at": envelope["observed_at"],
             "snapshot": protocol._safe_reply(body["snapshot"], request,
                                              envelope["observed_at"])}

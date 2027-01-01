@@ -2,7 +2,8 @@
 
 No polling, service, credentials, key loading, runtime commands or default
 network callback. GitHub transport and protected durable reservation are
-separate acceptance gates. No request or response grants mutation authority.
+separate acceptance gates. Observation requests never grant mutation authority. Isolated preparation
+requires an independent owner signature and an explicitly supplied executor.
 """
 from __future__ import annotations
 
@@ -28,6 +29,9 @@ _REQUEST_FIELDS = {"version", "operation", "audience", "request_id", "issued_at"
 # recipient. Absent = legacy V1 request; every existing signed request and
 # response remains valid.
 RECIPIENT_FIELD = "recipient"
+PREPARE_OPERATION = "palantir_sync_prepare"
+PREPARE_AUTHORIZATION = "prepare_authorization"
+PREPARE_FIELDS = {"target", "baseline", PREPARE_AUTHORIZATION}
 OWNER_STATUS_FIELDS = {"owner_request_id", "owner_action", "target_sha"}
 OWNER_ACTIONS = frozenset(("update", "update-take-closed", "update-and-start", "start",
                           "stop", "telegram-recover", "provision-owner-pc",
@@ -106,10 +110,17 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory")
+    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory", PREPARE_OPERATION)
             and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
-    if operation == "palantir_sync_inventory":
+    if operation == PREPARE_OPERATION:
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD} | PREPARE_FIELDS
+        if (any(type(payload.get(k)) is not str or not _OWNER_SHA.fullmatch(payload[k])
+                for k in ("target", "baseline"))
+                or type(payload.get(PREPARE_AUTHORIZATION)) is not str
+                or not _SIGNATURE.fullmatch(payload[PREPARE_AUTHORIZATION])):
+            raise ValueError("invalid preparation authorization")
+    elif operation == "palantir_sync_inventory":
         if RECIPIENT_FIELD not in payload:
             raise ValueError("inventory requires sealed recipient")
         fields = _REQUEST_FIELDS | {RECIPIENT_FIELD}
@@ -150,6 +161,57 @@ def _request(payload: dict, audience: str, now: int) -> None:
             or not 0 <= payload["issued_at"] <= now < payload["expires_at"]
             or not 0 < payload["expires_at"] - payload["issued_at"] <= MAX_AGE):
         raise ValueError("invalid or expired diagnostic request")
+
+
+def _prepare_message(request):
+    return _domain("prepare-authorization", {
+        k: v for k, v in request.items() if k != PREPARE_AUTHORIZATION})
+
+
+def authorize_prepare(payload, *, owner_key, audience, now):
+    """Offline independent signature over the exact request, including recipient and TTL."""
+    _key(owner_key, True)
+    if (type(payload) is not dict or payload.get("operation") != PREPARE_OPERATION
+            or PREPARE_AUTHORIZATION in payload):
+        raise ValueError("invalid preparation request")
+    result = dict(payload, **{PREPARE_AUTHORIZATION: "0" * 128})
+    _request(result, audience, now)
+    result[PREPARE_AUTHORIZATION] = eddsa.new(owner_key, "rfc8032").sign(
+        _prepare_message(result)).hex()
+    return result
+
+
+def _require_prepare_authority(request, *, prepare_public, issuer_public,
+                               responder_public, sync_prepare):
+    if request["operation"] != PREPARE_OPERATION:
+        return
+    if not callable(sync_prepare):
+        raise ValueError("preparation executor unavailable")
+    _key(prepare_public, False)
+    if prepare_public in (issuer_public, responder_public):
+        raise ValueError("independent preparation authority required")
+    try:
+        eddsa.new(prepare_public, "rfc8032").verify(
+            _prepare_message(request), bytes.fromhex(request[PREPARE_AUTHORIZATION]))
+        # Validate recipient before consuming or executing the request.
+        from tools.palantir_hpke_envelope import import_recipient
+        import_recipient(request[RECIPIENT_FIELD])
+    except (ValueError, TypeError):
+        raise ValueError("preparation authorization unproven") from None
+
+
+def _receipt_authority(request):
+    return "PREPARATION_ONLY" if request["operation"] == PREPARE_OPERATION else "OBSERVATION_ONLY"
+
+
+def _safe_prepare_snapshot(snapshot, request):
+    if type(snapshot) is dict and snapshot == {"state": "UNPROVEN"}:
+        return snapshot
+    expected = {"state": "PREPARED", "target": request["target"],
+                "baseline": request["baseline"]}
+    if type(snapshot) is not dict or snapshot != expected:
+        raise ValueError("unproven preparation result")
+    return expected
 
 
 def _safe_owner_snapshot(raw, request):
@@ -528,6 +590,8 @@ def _safe_sync_inventory(raw):
 
 
 def _safe_reply(snapshot, request, observed_at=None):
+    if request["operation"] == PREPARE_OPERATION:
+        return _safe_prepare_snapshot(snapshot, request)
     if request["operation"] == "palantir_sync_inventory":
         return _safe_sync_inventory(snapshot)
     if request["operation"] == "observe":
@@ -556,7 +620,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
                     owner_status=None, paper_activity=None, palantir_box_summary=None,
                     palantir_pin_status=None, native_entry=None,
-                    bundle_pages=None, sync_inventory=None) -> bytes:
+                    bundle_pages=None, sync_inventory=None,
+                    prepare_public=None, sync_prepare=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -573,10 +638,18 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         raise ValueError("request and response keys must differ")
     request = _verify("request", wire, issuer_public)
     _request(request, audience, clock())
+    _require_prepare_authority(request, prepare_public=prepare_public,
+                               issuer_public=issuer_public,
+                               responder_public=responder_key.public_key(),
+                               sync_prepare=sync_prepare)
     digest = hashlib.sha256(wire).hexdigest()
     if reserve(request["request_id"], digest) is not True:
         raise ValueError("request already consumed or reservation unproven")
-    if request["operation"] == "observe":
+    if request["operation"] == PREPARE_OPERATION:
+        _request(request, audience, clock())
+        snapshot = _safe_prepare_snapshot(
+            sync_prepare(request["target"], request["baseline"]), request)
+    elif request["operation"] == "observe":
         snapshot = _safe_snapshot(observe(fetch))
     elif request["operation"] == "paper_activity":
         if paper_activity is None:
@@ -637,7 +710,7 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
     payload = {
         "version": 1, "operation": request["operation"], "audience": audience,
         "request_id": request["request_id"], "request_digest": digest,
-        "observed_at": observed_at, "authority": "OBSERVATION_ONLY",
+        "observed_at": observed_at, "authority": _receipt_authority(request),
         "snapshot": snapshot,
     }
     return _sign("response", payload, responder_key)
@@ -657,7 +730,7 @@ def verify_response(wire: bytes, *, expected_request: bytes, issuer_public: EccK
     data = _verify("response", wire, responder_public)
     if (set(data) != _RESPONSE_FIELDS
             or type(data["version"]) is not int or data["version"] != 1
-            or data["operation"] != request["operation"] or data["authority"] != "OBSERVATION_ONLY"
+            or data["operation"] != request["operation"] or data["authority"] != _receipt_authority(request)
             or data["audience"] != audience or data["request_id"] != request["request_id"]
             or data["request_digest"] != hashlib.sha256(expected_request).hexdigest()
             or type(data["observed_at"]) is not int
