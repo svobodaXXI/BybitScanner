@@ -16,3 +16,40 @@ Salt (Apache-2.0), salt/client/__init__.py: run_job/run_job_async and gather_job
 
 ## Non-goals
 No trading/runtime changes, VPS, arbitrary shell, merge or installation. PAPER pause, MIRROR OFF, LIVE prohibited. No automatic deletion or cleanup of owner work. Future Robot and release operations require their own explicit authorization and canonical owners. This CR is not implementation or acceptance evidence.
+
+
+## Owner data preservation — blocking acceptance
+
+Owner direction: no catastrophic overwrite of repositories or local projects.
+Inventory is observational only; preparation may fetch only explicitly approved
+refs into an isolated staging namespace, with no pruning, automatic maintenance,
+submodule recursion, tag updates or changes to checked-out branches. No arbitrary
+shell commands, reset, clean, forced checkout/push, rebase, stash mutation,
+worktree removal, branch deletion or garbage collection. No automatic integration
+or release authority is granted by a diagnostic or preparation request.
+
+Use the explicit local PAPER owner binding, validate origin and canonical Git
+common directory, reject ambiguous identity and unsafe configuration. Do not
+follow request-supplied paths or executable configuration. Treat local Git
+filters, hooks, external helpers and concurrent writers as trust boundaries.
+A status command is not sufficient evidence of absence of side effects.
+
+Before preparation, prove preservation of local refs, stash, worktree registry,
+indexes, tracked modifications, untracked and ignored owner files, including
+other linked worktrees. Serialize authorized operations; reject concurrent
+changes or unproven observations. Never repair uncertainty by resetting or
+restoring over owner files. A backup does not authorize destructive operations.
+Report cached remote revisions as cached, not current remote truth.
+
+Acceptance requires isolated real Git fixtures with dirty tracked files,
+untracked and ignored files, unpublished commits, linked worktrees, stash,
+foreign origin/path, rewritten remote history, concurrent changes, interrupted
+operations/replay, and unsafe Git configuration. Compare protected state before
+and after; prove rejection paths do not mutate it. Stage-specific tests must
+pass before any deployment or mutation authorization.
+
+Reuse references: Salt git state defaults (force_reset/force_checkout/force_clone
+disabled, update_head option); Git fetch prefetch namespace and no-auto-maintenance;
+Git merge fast-forward-only. Flux source reconciliation separates source revision
+and artifact verification. These are design references, not evidence that our
+implementation has passed the preservation tests.
