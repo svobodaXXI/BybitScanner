@@ -9,7 +9,10 @@ TRACKING = "refs/remotes/origin/stable/adfb50b-forward"
 
 
 def read_inventory(root, *, runner=subprocess.run):
-    root = Path(root).resolve()
+    try:
+        root = Path(root).resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return {"state": "UNPROVEN"}
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     # Do not inherit system/global filters, helpers or URL rewrites.
     # Local/worktree configuration is still inspected and rejected below.
@@ -32,8 +35,40 @@ def read_inventory(root, *, runner=subprocess.run):
             raise ValueError("Git revision unproven")
         return value
 
+    def git_path(*args):
+        path = Path(os.fsdecode(git("rev-parse", *args).rstrip(b"\r\n")))
+        if not path.is_absolute():
+            raise ValueError("relative Git identity")
+        return path.resolve(strict=True)
+
+    def identity():
+        private = git_path("--absolute-git-dir")
+        common = git_path("--path-format=absolute", "--git-common-dir")
+        marker = root / ".git"
+        if marker.is_symlink() or not private.is_dir() or not common.is_dir():
+            raise ValueError("ambiguous Git identity")
+        if marker.is_dir():
+            if private != marker.resolve(strict=True) or common != private:
+                raise ValueError("wrong primary Git directory")
+        elif marker.is_file():
+            if private.parent != common / "worktrees":
+                raise ValueError("wrong linked Git directory")
+            backlink = private / "gitdir"
+            if backlink.is_symlink():
+                raise ValueError("ambiguous worktree backlink")
+            with backlink.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("oversized worktree backlink")
+            target = Path(os.fsdecode(raw.rstrip(b"\r\n")))
+            if not target.is_absolute() or target.resolve(strict=True) != marker:
+                raise ValueError("wrong worktree backlink")
+        else:
+            raise ValueError("missing Git marker")
+        return private, common
+
     try:
-        if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve() != root:
+        if git_path("--path-format=absolute", "--show-toplevel") != root:
             raise ValueError("wrong worktree")
         if git("remote", "get-url", "origin").decode("ascii").strip() not in ORIGINS:
             raise ValueError("wrong origin")
@@ -45,6 +80,7 @@ def read_inventory(root, *, runner=subprocess.run):
                                    b"core.alternaterefscommand")
                 for key in keys[:-1]):
             raise ValueError("external Git handler unproven")
+        directories = identity()
         head, stable = revision("HEAD"), revision(TRACKING)
         records = git("status", "--porcelain=v1", "-z", "--untracked-files=all",
                       "--ignore-submodules=all", "--no-renames").split(b"\0")
@@ -55,10 +91,10 @@ def read_inventory(root, *, runner=subprocess.run):
         worktrees = sum(row.startswith(b"worktree ") for row in
                         git("worktree", "list", "--porcelain", "-z").split(b"\0"))
         stashes = len(git("stash", "list", "--format=%H").splitlines())
-        if (head, stable) != (revision("HEAD"), revision(TRACKING)):
+        if directories != identity() or (head, stable) != (revision("HEAD"), revision(TRACKING)):
             raise ValueError("revision changed")
         return {"state": "OBSERVED", "head": head, "stable": stable,
                 "tracked_dirty": len(rows) - untracked, "untracked": untracked,
                 "worktrees": worktrees, "stashes": stashes, "truncated": True}
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return {"state": "UNPROVEN"}
