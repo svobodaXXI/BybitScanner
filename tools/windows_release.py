@@ -27,7 +27,8 @@ ORIGINS = frozenset((
 # the old checkout. It is called only while the parent holds the lifecycle lock.
 START_CODE = (
     "import sys; from tools.runtime_intent import RuntimeIntentBootstrap; "
-    "r=RuntimeIntentBootstrap(expected_build_sha=sys.argv[1]).execute('ALL'); "
+    "from tools.windows_palantir_control import report_after_start; "
+    "r=RuntimeIntentBootstrap(expected_build_sha=sys.argv[1], diagnostic_start=report_after_start).execute('ALL'); "
     "print(r.message, flush=True); "
     "sys.exit(0 if r.ok and r.final.get('robot') == 'READY' "
     "and r.final.get('scanner') == 'RUNNING' "

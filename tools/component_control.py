@@ -205,7 +205,7 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
     return "COMPONENT_POSTCONDITION=" + action
 
 
-def run(action, *, sha, root, env, request_id=""):
+def run(action, *, sha, root, env, request_id="", diagnostic_start=None):
     try:
         if action == "autopilot-paper-auto" and any(
             env.get(key, "").strip().lower() not in ("", "0", "false", "no", "off")
@@ -221,6 +221,11 @@ def run(action, *, sha, root, env, request_id=""):
         print("COMPONENT_CONTROL_UNPROVEN=" + type(exc).__name__ + "; no retry", flush=True)
         return 2
     print(result, flush=True)
+    if diagnostic_start is not None and action in ("start-robot", "autopilot-paper-auto"):
+        try:
+            diagnostic_start()
+        except Exception:
+            pass  # Diagnostics cannot change the confirmed trading result.
     return 0
 
 
@@ -237,7 +242,9 @@ def main():
         with lifecycle_lock(root):
             sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                           text=True, timeout=5).strip()
-            return run(args.action, sha=sha, root=root, env=os.environ, request_id=args.request_id)
+            from tools.windows_palantir_control import report_after_start
+            return run(args.action, sha=sha, root=root, env=os.environ, request_id=args.request_id,
+                       diagnostic_start=report_after_start)
     except (OSError, subprocess.SubprocessError, LifecycleBusy):
         print("COMPONENT_CONTROL_UNPROVEN=local_release_identity_or_lifecycle_lock; no mutation")
         return 2

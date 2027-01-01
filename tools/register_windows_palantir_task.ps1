@@ -24,21 +24,10 @@ Push-Location -LiteralPath $repo
 try {
     $xml = & $Python -E -s -m tools.windows_palantir_poller --state-root $StateRoot --task-xml --account-sid $identity.User.Value
     if ($LASTEXITCODE -ne 0 -or -not $xml) { throw 'PALANTIR_CONFIG_UNPROVEN' }
-    # Password logon required for a before-login task with network and user DPAPI.
-    # Windows Task Scheduler stores the Windows credential; never put it in code,
-    # command-line arguments, logs, or the GitHub diagnostic credential file.
-    $password = Read-Host "Windows password for $($identity.Name)" -AsSecureString
-    if ($password.Length -eq 0) { throw 'WINDOWS_PASSWORD_REQUIRED' }
-    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
-    try {
-        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-        Register-ScheduledTask -TaskName $name -TaskPath '\' -Xml ($xml -join [Environment]::NewLine) -User $identity.Name -Password $plain -ErrorAction Stop | Out-Null
-    }
-    finally {
-        $plain = $null
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-        $password.Dispose()
-    }
+    # XML names the current owner SID with InteractiveToken, no password.
+    $canonical = Join-Path $env:LOCALAPPDATA 'BybitScanner-Palantir-PC'
+    if ($StateRoot -ine $canonical) { throw 'PALANTIR_STATE_ROOT_UNEXPECTED' }
+    Register-ScheduledTask -TaskName $name -TaskPath '\' -Xml ($xml -join [Environment]::NewLine) -ErrorAction Stop | Out-Null
     Write-Output 'PALANTIR_TASK_REGISTERED'
 }
 finally {

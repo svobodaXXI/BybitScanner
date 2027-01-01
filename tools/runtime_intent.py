@@ -295,9 +295,11 @@ class RuntimeIntentBootstrap:
         systemd_managed: bool | None = None,
         listener_probe: Callable[[str, int], tuple[int, ...]] | None = None,
         expected_build_sha: str | None = None,
+        diagnostic_start=None,
     ) -> None:
         if expected_build_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_build_sha):
             raise ValueError("invalid exact release SHA")
+        self._diagnostic_start = diagnostic_start
         self._expected_build_sha = expected_build_sha
         self._release_instance = None
         self._require_telegram = require_telegram
@@ -367,6 +369,12 @@ class RuntimeIntentBootstrap:
                     raise Mismatch("exact release owner no longer ready")
             except (Mismatch, OSError):
                 return BootstrapResult(intent, OUTCOME_ERROR, "Exact release postcondition unproven; no retry.")
+        if (self._diagnostic_start is not None and result.ok and intent in ("ALL", "ROBOT")
+                and result.final.get("robot") == "READY"):
+            try:
+                self._diagnostic_start(out=self._out)
+            except Exception:
+                pass  # Diagnostics cannot change the confirmed trading result.
         return result
 
     def _ensure(
@@ -554,7 +562,9 @@ def execute_runtime_intent(
 ) -> BootstrapResult:
     """Programmatic bootstrap + one intent POST; ``out`` receives progress lines only."""
     kwargs = {} if out is None else {"out": out}
-    return RuntimeIntentBootstrap(require_telegram=require_telegram, **kwargs).execute(intent)
+    from tools.windows_palantir_control import report_after_start
+    return RuntimeIntentBootstrap(require_telegram=require_telegram,
+                                  diagnostic_start=report_after_start, **kwargs).execute(intent)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -575,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
     from tools.windows_lifecycle import LifecycleBusy, lifecycle_lock
     try:
         with lifecycle_lock(PROJECT_ROOT):
-            return RuntimeIntentBootstrap(require_telegram=True).run(
+            from tools.windows_palantir_control import report_after_start
+            return RuntimeIntentBootstrap(require_telegram=True, diagnostic_start=report_after_start).run(
                 args[0] if args else "ALL", desktop_notice=True,
             )
     except LifecycleBusy:
