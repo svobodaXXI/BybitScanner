@@ -82,15 +82,25 @@ def read_inventory(root, *, runner=subprocess.run):
             raise ValueError("external Git handler unproven")
         directories = identity()
         head, stable = revision("HEAD"), revision(TRACKING)
-        records = git("status", "--porcelain=v1", "-z", "--untracked-files=all",
-                      "--ignore-submodules=all", "--no-renames").split(b"\0")
+        def observe():
+            return (
+                git("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                    "--ignore-submodules=all", "--no-renames"),
+                git("worktree", "list", "--porcelain", "-z"),
+                git("stash", "list", "--format=%H"),
+                git("show-ref"),
+            )
+
+        first = observe()
+        if first != observe():
+            raise ValueError("Git observation changed")
+        records = first[0].split(b"\0")
         if records[-1] != b"" or any(len(row) < 4 or row[2:3] != b" " for row in records[:-1]):
             raise ValueError("invalid status")
         rows = records[:-1]
         untracked = sum(row.startswith(b"?? ") for row in rows)
-        worktrees = sum(row.startswith(b"worktree ") for row in
-                        git("worktree", "list", "--porcelain", "-z").split(b"\0"))
-        stashes = len(git("stash", "list", "--format=%H").splitlines())
+        worktrees = sum(row.startswith(b"worktree ") for row in first[1].split(b"\0"))
+        stashes = len(first[2].splitlines())
         if directories != identity() or (head, stable) != (revision("HEAD"), revision(TRACKING)):
             raise ValueError("revision changed")
         return {"state": "OBSERVED", "head": head, "stable": stable,
