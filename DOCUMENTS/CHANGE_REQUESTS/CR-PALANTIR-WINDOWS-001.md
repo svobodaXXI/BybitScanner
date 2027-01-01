@@ -71,3 +71,54 @@ Palantir readiness or XP before that evidence.
   Retain the existing BybitScanner receipt/ack logic; additionally exercise a
   real child-process exit after durable reservation and prove no re-observation
   and no fabricated delivery. No external collector or queue implementation added.
+
+## Follow-up — owner-authorized background polling (2027-01-01)
+
+Owner approval: implement Windows background start, protected token storage
+and recovery from failures, prepare PR/tests; no merge, installation, or
+trading runtime change. This follow-up adds the poller, registration helper,
+focused tests and their existing CI route. The original implementation and
+provisioning exclusions above remain the historical scope of #1850.
+
+- Reuse the exact existing one-shot reader, identity pin, private journal,
+  signature and delivery/replay handling. No automatic pin rotation, journal
+  initialization, extra transport, credential authority, or runtime action.
+- Reuse Windows Task Scheduler password logon under the same least-privileged
+  current user. S4U cannot use network/encrypted files; do not use SYSTEM or a
+  machine-wide DPAPI secret. Boot trigger (45 seconds) plus indefinite
+  one-minute timer, IgnoreNew, two-minute execution limit: later ticks resume
+  after a terminated/failed process. The interpreter is pythonw.exe; no GUI or
+  console is needed during scheduled polling.
+- Preserve the local existing public.json (audience, issuer_public,
+  responder_public), runtime-pin.json (build_sha, database_identity),
+  responder.dpapi and receipt journal. Confirm these shapes/ACLs on the real
+  host; the runner refuses missing, corrupt or incompatible state. It verifies
+  the decrypted seed against the existing responder public pin. Credential:
+  existing repository-scoped Issues-only fine-grained PAT, saved once as
+  current-user DPAPI ciphertext in github-token.dpapi; no plaintext file,
+  command-line token, environment inheritance or automatic replacement.
+- After separate installation authority, from the isolated agent checkout use
+  the already verified compatible Python interpreter to run
+  `python -m tools.windows_palantir_poller --state-root <private-state-root> --provision-token`
+  once (secure console prompt), then
+  `python -m tools.windows_palantir_poller --state-root <private-state-root> --check`.
+  Run `tools/register_windows_palantir_task.ps1 -Python <python.exe> -StateRoot <private-state-root> -Register`
+  only under separate activation authority, as the same Windows account; boot
+  task registration needs the appropriate Windows rights and that account's
+  real password, not a PIN. The OS scheduler stores its credential. No forced
+  replacement of existing tasks; no automatic registration or start by PR/CI.
+- Test the task definition in memory (no actual registration), DPAPI roundtrip
+  and corruption in Windows CI, plus wrong pin, missing token, ACL rejection,
+  protected exclusive token creation, and no secret in task XML. Acceptance
+  still requires local task registration/readback, signed fresh correlated
+  PC reply without manual poll, and a boot/recovery observation. Poll success
+  or scheduler exit code does not prove trading readiness or even a fresh
+  diagnostic reply. Runtime pin changes/expired credential will require
+  separately authorized maintenance, not silent fallback.
+
+Native reuse reference: Microsoft Task Scheduler
+[logon type](https://learn.microsoft.com/windows/win32/taskschd/principal-logontype),
+[IgnoreNew](https://learn.microsoft.com/windows/win32/taskschd/tasksettings-multipleinstances),
+[DPAPI-backed SecureString](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/convertfrom-securestring).
+Use existing platform APIs and project ACL/journal code; no third-party
+source or dependency copied. Linux/VPS scheduling unchanged.
