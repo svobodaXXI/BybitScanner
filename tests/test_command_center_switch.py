@@ -114,10 +114,28 @@ class SwitchTests(unittest.TestCase):
         for plan, label, enabled in ((("PC","VPS"),"Переключить →",True),
                                       (("VPS","PC"),"← Переключить",True),
                                       (None,"Переключить",False)):
-            fake = SimpleNamespace(switch_plan=Mock(return_value=plan), switch_button=Mock())
+            fake = SimpleNamespace(switch_plan=Mock(return_value=plan), switch_button=Mock(),
+                                   update_robot_frames=Mock())
             gui.VPSManager.update_switch_button(fake)
             fake.switch_button.configure.assert_called_once_with(text=label)
             fake.switch_button.state.assert_called_once_with(["!disabled"] if enabled else ["disabled"])
+
+    def test_robot_frames_independent_of_manual_target_and_clear_when_stale(self):
+        for pair in ({"PC": PC, "VPS": VPS}, {"PC": VPS, "VPS": PC},
+                     {"PC": PC, "VPS": PC}, None):
+            for age in (0, 61):
+                frames = {name: Mock() for name in ("PC", "VPS")}
+                for frame in frames.values():
+                    frame.cget.return_value = "neutral"
+                fake = SimpleNamespace(busy=False, switch_cache=(0, None, (), 100-age, pair),
+                                       overview_route=Mock(return_value=()), robot_frames=frames,
+                                       target=Mock())
+                with patch.object(gui.time, "monotonic", return_value=100):
+                    gui.VPSManager.update_robot_frames(fake)
+                for name, frame in frames.items():
+                    color = "#22a447" if age == 0 and pair and pair[name].state == "RUNNING" else "neutral"
+                    frame.configure.assert_called_once_with(highlightbackground=color, highlightcolor=color)
+                fake.target.assert_not_called()
 
     def test_remote_stop_uses_one_pinned_uuid_even_after_timeout(self):
         import subprocess
