@@ -244,3 +244,33 @@ def test_linked_inventory_identity(tmp_path):
     assert read_inventory(linked, runner=wrong_common) == {"state": "UNPROVEN"}
     assert read_inventory(root, runner=wrong_common) == {"state": "UNPROVEN"}
     assert read_inventory(tmp_path / "missing") == {"state": "UNPROVEN"}
+
+
+@pytest.mark.parametrize("changed", ["status", "worktree", "stash", "show-ref"])
+def test_inventory_rejects_concurrent_observation(tmp_path, changed):
+    import subprocess
+    from tools.palantir_git_inventory import read_inventory, TRACKING
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+
+    git("init")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "initial")
+    git("remote", "add", "origin", "https://github.com/svobodaXXI/BybitScanner.git")
+    git("update-ref", TRACKING, git("rev-parse", "HEAD").decode().strip())
+    assert read_inventory(tmp_path)["state"] == "OBSERVED"
+    calls = 0
+
+    def changing_runner(args, **kwargs):
+        nonlocal calls
+        result = subprocess.run(args, **kwargs)
+        if changed in args:
+            calls += 1
+            if calls == 2:
+                return subprocess.CompletedProcess(args, result.returncode,
+                    result.stdout + b"changed", result.stderr)
+        return result
+
+    assert read_inventory(tmp_path, runner=changing_runner) == {"state": "UNPROVEN"}
+    assert calls == 2
