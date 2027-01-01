@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import queue
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tools.windows_vps_manager import (ACTIONS, VPSManager, OverviewTracker, local_git_observation, control_ssh_command,
+from tools.windows_vps_manager import (ACTIONS, VPSManager, OverviewTracker, local_git_observation, local_paper_root, control_ssh_command,
                                        preferred_route, parse_args, ssh_command,
                                        remember_request_id, recover_last_request_id, run_cli,
                                        known_windows_device, preferred_key, PREFLIGHT,
@@ -760,7 +761,8 @@ class TestWindowsVpsManager(unittest.TestCase):
         with (patch("tools.windows_vps_manager.messagebox.showerror") as error,
               patch("tools.windows_vps_manager.messagebox.askyesno", return_value=True) as confirm,
               patch("tools.windows_vps_manager.threading.Thread") as thread,
-              patch("tools.windows_vps_manager.Path.is_file", return_value=True)):
+              patch("tools.windows_vps_manager.Path.is_file", return_value=True),
+              patch("tools.windows_vps_manager.local_paper_root", return_value=Path("paper-release"))):
             VPSManager.run_local_control(fake, "update")
             error.assert_called_once()
             thread.assert_not_called()
@@ -769,6 +771,114 @@ class TestWindowsVpsManager(unittest.TestCase):
             self.assertIn("b" * 40, confirm.call_args.args[1])
             self.assertEqual(thread.call_args.kwargs["args"][2], ["update-and-start", "b"*40])
             self.assertEqual(fake.command_target, "PC")
+
+    def test_split_pc_owner_binding_dispatches_all_actions_only_to_release(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            workspace, paper = root / "BybitScanner", root / "BybitScanner-Paper-Release"
+            for checkout in (workspace, paper):
+                checkout.mkdir()
+                (checkout / ".git").mkdir()
+                for name in ("start_robot_runtime.bat", "stop_robot_runtime.bat",
+                             "command_center_runtime.bat", "windows_release.bat"):
+                    (checkout / name).touch()
+            manager = root / "AppData" / "BybitScanner" / "VPSManager"
+            manager.mkdir(parents=True)
+            versioned_exe = manager / ("release-" + "f" * 40) / "BybitScanner-VPS-Manager.exe"
+            versioned_exe.parent.mkdir()
+            versioned_exe.touch()
+            binding = manager / "paper-runtime-root.txt"
+            env = {"LOCALAPPDATA": str(root / "AppData")}
+            modes = {
+                "start": ("start_robot_runtime.bat", ["ALL"]),
+                "start-robot": ("start_robot_runtime.bat", ["ROBOT"]),
+                "start-scanner": ("start_robot_runtime.bat", ["SCANNER"]),
+                "stop": ("stop_robot_runtime.bat", []),
+                **{mode: ("command_center_runtime.bat", [mode])
+                   for mode in ("robot-stop", "autopilot-off", "autopilot-paper-auto",
+                                "scanner-pause", "scanner-resume", "scanner-stop",
+                                "robot-close-all")},
+                "update": ("windows_release.bat", ["update", "b"*40]),
+                "update-and-start": ("windows_release.bat", ["update-and-start", "b"*40]),
+            }
+            with (patch.dict(os.environ, env),
+                  patch.object(sys, "executable", str(versioned_exe)),
+                  patch("tools.windows_vps_manager.LOCAL_WORKSPACE", workspace),
+                  patch("tools.windows_vps_manager.messagebox.showerror") as error,
+                  patch("tools.windows_vps_manager.messagebox.askyesno", return_value=True) as confirm,
+                  patch("tools.windows_vps_manager.threading.Thread") as thread,
+                  patch("tools.windows_vps_manager.ssh_command") as ssh):
+                fake = SimpleNamespace(sha=Mock(get=Mock(return_value="b"*40)),
+                                       busy=False, status=Mock(), buttons=[], write=Mock(),
+                                       worker_local=Mock())
+                # A fully populated development checkout is NOT runtime authority.
+                for mode in modes:
+                    VPSManager.run_local_control(fake, mode)
+                thread.assert_not_called()
+                confirm.assert_not_called()
+                self.assertEqual(error.call_count, len(modes))
+
+                binding.write_text(str(paper), encoding="utf-8")
+                self.assertEqual(local_paper_root(), paper)
+                for mode, (launcher, args) in modes.items():
+                    with self.subTest(mode=mode):
+                        fake.busy = False
+                        thread.reset_mock()
+                        VPSManager.run_local_control(fake, mode)
+                        actual_root, actual_path, actual_args = thread.call_args.kwargs["args"]
+                        self.assertEqual((actual_root, actual_path), (paper, paper / launcher))
+                        self.assertEqual(actual_args[:len(args)], args)
+                        if mode == "robot-close-all":
+                            self.assertRegex(actual_args[1], r"^[0-9a-f]{32}$")
+                        else:
+                            self.assertEqual(actual_args, args)
+                        self.assertIn(str(paper), confirm.call_args.args[1])
+                ssh.assert_not_called()
+
+                # The editor's available coordinator cannot rescue an older
+                # or incomplete release owner.
+                (paper / "windows_release.bat").unlink()
+                thread.reset_mock()
+                fake.busy = False
+                VPSManager.run_local_control(fake, "update")
+                thread.assert_not_called()
+
+    def test_pc_owner_binding_invalid_or_missing_is_not_a_workspace_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            manager = root / "BybitScanner" / "VPSManager"
+            manager.mkdir(parents=True)
+            binding = manager / "paper-runtime-root.txt"
+            env = {"LOCALAPPDATA": str(root)}
+            with self.assertRaisesRegex(ValueError, "PC_PAPER_OWNER_UNBOUND"):
+                local_paper_root(env)
+            for value in ("", "relative", str(root / "missing"),
+                          str(root) + "\n", str(root) + "%TEMP%", "x"*4097,
+                          str(root)):
+                with self.subTest(value=value[:32]):
+                    binding.write_text(value, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "PC_PAPER_OWNER_UNPROVEN"):
+                        local_paper_root(env)
+
+    def test_pc_git_preflight_uses_bound_release_not_editor(self):
+        fake = SimpleNamespace(events=Mock())
+        editor, paper = Path("editor"), Path("paper")
+        with (patch("tools.windows_vps_manager.LOCAL_WORKSPACE", editor),
+              patch("tools.windows_vps_manager.local_paper_root", return_value=paper),
+              patch("tools.windows_vps_manager.local_git_observation", return_value="observed") as git):
+            VPSManager.worker_local_git(fake, True, "b"*40)
+            git.assert_called_once_with(paper, preflight=True, sha="b"*40)
+            git.reset_mock()
+            VPSManager.worker_local_git(fake, False, "")
+            self.assertEqual([call.args[0] for call in git.call_args_list], [editor, paper])
+            self.assertIn("PAPER_RELEASE", fake.events.put.call_args.args[0][1])
+        with (patch("tools.windows_vps_manager.local_paper_root",
+                    side_effect=ValueError("PC_PAPER_OWNER_UNBOUND")),
+              patch("tools.windows_vps_manager.local_git_observation") as git):
+            VPSManager.worker_local_git(fake, True, "b"*40)
+            git.assert_not_called()
+            self.assertEqual(fake.events.put.call_args.args[0],
+                             ("unproven", "PC Git: PC_PAPER_OWNER_UNBOUND"))
 
     def test_pc_update_requires_exact_receipt_not_exit_code(self):
         fake = SimpleNamespace(events=Mock())

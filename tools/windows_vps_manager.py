@@ -130,13 +130,49 @@ EXACT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
-LOCAL_ROOT = Path(r"C:\BybitScanner")
+LOCAL_WORKSPACE = Path(r"C:\BybitScanner")
+PAPER_ROOT_BINDING = "paper-runtime-root.txt"
 LOCAL_ORIGINS = {
     "https://github.com/svobodaXXI/BybitScanner.git",
     "https://github.com/svobodaXXI/BybitScanner",
     "git@github.com:svobodaXXI/BybitScanner.git",
     "ssh://git@github.com/svobodaXXI/BybitScanner.git",
 }
+
+
+def local_paper_root(env=None) -> Path:
+    """Read the explicit owner binding written by the shortcut cutover.
+
+    No workspace/executable-directory fallback: a GUI build and a trading
+    checkout are independent installations (including versioned GUI installs).
+    """
+    env = os.environ if env is None else env
+    appdata = env.get("LOCALAPPDATA")
+    if not appdata or not Path(appdata).is_absolute():
+        raise ValueError("PC_PAPER_OWNER_UNBOUND")
+    binding = Path(appdata) / "BybitScanner" / "VPSManager" / PAPER_ROOT_BINDING
+    try:
+        if binding.is_symlink() or not binding.is_file():
+            raise ValueError("PC_PAPER_OWNER_UNBOUND")
+        with binding.open("rb") as stream:
+            raw = stream.read(4097)
+        if not raw or len(raw) > 4096:
+            raise ValueError("PC_PAPER_OWNER_UNPROVEN")
+        value = raw.decode("utf-8")
+        # A local path passed to cmd.exe must not contain shell expansions
+        # or control characters; no relative, UNC or device paths.
+        if (any(ord(c) < 32 or c in '"%&|<>^()!' for c in value)
+                or value.startswith(("\\", "//"))):
+            raise ValueError("PC_PAPER_OWNER_UNPROVEN")
+        root = Path(value)
+        if (not root.is_absolute() or root.resolve(strict=True) != root
+                or not root.is_dir() or not (root / ".git").exists()
+                or not all((root / name).is_file() and not (root / name).is_symlink()
+                           for name in ("start_robot_runtime.bat", "stop_robot_runtime.bat"))):
+            raise ValueError("PC_PAPER_OWNER_UNPROVEN")
+        return root
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        raise ValueError("PC_PAPER_OWNER_UNPROVEN") from exc
 
 
 def local_git_observation(root: Path, *, preflight=False, sha="", run=None) -> str:
@@ -169,7 +205,7 @@ def local_git_observation(root: Path, *, preflight=False, sha="", run=None) -> s
     branch_rc, branch = git("symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
     _, changes = git("status", "--porcelain=v1", "--untracked-files=normal")
     rows = changes.splitlines()
-    report = ["CONTOUR=PC", "GIT_WORKTREE=PRESENT", "HEAD=" + head,
+    report = ["CONTOUR=PC", "WORKTREE_ROOT=" + str(root), "GIT_WORKTREE=PRESENT", "HEAD=" + head,
               "BRANCH=" + (branch if branch_rc == 0 else "DETACHED"),
               "GIT_STATUS=" + ("DIRTY" if rows else "CLEAN_OBSERVED"),
               "CHANGED_ROWS=" + str(len(rows)), *rows[:100]]
@@ -1428,11 +1464,26 @@ class VPSManager(tk.Tk):
 
     def worker_local_git(self, preflight, sha) -> None:
         try:
-            result = local_git_observation(LOCAL_ROOT, preflight=preflight, sha=sha)
+            if preflight:
+                result = local_git_observation(local_paper_root(), preflight=True, sha=sha)
+            else:
+                try:
+                    result = "EDITOR_WORKSPACE\n" + local_git_observation(LOCAL_WORKSPACE)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    result = "EDITOR_WORKSPACE=UNPROVEN"
+                try:
+                    owner = local_paper_root()
+                    if owner != LOCAL_WORKSPACE or result == "EDITOR_WORKSPACE=UNPROVEN":
+                        result += "\n\nPAPER_RELEASE\n" + local_git_observation(owner)
+                    else:
+                        result += "\nPAPER_RELEASE=EDITOR_WORKSPACE (same bound root)"
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    result += "\nPAPER_RELEASE=UNPROVEN"
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
                 "INVALID_EXACT_SHA", "GIT_OBSERVATION_UNPROVEN", "UNEXPECTED_WORKTREE",
                 "UNPROVEN_HEAD", "HEAD_CHANGED_DURING_OBSERVATION",
+                "PC_PAPER_OWNER_UNBOUND", "PC_PAPER_OWNER_UNPROVEN",
             } else type(exc).__name__
             self.events.put(("unproven", "PC Git: " + reason))
             return
@@ -1447,14 +1498,19 @@ class VPSManager(tk.Tk):
             if EXACT_SHA.fullmatch(sha) is None:
                 messagebox.showerror("ПК", "Введите точный SHA (40 hex символов)")
                 return
-            path = LOCAL_ROOT / "windows_release.bat"
-            if not path.is_file():
+            try:
+                root = local_paper_root()
+            except ValueError as exc:
+                messagebox.showerror("ПК", str(exc))
+                return
+            path = root / "windows_release.bat"
+            if not path.is_file() or path.is_symlink():
                 messagebox.showerror("ПК", "Штатный Windows-координатор не установлен. Поставка не выполнена.")
                 return
             suffix = ("После установки запустить PAPER ALL." if mode == "update-and-start"
                       else "После установки ядро останется остановленным.")
             if not messagebox.askyesno("Подтверждение PAPER", 
-                    f"ПК: установить точный stable SHA {sha}?\n"
+                    f"ПК: {root}\nУстановить точный stable SHA {sha}?\n"
                     "Штатный STOP; открытые сделки не закрываются принудительно. "
                     "При отказе или неизвестном результате повторов нет. " + suffix):
                 return
@@ -1463,8 +1519,8 @@ class VPSManager(tk.Tk):
             self.status.set("ПК: локальная поставка")
             for button in self.buttons:
                 button.state(["disabled"])
-            self.write("PC: " + mode + " " + sha)
-            threading.Thread(target=self.worker_local, args=(LOCAL_ROOT, path, [mode, sha]),
+            self.write(f"PC: {root} · {mode} {sha}")
+            threading.Thread(target=self.worker_local, args=(root, path, [mode, sha]),
                              daemon=True).start()
             return
         launchers = {
@@ -1483,25 +1539,29 @@ class VPSManager(tk.Tk):
         if mode not in launchers:
             messagebox.showinfo("PC", "Local operation not connected.")
             return
-        warning = component_confirmation(mode, "ПК")
-        if not messagebox.askyesno(
-            "PAPER", warning or f"Execute {mode} on local PC?"
-        ):
+        try:
+            root = local_paper_root()
+        except ValueError as exc:
+            messagebox.showerror("ПК", str(exc))
             return
-        root = LOCAL_ROOT
         launcher, *args = launchers[mode]
-        if mode == "robot-close-all":
-            args.append(uuid.uuid4().hex)
         path = root / launcher
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             messagebox.showerror("PC", "Canonical launcher not found.")
             return
+        warning = component_confirmation(mode, "ПК")
+        if not messagebox.askyesno(
+            "PAPER", f"ПК: {root}\n" + (warning or f"Execute {mode} on local PC?")
+        ):
+            return
+        if mode == "robot-close-all":
+            args.append(uuid.uuid4().hex)
         self.busy = True
         self.command_target = "PC"
         self.status.set(f"PC: {mode} in progress")
         for button in self.buttons:
             button.state(["disabled"])
-        self.write(f"PC: {mode}" + (" · REQUEST_ID=" + args[1] if mode == "robot-close-all" else ""))
+        self.write(f"PC: {root} · {mode}" + (" · REQUEST_ID=" + args[1] if mode == "robot-close-all" else ""))
         threading.Thread(
             target=self.worker_local,
             args=(root, path, args),
