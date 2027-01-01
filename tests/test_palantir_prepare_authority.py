@@ -298,3 +298,223 @@ def test_poll_binding_is_private_optional_and_never_implicitly_enabled(ctx, tmp_
                 prepare_loader=lambda path: poller.load_prepare_binding(path, private=private),
                 runner=lambda **kwargs: called.append(kwargs) or {"enabled": True})
     assert called[0]["prepare_binding"] == binding
+
+
+CONTEXT = "1" * 64
+APPLIED = {"state": "APPLIED_STOPPED", "target": TARGET, "baseline": BASELINE}
+
+
+def _application(ctx, *, changes=None, key=None, rid="2" * 32):
+    import hashlib
+    journal, payload, _, wire, args, verify, issuer, prepare_owner, responder, calls = ctx
+    app_owner = ECC.generate(curve="Ed25519") if key is None else key
+    body = dict(payload, operation=protocol.APPLY_OPERATION, request_id=rid,
+                prepare_request_id=payload["request_id"],
+                prepare_digest=hashlib.sha256(wire).hexdigest(),
+                owner_context=CONTEXT)
+    if changes:
+        body.update(changes)
+    signed = protocol.authorize_apply(body, owner_key=app_owner, audience=AUDIENCE, now=NOW)
+    app_wire = protocol.sign_request(signed, issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    applied = []
+    def executor(request):
+        with journal._lock():
+            state = journal._load()
+            assert state["apply_block"] == hashlib.sha256(app_wire).hexdigest()
+            assert state["entries"][rid]["response"] is None
+        applied.append(request)
+        return APPLIED
+    return app_wire, dict(args, apply_public=app_owner.public_key(), sync_apply=executor,
+                          prepare_context=lambda: CONTEXT), applied, app_owner
+
+
+def _prepare_with_witness(ctx):
+    journal, _, _, wire, args, *_ = ctx
+    return journal.process(wire, **args, prepare_context=lambda: CONTEXT)
+
+
+def test_application_witness_and_sealed_receipt_are_durable(ctx):
+    journal, payload, _, _, _, verify, *_ = ctx
+    prepared_reply = _prepare_with_witness(ctx)
+    assert hpke.open_response(prepared_reply, **verify)["snapshot"] == dict(PREPARED, owner_context=CONTEXT)
+    app_wire, args, applied, _ = _application(ctx)
+    with journal._lock():
+        entry = journal._load()["entries"][payload["request_id"]]
+        assert entry["prepare_witness"]["context"] == CONTEXT
+        assert entry["response"] is not None
+    reopened = WindowsJournal(journal.directory, private=lambda *_: None)
+    reply = reopened.process(app_wire, **args)
+    assert hpke.open_response(reply, **dict(verify, expected_request_wire=app_wire))["snapshot"] == APPLIED
+    assert b"APPLIED_STOPPED" not in reply
+    assert len(applied) == 1
+    with reopened._lock():
+        assert "apply_block" not in reopened._load()
+    with pytest.raises(ValueError):
+        reopened.process(app_wire, **args)
+    assert len(applied) == 1
+
+
+@pytest.mark.parametrize("defect", ["no_prepare", "old_receipt", "failed_prepare", "digest",
+                                    "wrong_context", "changed_context", "missing_apply_key",
+                                    "prepare_key", "issuer_key", "responder_key", "tampered_target",
+                                    "expired_prepare", "recipient"])
+def test_application_refusals_before_execution(ctx, defect):
+    journal, payload, _, wire, args, verify, issuer, prepare_owner, responder, _ = ctx
+    if defect == "old_receipt":
+        journal.process(wire, **args)
+    elif defect == "failed_prepare":
+        journal.process(wire, **dict(args, sync_prepare=lambda *_: {"state": "UNPROVEN"}),
+                        prepare_context=lambda: CONTEXT)
+    elif defect != "no_prepare":
+        _prepare_with_witness(ctx)
+    changes = {}
+    if defect == "digest":
+        changes["prepare_digest"] = "9" * 64
+    if defect == "wrong_context":
+        changes["owner_context"] = "9" * 64
+    if defect == "recipient":
+        changes["recipient"] = hpke.recipient_key_from_seed("03" * 32).public_key().export_key(format="raw").hex()
+    key = {"prepare_key": prepare_owner, "issuer_key": issuer, "responder_key": responder}.get(defect)
+    app_wire, app_args, applied, _ = _application(ctx, changes=changes, key=key)
+    if defect == "missing_apply_key":
+        app_args.pop("apply_public")
+    if defect == "changed_context":
+        app_args["prepare_context"] = lambda: "9" * 64
+    if defect == "tampered_target":
+        tampered = protocol._verify("request", app_wire, issuer.public_key())
+        tampered["target"] = "9" * 40
+        app_wire = protocol._sign("request", tampered, issuer)
+    if defect == "expired_prepare":
+        # Fresh application TTL, but the earlier preparation is no longer valid.
+        tampered = protocol._verify("request", app_wire, issuer.public_key())
+        tampered.pop(protocol.APPLY_AUTHORIZATION)
+        owner = ECC.generate(curve="Ed25519")
+        tampered.update(issued_at=NOW + 60, expires_at=NOW + 120)
+        authorized = protocol.authorize_apply(tampered, owner_key=owner, audience=AUDIENCE, now=NOW+60)
+        app_wire = protocol.sign_request(authorized, issuer_key=issuer, audience=AUDIENCE, now=NOW+60)
+        app_args.update(clock=lambda: NOW+60, apply_public=owner.public_key())
+    with pytest.raises(ValueError):
+        journal.process(app_wire, **app_args)
+    assert not applied
+    with journal._lock():
+        assert "apply_block" not in journal._load()
+
+
+@pytest.mark.parametrize("failure", ["interrupted", "unproven", "bad_receipt"])
+def test_uncertain_application_blocks_new_ids_even_after_reopen(ctx, failure):
+    journal, _, _, _, _, _, *_ = ctx
+    _prepare_with_witness(ctx)
+    wire, args, _, owner = _application(ctx)
+    def executor(_):
+        if failure == "interrupted":
+            raise RuntimeError("interruption")
+        if failure == "bad_receipt":
+            return dict(APPLIED, target="9" * 40)
+        return {"state": "UNPROVEN"}
+    args["sync_apply"] = executor
+    if failure == "unproven":
+        journal.process(wire, **args)
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            journal.process(wire, **args)
+    reopened = WindowsJournal(journal.directory, private=lambda *_: None)
+    second, second_args, applied, _ = _application(ctx, key=owner, rid="3" * 32)
+    with pytest.raises(ValueError):
+        reopened.process(second, **second_args)
+    assert not applied
+    with reopened._lock():
+        assert "apply_block" in reopened._load()
+
+
+def test_application_issuer_routes_only_to_pc(ctx):
+    _, _, _, _, _, _, issuer, _, responder, _ = ctx
+    app_wire, _, _, _ = _application(ctx)
+    signed = protocol._verify("request", app_wire, issuer.public_key())
+    public = dict(audience=protocol.VPS_DIAGNOSTIC_AUDIENCE,
+                  issuer_public=issuer.public_key().export_key(format="raw").hex(),
+                  responder_public=ECC.generate(curve="Ed25519").public_key().export_key(format="raw").hex())
+    pc = dict(public, audience=AUDIENCE,
+              responder_public=responder.public_key().export_key(format="raw").hex())
+    request = {k: v for k, v in signed.items() if k not in ("version", "audience")}
+    assert issuer_module.make_routed_request(public, request, issuer.seed.hex(), NOW, pc_public=pc) == app_wire
+    with pytest.raises(ValueError):
+        issuer_module.make_routed_request(public, request, issuer.seed.hex(), NOW)
+
+
+def test_application_private_opt_in_is_independent(ctx, tmp_path):
+    import json
+    from tools import windows_palantir_poller as poller
+    _, _, _, _, _, _, _, _, _, _ = ctx
+    root = tmp_path / "application"
+    root.mkdir()
+    cfg = root / poller.APPLY_BINDING_NAME
+    key = ECC.generate(curve="Ed25519")
+    binding = dict(version=1, enabled=True, owner_public=key.public_key().export_key(format="raw").hex(),
+                   owner_root=r"C:\BybitScanner", min_free_bytes=1024**3)
+    assert poller.load_apply_binding(root, private=lambda *_: None) is None
+    cfg.write_text(json.dumps(binding))
+    assert poller.load_apply_binding(root, private=lambda *_: None) == binding
+    def denied(*_):
+        raise ValueError("unprotected")
+    assert poller.load_apply_binding(root, private=denied) is None
+    called = []
+    poller.poll(root, loader=lambda _: {}, prepare_loader=lambda _: None,
+                apply_loader=lambda _: binding,
+                runner=lambda **kwargs: called.append(kwargs) or {"enabled": True})
+    assert "apply_binding" not in called[0]
+
+
+def test_windows_poller_application_route_requires_both_pins(ctx, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tools import windows_palantir as agent
+    journal, _, _, _, _, _, issuer, prepare_owner, responder, _ = ctx
+    _prepare_with_witness(ctx)
+    app_wire, _, _, owner = _application(ctx)
+    apply_binding = dict(version=1, enabled=True,
+                         owner_public=owner.public_key().export_key(format="raw").hex(),
+                         owner_root=r"C:\BybitScanner", min_free_bytes=1024**3)
+    values = {"ENABLED": "1", "AUDIENCE": AUDIENCE,
+              "ISSUER_PUBLIC": issuer.public_key().export_key(format="raw").hex(),
+              "RESPONDER_SEED": responder.seed.hex(), "BUILD_SHA": BASELINE,
+              "DATABASE_IDENTITY": "d" * 64, "GITHUB_TOKEN": "fixture"}
+    settings = {"BYBITSCANNER_PALANTIR_" + name: value for name, value in values.items()}
+    class Transport:
+        def requests(self, now):
+            return [app_wire]
+        def post(self, *_):
+            return True
+    monkeypatch.setattr(agent, "GitHubDiagnosticTransport", lambda **_: Transport())
+    monkeypatch.setattr(agent, "preparation_context", lambda *_: CONTEXT)
+    calls = []
+    monkeypatch.setattr(agent, "apply_owner_revision",
+                        lambda request, **kw: calls.append((request, kw)) or APPLIED)
+    kw = dict(directory=journal.directory, settings=settings, clock=lambda: NOW,
+              fetch=lambda _: pytest.fail("unexpected PAPER read"),
+              journal_factory=lambda _: journal,
+              session_factory=lambda: nullcontext(SimpleNamespace(request=None, trust_env=True)))
+    assert agent.run_once(**kw, apply_binding=apply_binding)["observed"] == 0
+    assert agent.run_once(**kw, prepare_binding=_binding(prepare_owner))["observed"] == 0
+    assert agent.run_once(**kw, prepare_binding=_binding(prepare_owner),
+                          apply_binding=dict(apply_binding, owner_public=_binding(prepare_owner)["owner_public"]))["observed"] == 0
+    assert calls == []
+    result = agent.run_once(**kw, prepare_binding=_binding(prepare_owner), apply_binding=apply_binding)
+    assert result["observed"] == 1
+    assert len(calls) == 1
+    assert agent.run_once(**kw, prepare_binding=_binding(prepare_owner), apply_binding=apply_binding)["observed"] == 0
+
+
+def test_proven_no_mutation_requires_new_signed_request_without_uncertainty_latch(ctx):
+    journal, _, _, _, _, verify, *_ = ctx
+    _prepare_with_witness(ctx)
+    first, args, _, owner = _application(ctx)
+    args["sync_apply"] = lambda _: {"state": "REFUSED_NO_MUTATION"}
+    reply = journal.process(first, **args)
+    assert hpke.open_response(reply, **dict(verify, expected_request_wire=first))["snapshot"] == {"state": "REFUSED_NO_MUTATION"}
+    with journal._lock():
+        assert "apply_block" not in journal._load()
+    with pytest.raises(ValueError):
+        journal.process(first, **args)
+    second, second_args, applied, _ = _application(ctx, key=owner, rid="3" * 32)
+    journal.process(second, **second_args)
+    assert len(applied) == 1

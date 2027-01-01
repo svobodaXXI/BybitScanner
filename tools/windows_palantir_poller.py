@@ -21,6 +21,7 @@ from tools import windows_palantir as agent
 TASK_NAME = "BybitScanner-Palantir-PC"
 TOKEN_NAME = "github-token.dpapi"
 PREPARE_BINDING_NAME = "prepare.json"
+APPLY_BINDING_NAME = "apply.json"
 MAX_FILE = 8192
 NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TOKEN = re.compile(r"github_pat_[A-Za-z0-9_]{20,250}")
@@ -166,11 +167,30 @@ def load_prepare_binding(root, *, private=agent.check_private):
         return None
 
 
+def load_apply_binding(root, *, private=agent.check_private):
+    """Separate local opt-in; no automatic creation or enabling."""
+    path = root / APPLY_BINDING_NAME
+    if not os.path.lexists(path):
+        return None
+    try:
+        private(root / "journal", True)
+        binding = json.loads(read_private(path, private=private),
+                             object_pairs_hook=agent.protocol._unique_pairs)
+        return agent.validate_apply_binding(binding)
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeError,
+            subprocess.SubprocessError):
+        return None
+
+
 def poll(root, *, loader=load_settings, runner=agent.run_once,
-         prepare_loader=load_prepare_binding):
+         prepare_loader=load_prepare_binding, apply_loader=load_apply_binding):
     settings = loader(root)
     binding = prepare_loader(root)
     extra = {} if binding is None else {"prepare_binding": binding}
+    if binding is not None:
+        application = apply_loader(root)
+        if application is not None:
+            extra["apply_binding"] = application
     result = runner(directory=root / "journal", settings=settings, **extra)
     if result.get("enabled") is not True:
         raise ValueError("poll not enabled")

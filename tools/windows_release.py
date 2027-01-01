@@ -72,13 +72,15 @@ def _prove_stopped(shutdown, root, env):
 
 def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
             runner=subprocess.run, shutdown_factory=_runtime_shutdown,
-            stopped_proof=_prove_stopped) -> str:
+            stopped_proof=_prove_stopped, prepared=None) -> str:
     """One exact target. Caller holds the local lifecycle lock.
 
     No retry of a mutation. All ambiguous outcomes stop this sequence.
     """
     if action not in ("update", "update-and-start") or not SHA.fullmatch(target):
         raise ReleaseBlocked("INVALID_ACTION_OR_SHA")
+    if prepared is not None and (action != "update" or target != prepared.target):
+        raise ReleaseBlocked("PREPARED_RELEASE_UPDATE_ONLY")
     _config_gate(env)
     git_env = {k: v for k, v in env.items() if not k.upper().startswith("GIT_")}
     git_env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
@@ -116,8 +118,21 @@ def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
         raise ReleaseBlocked("NON_RELEASE_BRANCH_PRESERVED")
     clean()
     old = current()
-    git("fetch", "--no-tags", "--quiet", "origin", STABLE)
-    _, stable = git("rev-parse", "--verify", "FETCH_HEAD")
+    if prepared is None:
+        git("fetch", "--no-tags", "--quiet", "origin", STABLE)
+        _, stable = git("rev-parse", "--verify", "FETCH_HEAD")
+    else:
+        if old != prepared.baseline:
+            raise ReleaseBlocked("PREPARED_BASELINE_CHANGED")
+        # No STOP/START in this route. Prove stopped before importing objects.
+        stop = shutdown_factory(root, env)
+        prepared.before_import()
+        stopped_proof(stop, root, env)
+        git("fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+            "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
+            "--refmap=", str(prepared.repository), prepared.ref)
+        stable = target
+        git("cat-file", "-e", target + "^{commit}")
     if SHA.fullmatch(stable) is None:
         raise ReleaseBlocked("STABLE_UNPROVEN")
     git("merge-base", "--is-ancestor", target, stable)
@@ -140,19 +155,24 @@ def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
         return True
 
     unchanged()
-    stop = shutdown_factory(root, env)
+    if prepared is None:
+        stop = shutdown_factory(root, env)
     # A live runtime must match the installed build and safe PAPER before
     # touching it. The canonical shutdown owns every mutation and drain.
-    from tools.stop_robot_runtime import ABSENT, PRESENT
-    state = stop._probe_backend()
-    if state == PRESENT:
-        stop._require_known_drain_owner_identity(old)
-    elif state != ABSENT:
-        raise ReleaseBlocked("BACKEND_IDENTITY_UNPROVEN")
-    result = stop.run("all", before_mutation=unchanged)
-    if not (result.ok and result.runtime_stopped):
-        raise ReleaseBlocked("SAFE_STOP_UNPROVEN_NO_RETRY")
+    if prepared is None:
+        from tools.stop_robot_runtime import ABSENT, PRESENT
+        state = stop._probe_backend()
+        if state == PRESENT:
+            stop._require_known_drain_owner_identity(old)
+        elif state != ABSENT:
+            raise ReleaseBlocked("BACKEND_IDENTITY_UNPROVEN")
+        result = stop.run("all", before_mutation=unchanged)
+        if not (result.ok and result.runtime_stopped):
+            raise ReleaseBlocked("SAFE_STOP_UNPROVEN_NO_RETRY")
     unchanged()
+    if prepared is not None:
+        prepared.before_merge()
+        unchanged()
     stopped_proof(stop, root, env)
     # Do not overwrite ignored local config or ignored runtime artifacts.
     git("merge", "--ff-only", "--no-overwrite-ignore", "--no-edit", target)
@@ -160,6 +180,8 @@ def execute(action: str, target: str, *, root: Path, env: Mapping[str, str],
         raise ReleaseBlocked("INSTALLED_SHA_UNPROVEN")
     clean()
     stopped_proof(stop, root, env)
+    if prepared is not None:
+        prepared.after_merge()
     if action == "update":
         return "LOCAL_RELEASE=INSTALLED_STOPPED " + target
 

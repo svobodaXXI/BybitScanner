@@ -24,7 +24,7 @@ from tools.github_status_reporter import _save
 
 MAX_ENTRIES = 128
 MAX_BUNDLES = 8
-MAX_STATE = (MAX_ENTRIES * (4 * protocol.MAX_WIRE + 256)
+MAX_STATE = (MAX_ENTRIES * (4 * protocol.MAX_WIRE + 512)
              + MAX_BUNDLES * protocol.BUNDLE_MAX_PAGES * protocol.BUNDLE_MAX_PAGE
              + 1024)
 MAX_DELIVERY = 3
@@ -113,8 +113,7 @@ class DiagnosticJournal:
     def _load(self):
         state = json.loads(self._read_state(), object_pairs_hook=protocol._unique_pairs)
         if (type(state) is not dict
-                or set(state) not in ({"version", "last_now", "entries"},
-                                      {"version", "last_now", "entries", "bundles"})
+                or set(state) - {"bundles", "apply_block"} != {"version", "last_now", "entries"}
                 or type(state["version"]) is not int or state["version"] != 1
                 or type(state["last_now"]) is not int or state["last_now"] < 0
                 or type(state["entries"]) is not dict
@@ -122,7 +121,7 @@ class DiagnosticJournal:
             raise ValueError("invalid journal state")
         for rid, entry in state["entries"].items():
             if (not protocol._HEX32.fullmatch(rid) or type(entry) is not dict
-                    or set(entry) != {"request", "digest", "response", "delivered", "expires_at"}
+                    or set(entry) - {"prepare_witness"} != {"request", "digest", "response", "delivered", "expires_at"}
                     or type(entry["delivered"]) is not bool
                     or type(entry["expires_at"]) is not int or entry["expires_at"] <= 0
                     or _digest(_wire(entry["request"])) != entry["digest"]):
@@ -131,6 +130,18 @@ class DiagnosticJournal:
                 _wire(entry["response"])
             elif entry["delivered"]:
                 raise ValueError("delivery without response")
+            witness = entry.get("prepare_witness")
+            if "prepare_witness" in entry and (
+                    type(witness) is not dict or set(witness) != {"context", "receipt_digest"}
+                    or not isinstance(witness["context"], str)
+                    or not protocol._HEX64.fullmatch(witness["context"])
+                    or entry["response"] is None
+                    or witness["receipt_digest"] != _digest(_wire(entry["response"]))):
+                raise ValueError("invalid preparation witness")
+        if "apply_block" in state and (
+                type(state["apply_block"]) is not str
+                or not protocol._HEX64.fullmatch(state["apply_block"])):
+            raise ValueError("invalid application reservation")
         # Bundle page sets predate sealed receipts in older journals; absent
         # means none. Every page of a set comes from one assembled snapshot.
         state.setdefault("bundles", {})
@@ -161,7 +172,8 @@ class DiagnosticJournal:
     def process(self, wire, *, issuer_public, responder_key, audience, clock, fetch,
                 owner_status=None, paper_activity=None, palantir_box_summary=None,
                  palantir_pin_status=None, native_entry=None, sync_inventory=None,
-                 prepare_public=None, sync_prepare=None):
+                 prepare_public=None, sync_prepare=None,
+                 prepare_context=None, apply_public=None, sync_apply=None):
         """Consume before observation; save signed receipt before returning it."""
         bundle_pages = bundle_set = None
         request = protocol._verify("request", wire, issuer_public)
@@ -180,6 +192,25 @@ class DiagnosticJournal:
                     native_entry=native_entry)
                 return pages
             bundle_pages = collect_pages
+        # A local typed success witness is recorded only with the actual
+        # PREPARED response, under the same journal transaction as the sealed
+        # receipt. Old receipts are intentionally not upgraded to witnesses.
+        witness_context = None
+        if request["operation"] == protocol.PREPARE_OPERATION and callable(prepare_context) and callable(sync_prepare):
+            original_prepare = sync_prepare
+            def wrapped_prepare(target, baseline):
+                nonlocal witness_context
+                before = prepare_context()
+                result = original_prepare(target, baseline)
+                if isinstance(before, str) and protocol._HEX64.fullmatch(before):
+                    if before != prepare_context():
+                        return {"state": "UNPROVEN"}
+                    if result == {"state": "PREPARED", "target": target, "baseline": baseline}:
+                        witness_context = before
+                        return dict(result, owner_context=before)
+                return result
+            sync_prepare = wrapped_prepare
+
         def reserve(rid, digest):
             with self._lock():
                 state = self._load()
@@ -190,6 +221,32 @@ class DiagnosticJournal:
                     raise ValueError("journal clock moved backwards")
                 if rid in state["entries"]:
                     return False
+                if request["operation"] == protocol.APPLY_OPERATION:
+                    # An interrupted or unproven application blocks *new IDs*
+                    # as well as replay, including after normal retention.
+                    if "apply_block" in state or not callable(prepare_context):
+                        return False
+                    held = state["entries"].get(request["prepare_request_id"])
+                    if (not held or held["digest"] != request["prepare_digest"]
+                            or held["response"] is None or held["expires_at"] <= now
+                            or held.get("prepare_witness", {}).get("context") != request["owner_context"]
+                            or prepare_context() != request["owner_context"]):
+                        return False
+                    prepared_wire = _wire(held["request"])
+                    prepared = protocol._verify("request", prepared_wire, issuer_public)
+                    protocol._request(prepared, audience, now)
+                    if (prepared["operation"] != protocol.PREPARE_OPERATION
+                            or prepared["request_id"] != request["prepare_request_id"]
+                            or prepared["recipient"] != request["recipient"]
+                            or any(prepared[k] != request[k] for k in ("target", "baseline"))):
+                        return False
+                    protocol._require_prepare_authority(
+                        prepared, prepare_public=prepare_public, issuer_public=issuer_public,
+                        responder_public=responder_key.public_key(), sync_prepare=sync_prepare)
+                    verify_historical_receipt(
+                        _wire(held["response"]), request_wire=prepared_wire, issuer_public=issuer_public,
+                        responder_public=responder_key.public_key(), audience=audience, now=now)
+                    state["apply_block"] = digest
                 # Never prune an undelivered signed receipt. Retain interrupted
                 # reservations and acknowledged receipts past expiry; persisted
                 # high-water time prevents replay after pruning on clock rollback.
@@ -220,7 +277,8 @@ class DiagnosticJournal:
             palantir_box_summary=palantir_box_summary,
             palantir_pin_status=palantir_pin_status, native_entry=native_entry,
             bundle_pages=bundle_pages, sync_inventory=sync_inventory,
-            prepare_public=prepare_public, sync_prepare=sync_prepare)
+            prepare_public=prepare_public, sync_prepare=sync_prepare,
+            apply_public=apply_public, sync_apply=sync_apply)
         request = protocol._verify("request", wire, issuer_public)
         if protocol.RECIPIENT_FIELD in request:
             # Recipient-bound requests never produce a plaintext receipt: the
@@ -243,6 +301,16 @@ class DiagnosticJournal:
             if entry["digest"] != _digest(wire) or entry["response"] is not None:
                 raise ValueError("reservation changed")
             entry["response"] = reply.hex()
+            if (request["operation"] == protocol.PREPARE_OPERATION
+                    and witness_context is not None and data["snapshot"]["state"] == "PREPARED"
+                    and data["snapshot"].get("owner_context") == witness_context):
+                entry["prepare_witness"] = {"context": witness_context,
+                                            "receipt_digest": _digest(reply)}
+            if request["operation"] == protocol.APPLY_OPERATION:
+                if state.get("apply_block") != _digest(wire):
+                    raise ValueError("application reservation changed")
+                if data["snapshot"]["state"] in ("APPLIED_STOPPED", "REFUSED_NO_MUTATION"):
+                    del state["apply_block"]
             self._save_state(state)
         return reply
 
@@ -337,7 +405,8 @@ class DiagnosticJournal:
                  clock, fetch, transport, owner_status=None, paper_activity=None,
                  palantir_box_summary=None, palantir_pin_status=None, native_entry=None,
                  operations=None, sync_inventory=None,
-                 prepare_public=None, sync_prepare=None):
+                 prepare_public=None, sync_prepare=None,
+                 prepare_context=None, apply_public=None, sync_apply=None):
         """Drain pending replies first, then consume at most one new request.
 
         The caller provides the trusted local enable decision and pinned keys.
@@ -359,7 +428,9 @@ class DiagnosticJournal:
         if type(wires) is not list or len(wires) > 300:
             raise ValueError("unbounded request batch")
         with self._lock():
-            consumed = set(self._load()["entries"])
+            state = self._load()
+            consumed = set(state["entries"])
+            application_blocked = "apply_block" in state
         for wire in wires:
             try:
                 request = protocol._verify("request", wire, issuer_public)
@@ -379,6 +450,16 @@ class DiagnosticJournal:
                         sync_prepare=sync_prepare)
                 except ValueError:
                     continue
+            if request["operation"] == protocol.APPLY_OPERATION:
+                if operations is None or application_blocked:
+                    continue
+                try:
+                    protocol._require_apply_authority(
+                        request, apply_public=apply_public, prepare_public=prepare_public,
+                        issuer_public=issuer_public, responder_public=responder_key.public_key(),
+                        sync_apply=sync_apply)
+                except ValueError:
+                    continue
             if request["request_id"] in consumed:
                 continue
             self.process(wire, issuer_public=issuer_public,
@@ -388,7 +469,8 @@ class DiagnosticJournal:
                          palantir_box_summary=palantir_box_summary,
                           palantir_pin_status=palantir_pin_status, native_entry=native_entry,
                          sync_inventory=sync_inventory,
-                         prepare_public=prepare_public, sync_prepare=sync_prepare)
+                         prepare_public=prepare_public, sync_prepare=sync_prepare,
+                         prepare_context=prepare_context, apply_public=apply_public, sync_apply=sync_apply)
             return {"enabled": True, "observed": 1,
                     "delivered": delivered + self.deliver_pending(**delivery)}
         return {"enabled": True, "observed": 0, "delivered": delivered}

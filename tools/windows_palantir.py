@@ -29,6 +29,7 @@ from tools.palantir_snapshot_readers import (
 from tools.github_diagnostic_journal import DiagnosticJournal, MAX_STATE
 from tools.palantir_git_inventory import read_inventory
 from tools.palantir_git_prepare import prepare_revision
+from tools.palantir_git_apply import apply_revision, owner_context
 from tools.palantir_storage_guard import VOLUME_GUID, volume_identity
 from tools.windows_paper_owner import local_paper_root
 from tools.github_diagnostic_transport import GitHubDiagnosticTransport
@@ -328,9 +329,64 @@ def prepare_owner_revision(target, baseline, *, settings, directory, binding):
         return {"state": "UNPROVEN"}
 
 
+def validate_apply_binding(binding):
+    fields = {"version", "enabled", "owner_public", "owner_root", "min_free_bytes"}
+    if (type(binding) is not dict or set(binding) != fields
+            or type(binding["version"]) is not int or binding["version"] != 1
+            or binding["enabled"] is not True
+            or type(binding["owner_public"]) is not str
+            or not HEX64.fullmatch(binding["owner_public"])
+            or type(binding["min_free_bytes"]) is not int
+            or not 512 * 1024 * 1024 <= binding["min_free_bytes"] <= 2**50):
+        raise ValueError("invalid application binding")
+    value = binding["owner_root"]
+    if type(value) is not str or any(ord(c) < 32 for c in value):
+        raise ValueError("invalid application owner")
+    path = PureWindowsPath(value)
+    if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
+            or ".." in path.parts or path == PureWindowsPath(path.anchor)):
+        raise ValueError("invalid application owner")
+    return dict(binding)
+
+
+def preparation_context(settings, directory, binding):
+    try:
+        owner = local_paper_root(settings)
+        service = Path(binding["service_root"])
+        if volume_identity(service) == volume_identity(directory):
+            return None
+        return owner_context(owner, binding)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return None
+
+
+def apply_owner_revision(request, *, settings, directory, binding, apply_binding, clock):
+    """Actual execution remains separately disabled until local opt-in exists."""
+    try:
+        from tools.runtime_intent import expected_database_identity
+        root = local_paper_root(settings)
+        # Bind the running source and the pinned runtime DB to this exact
+        # primary owner. An old poller/pin cannot perform another release.
+        env = dict(os.environ)
+        def guard():
+            return (request["issued_at"] <= clock() < request["expires_at"]
+                    and root == local_paper_root(settings) == Path(apply_binding["owner_root"])
+                    and root == Path(__file__).resolve().parents[1]
+                    and settings["BYBITSCANNER_PALANTIR_BUILD_SHA"] == request["baseline"]
+                    and expected_database_identity(root, env) == settings["BYBITSCANNER_PALANTIR_DATABASE_IDENTITY"]
+                    and preparation_context(settings, directory, binding) == request["owner_context"])
+        if not guard():
+            return {"state": "REFUSED_NO_MUTATION"}
+        return apply_revision(request, root=root, binding=binding,
+                              min_free_bytes=apply_binding["min_free_bytes"],
+                              guard=guard, env=env)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        return {"state": "UNPROVEN"}
+
+
 def run_once(*, directory, settings, clock=lambda: int(time.time()),
              fetch=fetch_local, session_factory=requests.Session, journal_factory=WindowsJournal,
-             prepare_binding=None):
+             prepare_binding=None, apply_binding=None):
     if settings.get("BYBITSCANNER_PALANTIR_ENABLED") != "1":
         return {"enabled": False, "observed": 0, "delivered": 0}
     def required(name, regex):
@@ -373,7 +429,23 @@ def run_once(*, directory, settings, clock=lambda: int(time.time()),
             operations.add(protocol.PREPARE_OPERATION)
             prepare_args = dict(prepare_public=owner_public,
                 sync_prepare=lambda target, baseline: prepare_owner_revision(
-                    target, baseline, settings=settings, directory=directory, binding=binding))
+                    target, baseline, settings=settings, directory=directory, binding=binding),
+                prepare_context=lambda: preparation_context(settings, directory, binding))
+            if apply_binding is not None:
+                try:
+                    application = validate_apply_binding(apply_binding)
+                    apply_public = eddsa.import_public_key(bytes.fromhex(application["owner_public"]))
+                    protocol._key(apply_public, False)
+                    if apply_public in (owner_public, issuer, responder.public_key()):
+                        raise ValueError("independent apply key required")
+                except (ValueError, TypeError):
+                    pass
+                else:
+                    operations.add(protocol.APPLY_OPERATION)
+                    prepare_args.update(apply_public=apply_public,
+                        sync_apply=lambda request: apply_owner_revision(
+                            request, settings=settings, directory=directory, binding=binding,
+                            apply_binding=application, clock=clock))
 
     journal = journal_factory(directory)
     with session_factory() as session:
