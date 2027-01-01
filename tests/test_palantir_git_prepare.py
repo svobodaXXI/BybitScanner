@@ -72,8 +72,14 @@ def test_isolated_prepare_preserves_owner(tmp_path, monkeypatch):
 
     before = snapshot()
     real_runner = prepare.bounded_run
+    monkeypatch.setenv("BYBITSCANNER_PALANTIR_RESPONDER_SEED", "private-fixture")
+    monkeypatch.setenv("HTTPS_PROXY", "http://fixture.invalid")
 
     def fixture_runner(args, **kwargs):
+        assert "BYBITSCANNER_PALANTIR_RESPONDER_SEED" not in kwargs["env"]
+        assert "HTTPS_PROXY" not in kwargs["env"]
+        assert kwargs["env"]["TEMP"] == str(service)
+        assert kwargs["env"]["TMP"] == str(service)
         args = [
             str(owner) if arg == prepare.ORIGIN else
             "protocol.file.allow=always"
@@ -219,7 +225,9 @@ def test_lock_released_after_process_death(tmp_path, monkeypatch):
     if os.name != "nt":
         pytest.skip("Windows locking contract")
 
-    lock = tmp_path / "prepare.lock"
+    service = tmp_path / "service"
+    service.mkdir()
+    lock = service / "prepare.lock"
     ready = tmp_path / "ready"
 
     child = subprocess.Popen([
@@ -251,7 +259,7 @@ def test_lock_released_after_process_death(tmp_path, monkeypatch):
             time.sleep(0.05)
 
         assert prepare.prepare_revision(
-            "1" * 40, "2" * 40, service_root=tmp_path
+            "1" * 40, "2" * 40, service_root=service
         ) == {"state": "UNPROVEN"}
         assert not calls
 
@@ -261,7 +269,7 @@ def test_lock_released_after_process_death(tmp_path, monkeypatch):
         child.wait(timeout=10)
 
     assert prepare.prepare_revision(
-        "1" * 40, "2" * 40, service_root=tmp_path
+        "1" * 40, "2" * 40, service_root=service
     ) == {"state": "TEST_ENTERED"}
     assert calls == [True]
 
@@ -456,3 +464,18 @@ def test_untrusted_git_execution_or_history_rejected(tmp_path, monkeypatch, rela
     ) == {"state": "UNPROVEN"}
     assert {p.relative_to(stage): p.read_bytes()
             for p in stage.rglob("*") if p.is_file()} == before
+
+
+def test_foreign_root_contents_refused_without_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare, "storage_verified", lambda *a, **k: True)
+    project = tmp_path / "owner-project"
+    project.mkdir()
+    original = project / "notes.txt"
+    original.write_bytes(b"keep")
+    monkeypatch.setattr(prepare, "bounded_run",
+                        lambda *a, **k: pytest.fail("Git started for mixed service root"))
+    assert prepare.prepare_revision(
+        "1" * 40, "2" * 40, service_root=tmp_path
+    ) == {"state": "UNPROVEN"}
+    assert list(tmp_path.iterdir()) == [project]
+    assert original.read_bytes() == b"keep"

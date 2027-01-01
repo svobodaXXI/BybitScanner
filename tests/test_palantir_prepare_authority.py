@@ -176,3 +176,121 @@ def test_separate_pc_route_uses_exact_owner_signed_request(ctx):
         protocol.authorize_prepare(
             dict(payload, audience=protocol.VPS_DIAGNOSTIC_AUDIENCE), owner_key=owner,
             audience=protocol.VPS_DIAGNOSTIC_AUDIENCE, now=NOW)
+
+
+def _binding(owner):
+    return {"version": 1, "enabled": True,
+            "owner_public": owner.public_key().export_key(format="raw").hex(),
+            "service_root": "P:\\Palantir", "backing_image": "C:\\Private\\isolated.vhd",
+            "volume_guid": "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\",
+            "max_bytes": 4 * 1024**3}
+
+
+def test_host_preparation_requires_local_opt_in_and_signed_operation(ctx, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from pathlib import Path
+    from tools import windows_palantir as agent
+
+    journal, _, _, wire, _, verify, issuer, owner, responder, calls = ctx
+    binding = _binding(owner)
+    values = {"ENABLED": "1", "AUDIENCE": AUDIENCE,
+              "ISSUER_PUBLIC": issuer.public_key().export_key(format="raw").hex(),
+              "RESPONDER_SEED": responder.seed.hex(), "BUILD_SHA": TARGET,
+              "DATABASE_IDENTITY": "d" * 64, "GITHUB_TOKEN": "fixture",
+              "PREPARE_ENABLED": "1"}
+    settings = {"BYBITSCANNER_PALANTIR_" + name: value for name, value in values.items()}
+    service = Path(binding["service_root"])
+    owner_root = journal.directory / "owner"
+    monkeypatch.setattr(agent, "local_paper_root", lambda _: owner_root)
+    monkeypatch.setattr(agent, "volume_identity",
+                        lambda path: "service-volume" if path == service else "owner-volume")
+    monkeypatch.setattr(agent, "read_inventory",
+                        lambda root: {"state": "OBSERVED", "head": BASELINE,
+                                      "stable_cached": BASELINE})
+    def executor(target, baseline, **kwargs):
+        calls.append((target, baseline))
+        assert kwargs == dict(service_root=service, expected_guid=binding["volume_guid"],
+                              max_bytes=binding["max_bytes"], backing_image=binding["backing_image"])
+        return PREPARED
+    monkeypatch.setattr(agent, "prepare_revision", executor)
+    posted = []
+    class Transport:
+        def requests(self, now):
+            return [wire]
+        def post(self, request, response):
+            posted.append((request, response))
+            return True
+
+    monkeypatch.setattr(agent, "GitHubDiagnosticTransport", lambda **_: Transport())
+    kw = dict(directory=journal.directory, settings=settings, clock=lambda: NOW,
+              fetch=lambda _: pytest.fail("unexpected PAPER read"),
+              journal_factory=lambda _: journal,
+              session_factory=lambda: nullcontext(SimpleNamespace(request=None, trust_env=True)))
+    assert agent.run_once(**kw)["observed"] == 0
+    assert agent.run_once(**kw, prepare_binding=dict(binding, enabled=False))["observed"] == 0
+    assert agent.run_once(**kw, prepare_binding=dict(
+        binding, owner_public=values["ISSUER_PUBLIC"]))["observed"] == 0
+    assert calls == [] and posted == []
+
+    result = agent.run_once(**kw, prepare_binding=binding)
+    assert result == {"enabled": True, "observed": 1, "delivered": 1}
+    assert calls == [(TARGET, BASELINE)]
+    assert len(posted) == 1 and posted[0][0] == wire
+    assert hpke.open_response(posted[0][1], **verify)["snapshot"] == PREPARED
+    assert agent.run_once(**kw, prepare_binding=binding)["observed"] == 0
+    assert calls == [(TARGET, BASELINE)]
+
+
+@pytest.mark.parametrize("defect", ["owner_volume", "journal_volume", "unknown_baseline", "unproven_inventory"])
+def test_prepare_refuses_owner_or_journal_storage_and_unobserved_baseline(ctx, monkeypatch, defect):
+    from pathlib import Path
+    from tools import windows_palantir as agent
+
+    journal, _, _, _, _, _, _, owner, _, _ = ctx
+    binding = _binding(owner)
+    service, owner_root = Path(binding["service_root"]), journal.directory / "owner"
+    monkeypatch.setattr(agent, "local_paper_root", lambda _: owner_root)
+    def volume(path):
+        if (path == service or (defect == "owner_volume" and path == owner_root)
+                or (defect == "journal_volume" and path == journal.directory)):
+            return "service"
+        return "other"
+    monkeypatch.setattr(agent, "volume_identity", volume)
+    snapshot = {"state": "OBSERVED", "head": BASELINE, "stable_cached": BASELINE}
+    if defect == "unknown_baseline":
+        snapshot.update(head=TARGET, stable_cached=TARGET)
+    if defect == "unproven_inventory":
+        snapshot = {"state": "UNPROVEN"}
+    monkeypatch.setattr(agent, "read_inventory", lambda _: snapshot)
+    monkeypatch.setattr(agent, "prepare_revision", lambda *a, **k: pytest.fail("unexpected Git"))
+    assert agent.prepare_owner_revision(TARGET, BASELINE, settings={}, directory=journal.directory,
+                                        binding=binding) == {"state": "UNPROVEN"}
+
+
+def test_poll_binding_is_private_optional_and_never_implicitly_enabled(ctx, tmp_path, monkeypatch):
+    import json
+    from tools import windows_palantir_poller as poller
+    _, _, _, _, _, _, _, owner, _, _ = ctx
+    root = tmp_path / "poller"
+    root.mkdir()
+    binding = _binding(owner)
+    cfg = root / poller.PREPARE_BINDING_NAME
+    private_calls = []
+    private = lambda path, directory=False: private_calls.append(path)
+    assert poller.load_prepare_binding(root, private=private) is None
+    assert not private_calls
+    cfg.write_text(json.dumps(binding), encoding="utf-8")
+    assert poller.load_prepare_binding(root, private=private) == binding
+    assert cfg in private_calls
+    def denied(*a, **k):
+        raise ValueError("unprotected")
+    assert poller.load_prepare_binding(root, private=denied) is None
+    cfg.write_text(json.dumps(dict(binding, enabled=False)), encoding="utf-8")
+    assert poller.load_prepare_binding(root, private=private) is None
+    cfg.write_text(json.dumps(binding), encoding="utf-8")
+    called = []
+    poller.poll(root, loader=lambda _: {},
+                prepare_loader=lambda path: poller.load_prepare_binding(path, private=private),
+                runner=lambda **kwargs: called.append(kwargs) or {"enabled": True})
+    assert called[0]["prepare_binding"] == binding

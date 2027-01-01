@@ -17,6 +17,7 @@ on:
       - 'tools/palantir_git_inventory.py'
       - 'tools/palantir_git_prepare.py'
       - 'tools/palantir_storage_guard.py'
+      - 'tests/test_palantir_storage_guard.py'
       - 'tests/test_palantir_git_prepare.py'
       - 'tests/test_palantir_prepare_authority.py'
       - 'tools/windows_paper_owner.py'
@@ -69,4 +70,19 @@ jobs:
       - name: Install focused test dependencies
         run: python -m pip install pytest pycryptodome==3.23.0 requests==2.34.2
       - name: Windows receipt and ACL tests
-        run: python -m pytest -q tests/test_windows_palantir.py tests/test_windows_palantir_poller.py tests/test_windows_palantir_control.py tests/test_palantir_hpke_envelope.py tests/test_palantir_bundle.py tests/test_palantir_git_inventory.py tests/test_palantir_git_prepare.py tests/test_palantir_prepare_authority.py
+        run: python -m pytest -q tests/test_windows_palantir.py tests/test_windows_palantir_poller.py tests/test_windows_palantir_control.py tests/test_palantir_hpke_envelope.py tests/test_palantir_bundle.py tests/test_palantir_git_inventory.py tests/test_palantir_git_prepare.py tests/test_palantir_prepare_authority.py tests/test_palantir_storage_guard.py
+
+  windows-storage:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      PALANTIR_TEST_VHD_FIXTURE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install focused test dependencies
+        run: python -m pip install pytest pycryptodome==3.23.0 requests==2.34.2
+      - name: Verify storage boundary on a disposable fixed VHD
+        run: python -m pytest -q tests/test_palantir_storage_guard.py

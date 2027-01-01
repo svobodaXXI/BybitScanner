@@ -17,7 +17,7 @@ FETCH_REF = "refs/heads/palantir-incoming"
 
 def prepare_revision(
     target, baseline, *, service_root,
-    expected_guid=None, max_bytes=None,
+    expected_guid=None, max_bytes=None, backing_image=None,
 ):
     """Serialize preparation; contention fails closed."""
     if os.name != "nt" or not all(
@@ -29,10 +29,16 @@ def prepare_revision(
     import msvcrt
 
     try:
-        root = Path(service_root).resolve(strict=True)
+        root = Path(service_root)
         if not storage_verified(
-            root, expected_guid=expected_guid, max_bytes=max_bytes
+            root, expected_guid=expected_guid, max_bytes=max_bytes,
+            backing_image=backing_image,
         ):
+            return {"state": "UNPROVEN"}
+        root = root.resolve(strict=True)
+        # The dedicated directory may not contain other projects or data.
+        if any(entry.name not in ("prepare.lock", "repository.git")
+               for entry in root.iterdir()):
             return {"state": "UNPROVEN"}
 
         lock = root / "prepare.lock"
@@ -79,10 +85,13 @@ def _prepare_revision(target, baseline, *, service_root):
         if not root.is_dir():
             return {"state": "UNPROVEN"}
 
-        env = {
-            k: v for k, v in os.environ.items()
-            if not k.upper().startswith("GIT_")
-        }
+        # No diagnostic keys, PATs, proxy settings or arbitrary inherited
+        # Git configuration reach the isolated subprocess tree.
+        allowed_env = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH",
+                       "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS",
+                       "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+                       "PROCESSOR_LEVEL", "PROCESSOR_REVISION"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed_env}
         env.update(
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
@@ -90,6 +99,7 @@ def _prepare_revision(target, baseline, *, service_root):
             GIT_OPTIONAL_LOCKS="0",
             GIT_NO_LAZY_FETCH="1",
             GIT_ATTR_NOSYSTEM="1",
+            TEMP=str(root), TMP=str(root), TMPDIR=str(root),
         )
 
         executable = shutil.which("git")
