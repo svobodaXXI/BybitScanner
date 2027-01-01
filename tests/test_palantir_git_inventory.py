@@ -117,3 +117,56 @@ def test_journal_inventory_receipt_survives_restart(tmp_path, participants):
                               responder_public=responder.public_key(), recipient_key=recipient,
                               audience=public["audience"], expected_request_wire=wire,
                               now=NOW)["snapshot"] == SUMMARY
+
+
+def test_inventory_preserves_owner_data(tmp_path, monkeypatch):
+    import subprocess
+    from tools.palantir_git_inventory import read_inventory, TRACKING
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Isolate test fixture from machine-level configuration.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    root = tmp_path / "repo"
+    root.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args])
+    git("init")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    (root / "tracked.txt").write_text("base")
+    (root / ".gitignore").write_text("private.txt\n")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD").decode().strip()
+    git("remote", "add", "origin", "https://github.com/svobodaXXI/BybitScanner.git")
+    git("update-ref", TRACKING, base)
+    (root / "tracked.txt").write_text("stash")
+    git("stash", "push")
+    git("commit", "--allow-empty", "-m", "unpublished")
+    (root / "tracked.txt").write_text("owner edits")
+    (root / "untracked.txt").write_text("owner work")
+    (root / "private.txt").write_text("ignored owner work")
+    linked = tmp_path / "linked"
+    git("worktree", "add", "--detach", str(linked), base)
+    (linked / "tracked.txt").write_text("linked owner edits")
+    def protected():
+        return (git("show-ref"), git("worktree", "list", "--porcelain"),
+                git("stash", "list"), (root / ".git/index").read_bytes(),
+                tuple((root / p).read_bytes() for p in
+                      ("tracked.txt", "untracked.txt", "private.txt")),
+                (linked / "tracked.txt").read_bytes())
+    before = protected()
+    result = read_inventory(root)
+    assert result["state"] == "OBSERVED"
+    assert result["tracked_dirty"] == 1
+    assert result["untracked"] == 1
+    assert result["worktrees"] == 2
+    assert result["stashes"] == 1
+    assert result["head"] != result["stable"]
+    assert protected() == before
+    git("config", "filter.owner.clean", "unexpected-external-command")
+    assert read_inventory(root) == {"state": "UNPROVEN"}
+    assert protected() == before
