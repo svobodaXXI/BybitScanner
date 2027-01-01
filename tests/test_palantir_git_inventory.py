@@ -1,0 +1,56 @@
+import pytest
+from Crypto.PublicKey import ECC
+from tools import github_diagnostic_protocol as protocol
+from tools import palantir_hpke_envelope as hpke
+from tools.github_diagnostic_issuer import make_request
+
+NOW = 1800000000
+OP = "palantir_sync_inventory"
+SUMMARY = {"state": "OBSERVED", "head": "1"*40, "stable": "2"*40,
+           "tracked_dirty": 0, "untracked": 3, "worktrees": 2,
+           "stashes": 1, "truncated": True}
+
+
+@pytest.fixture
+def participants():
+    issuer = ECC.generate(curve="Ed25519")
+    responder = ECC.generate(curve="Ed25519")
+    recipient = ECC.generate(curve="Curve25519")
+    public = {"audience": "a"*32,
+              "issuer_public": issuer.public_key().export_key(format="raw").hex(),
+              "responder_public": responder.public_key().export_key(format="raw").hex()}
+    request = {"request_id": "b"*32, "issued_at": NOW, "expires_at": NOW+60,
+               "operation": OP, "recipient": recipient.public_key().export_key(format="raw").hex()}
+    return issuer, responder, recipient, public, request
+
+
+def test_sealed_roundtrip(participants):
+    issuer, responder, recipient, public, request = participants
+    wire = make_request(public, request, issuer.seed.hex(), NOW)
+    payload = protocol._verify("request", wire, issuer.public_key())
+    reply = hpke.seal_response(snapshot=SUMMARY, request=payload, request_wire=wire,
+                               responder_key=responder, recipient_public=recipient.public_key(),
+                               audience=public["audience"], observed_at=NOW)
+    assert b"tracked_dirty" not in reply
+    assert hpke.open_response(reply, issuer_public=issuer.public_key(),
+                              responder_public=responder.public_key(), recipient_key=recipient,
+                              audience=public["audience"], expected_request_wire=wire,
+                              now=NOW)["snapshot"] == SUMMARY
+
+
+def test_requires_recipient_and_pc_audience(participants):
+    issuer, _, _, public, request = participants
+    with pytest.raises(ValueError):
+        make_request(public, {k:v for k,v in request.items() if k != "recipient"},
+                     issuer.seed.hex(), NOW)
+    with pytest.raises(ValueError):
+        make_request(dict(public, audience=protocol.VPS_DIAGNOSTIC_AUDIENCE),
+                     request, issuer.seed.hex(), NOW)
+
+
+@pytest.mark.parametrize("change", [{"truncated": False}, {"untracked": -1},
+                                    {"worktrees": 0}, {"head": "secret"},
+                                    {"command": "git reset"}, {"stashes": True}])
+def test_invalid_summary(change):
+    with pytest.raises(ValueError):
+        protocol._safe_sync_inventory(dict(SUMMARY, **change))
