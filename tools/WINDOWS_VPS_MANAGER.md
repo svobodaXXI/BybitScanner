@@ -228,3 +228,32 @@ GitHub CI покрывает сборку Windows EXE и изолированн�
 Реальный проход из GUI, PowerShell и Termius до VPS не считается доказанным
 без отдельной приёмки на установленной версии. До разрешённого merge/deploy
 этот интерфейс нельзя использовать для рабочего VPS.
+
+
+### Offline PAPER STOP after an unclean Windows shutdown
+
+If Windows lost power with the Robot durable epoch still RUNNING, normal STOP
+and EDITOR_ONLY release remain fail-closed. Do not start the backend just to
+repair the epoch, manually modify SQLite or kill unrelated processes.
+
+For an explicitly owner-approved recovery, use the verified compatible source
+checkout's `python -m tools.windows_offline_stop` with the **actual installed
+PAPER root**, its owner environment and these mandatory parameters:
+
+- `--root`: absolute installed PAPER root (not the editor checkout).
+- `--expected-build-sha`: exact clean installed build identity.
+- `--expected-database-identity`: expected PAPER database identity.
+- `--expected-robot-version` and `--expected-robot-updated-ms`: exact observed stale epoch.
+
+Without `--execute` the utility only proves the recovery predicates. It reserves
+the existing lifecycle lock and both exclusive loopback ports; checks the
+process census and uses the existing SQLiteStore shutdown predicate with a
+writer reservation. The database must already exist with the current schema.
+The canonical predicate can refuse evidence which passed a legacy quiescence
+probe, including ambiguous APPROVED candidates. An offline recovery is not a
+Close All, does not disable Autopilot or alter candidates/orders, and cannot
+clear RECONCILIATION_REQUIRED. No runtime is started. Only after separate owner
+approval may the exact command run with `--execute` to atomically restore Robot
+and Scanner STOPPED. On any refusal or ambiguous result, inspect the durable
+epoch again; never retry the mutation blindly. Then independently re-prove
+normal release admission. This tool is not an implicit part of release update.
