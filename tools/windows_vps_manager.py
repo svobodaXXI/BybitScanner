@@ -981,6 +981,91 @@ def run_cli(options: argparse.Namespace) -> int:
     return 0
 
 
+def journal_event(owner, event, label, request="", target=None):
+    journal = getattr(owner, "session_journal", None)
+    if journal is not None:
+        journal.add(event, target or owner.target.get(), label, request)
+
+
+def confirm_owner(owner, label, title, text, *, target=None):
+    accepted = messagebox.askyesno(title, text)
+    journal_event(owner, "CONFIRMED" if accepted else "CANCELLED", label, target=target)
+    return accepted
+
+
+def switch_probe(target, root, route):
+    """Fixed read-only probe on the pinned bound PC or SSH route."""
+    import json
+    from tools.command_center_switch import Evidence, SwitchBlocked
+    if target == "PC":
+        if local_paper_root() != root:
+            raise SwitchBlocked("PC_BINDING_CHANGED")
+        launcher = root / "command_center_runtime.bat"
+        if not launcher.is_file() or launcher.is_symlink():
+            raise SwitchBlocked("PC_PROBE_NOT_INSTALLED")
+        reply = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(launcher), "switch-observe"], cwd=str(root),
+            capture_output=True, text=True, errors="replace", timeout=45,
+            stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, check=False)
+    elif target == "VPS":
+        command = ssh_command(route[0], route[1], "Состояние", route[2])
+        command[-1] = f"cd {PROJECT} && {VENV} -m tools.command_center_switch_probe"
+        reply, _ = run_readonly_ssh_with_laptop_agent_recovery(
+            command, capture_output=True, text=True, errors="replace", timeout=45,
+            stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, check=False)
+    else:
+        raise SwitchBlocked("INVALID_CONTOUR")
+    if reply.returncode != 0:
+        raise SwitchBlocked("OBSERVATION_UNPROVEN")
+    return Evidence.parse(json.loads(reply.stdout))
+
+
+def switch_action(target, action, evidence, root, route, origin, request_notice):
+    """Call only the established owner launchers / detached UUID protocol."""
+    from tools.command_center_switch import SwitchBlocked
+    if action not in ("stop", "start"):
+        raise SwitchBlocked("INVALID_SWITCH_ACTION")
+    if target == "PC":
+        if local_paper_root() != root:
+            raise SwitchBlocked("PC_BINDING_CHANGED")
+        launcher = root / ("stop_robot_runtime.bat" if action == "stop" else "start_robot_runtime.bat")
+        if not launcher.is_file() or launcher.is_symlink():
+            raise SwitchBlocked("PC_LAUNCHER_UNPROVEN")
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(launcher), *([] if action == "stop" else ["ALL"])],
+            cwd=str(root), capture_output=True, text=True, errors="replace",
+            timeout=600, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, check=False)
+        return result.returncode == 0
+    if target != "VPS" or recover_pending_request()[0]:
+        raise SwitchBlocked("VPS_OWNER_REQUEST_PENDING_OR_INVALID")
+    request = uuid.uuid4().hex
+    command = control_ssh_command(*route, action, sha=evidence.build,
+                                  request_id=request, origin=origin)
+    # The canonical function's positional order is host, user, key, operation.
+    confirmed, _ = precheck_laptop_owner_submit(command)
+    if not confirmed:
+        raise SwitchBlocked("VPS_SUBMISSION_NOT_SENT")
+    remember_request_id(request, action=action, sha=evidence.build)
+    request_notice(request, action)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                timeout=35, stdin=subprocess.DEVNULL,
+                                creationflags=NO_WINDOW, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        result = subprocess.CompletedProcess(command, 255, stdout="", stderr="")
+    submitted = (result.returncode == 0
+                 and "REQUEST_ID=" + request in result.stdout.splitlines()
+                 and any(line.startswith("SUBMISSION=ACCEPTED") for line in result.stdout.splitlines()))
+    status_command = [*command[:-1], CONTROL_MODULE + " status " + request
+                      + (" --verify-start " + evidence.build if action == "start" else "")]
+    state, details = watch_owner_request(status_command, request, initially_submitted=submitted)
+    if state in ("success", "degraded", "failed"):
+        mark_request_terminal(request)
+    return (state == "success" and "REQUEST_ID=" + request in details.splitlines()
+            and f"DESCRIPTION=BybitScanner {action} {evidence.build} origin={origin}"
+                in details.splitlines())
+
+
 class OverviewTracker:
     """One bounded read per target; observations never carry command authority."""
     def __init__(self):
@@ -1040,6 +1125,11 @@ class VPSManager(tk.Tk):
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.busy = False
         self._copy_seq = 0
+        from tools.command_center_session import SessionJournal
+        self.session_journal = SessionJournal()
+        self.switch_cache = None
+        self.switch_pending = False
+        self.switch_generation = 0
         top = ttk.Frame(self, padding=12)
         top.pack(fill="x")
         self.target = tk.StringVar(value="VPS")
@@ -1048,6 +1138,10 @@ class VPSManager(tk.Tk):
         ttk.Label(selector, text="\u041a\u043e\u043d\u0442\u0443\u0440:").pack(side="left")
         self.target_buttons = []
         for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
+            if value == "VPS":
+                self.switch_button = ttk.Button(selector, text="Переключить", command=self.run_switch)
+                self.switch_button.pack(side="left", padx=8)
+                self.switch_button.state(["disabled"])
             button = ttk.Radiobutton(
                 selector, text=label, value=value,
                 variable=self.target, command=self.target_changed
@@ -1115,7 +1209,7 @@ class VPSManager(tk.Tk):
             entry.pack(side="left", padx=6)
             entry.bind("<Control-KeyPress>", self.paste_sha_hotkey)
             ttk.Button(update_form, text="Вставить SHA",
-                       command=lambda target=entry: self.paste_sha(target)).pack(side="left")
+                       command=lambda target=entry: self.session_click("Вставить SHA", lambda: self.paste_sha(target))).pack(side="left")
             self.sha_entry = entry
 
         id_controls = ttk.Frame(groups["Диагностика"])
@@ -1126,17 +1220,19 @@ class VPSManager(tk.Tk):
         self.request_id_entry.pack(side="left", padx=6)
         self.request_id_entry.bind("<Control-KeyPress>", self.paste_request_id_hotkey)
         ttk.Button(id_controls, text="Вставить ID",
-                   command=self.paste_request_id).pack(side="left", padx=6)
+                   command=lambda: self.session_click("Вставить ID", self.paste_request_id)).pack(side="left", padx=6)
         self.buttons = list(self.target_buttons)
         counts = dict.fromkeys(groups, 3)
 
-        def add_button(category, label, command):
+        def add_button(category, label, command, *, disable_busy=True):
             index = counts[category]
-            button = ttk.Button(groups[category], text=label, command=command)
+            button = ttk.Button(groups[category], text=label,
+                                command=lambda: self.session_click(label, command))
             button.grid(row=index // 3, column=index % 3,
                         padx=(0, 7), pady=3, sticky="ew")
             counts[category] += 1
-            self.buttons.append(button)
+            if disable_busy:
+                self.buttons.append(button)
 
         action_groups = {
             "Состояние": "Монолит",
@@ -1174,6 +1270,8 @@ class VPSManager(tk.Tk):
         ):
             add_button("Диагностика", label,
                        lambda selected=mode: self.run_control(selected))
+        add_button("Диагностика", "Скопировать журнал сеанса", self.copy_session,
+                   disable_busy=False)
         add_button("Настройки", "Обновление приложения", self.update_desktop)
         ttk.Label(self, text="Журнал (только чтение)", padding=(12, 3)).pack(anchor="w")
         frame = ttk.Frame(self, padding=(12, 0, 12, 12))
@@ -1185,12 +1283,115 @@ class VPSManager(tk.Tk):
         scrollbar.pack(side="right", fill="y")
         self.after(100, self.drain)
         self.after(1000, self.refresh_overviews)
+        self.after(1500, self.refresh_switch)
         pending_id, pending_action, _ = recover_pending_request()
         if pending_id and pending_action:
             # Same local UUID, read-only status. Never replay submit on relaunch.
             self.after(200, lambda: self.run_control("resume") if self.target.get() == "VPS" else None)
         else:
             self.after(200, lambda: self.run_control("preflight") if self.target.get() == "VPS" else None)
+
+    def session_click(self, label, callback):
+        journal_event(self, "CLICK", label)
+        return callback()
+
+    def copy_session(self):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self.session_journal.render())
+            self.update_idletasks()
+            self.write("Журнал сеанса скопирован.")
+        except tk.TclError:
+            messagebox.showerror("Диагностика", "Не удалось скопировать журнал сеанса")
+
+    def refresh_switch(self):
+        self.poll_switch()
+        self.after(30000, self.refresh_switch)
+
+    def poll_switch(self):
+        if self.busy or self.switch_pending:
+            return
+        try:
+            root = local_paper_root()
+            route = self.overview_route("VPS")
+        except ValueError:
+            self.switch_cache = None
+            return
+        self.switch_pending = True
+        stamp = time.monotonic()
+        generation = self.switch_generation
+        def collect():
+            try:
+                pair = {target: switch_probe(target, root, route)
+                        for target in ("PC", "VPS")}
+            except Exception:
+                pair = None
+            self.events.put(("switch-observation", (generation, root, route, stamp, pair)))
+        threading.Thread(target=collect, daemon=True).start()
+
+    def switch_plan(self):
+        from tools.command_center_switch import direction
+        cache = self.switch_cache
+        if (self.busy or cache is None or time.monotonic() - cache[3] > 60
+                or cache[2] != self.overview_route("VPS")):
+            return None
+        return direction(cache[4])
+
+    def update_switch_button(self):
+        plan = self.switch_plan()
+        self.switch_button.configure(text=("Переключить →" if plan == ("PC", "VPS")
+                                           else "← Переключить" if plan else "Переключить"))
+        self.switch_button.state(["!disabled"] if plan else ["disabled"])
+
+    def run_switch(self):
+        from tools.command_center_switch import transfer, SwitchBlocked
+        journal_event(self, "CLICK", "Переключить", target="PC/VPS")
+        plan = self.switch_plan()
+        if plan is None:
+            return
+        _, root, route, _, pair = self.switch_cache
+        try:
+            if local_paper_root() != root or recover_pending_request()[0]:
+                raise SwitchBlocked("OWNER_BINDING_OR_PENDING_REQUEST")
+        except (ValueError, SwitchBlocked):
+            messagebox.showerror("Переключение", "Привязка или предыдущая операция не доказана.")
+            return
+        source, target = plan
+        arrow = source + " → " + target
+        if not confirm_owner(self, "Переключить " + arrow, "Подтверждение PAPER",
+                             f"Переключить {arrow}?\n"
+                             "Штатно остановить исходный PAPER-контур, доказать STOPPED, "
+                             "затем запустить целевой. Базы независимы. "
+                             "Без Close All, без повторов и автоматического восстановления. "
+                             "PAPER_AUTO отдельно не включается.",
+                             target="PC/VPS"):
+            return
+        if self.switch_plan() != plan or self.overview_route("VPS") != route:
+            return
+        self.busy = True
+        self.switch_generation += 1
+        self.switch_cache = None
+        self.command_target = "PC/VPS"
+        self.status.set("Переключение: " + arrow)
+        for button in self.buttons:
+            button.state(["disabled"])
+        self.update_switch_button()
+        origin = self.origin
+        def worker():
+            try:
+                result = transfer(
+                    pair,
+                    lambda contour: switch_probe(contour, root, route),
+                    lambda contour, evidence: switch_action(contour, "stop", evidence, root,
+                        route, origin, lambda req, act: self.events.put(("switch-request", (req, act)))),
+                    lambda contour, evidence: switch_action(contour, "start", evidence, root,
+                        route, origin, lambda req, act: self.events.put(("switch-request", (req, act)))),
+                    progress=lambda phase: self.events.put(("switch-progress", phase)))
+                self.events.put(("switch-complete", result))
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, SwitchBlocked) else type(exc).__name__
+                self.events.put(("unproven", "SWITCH_BLOCKED=" + reason + "; no retry"))
+        threading.Thread(target=worker, daemon=True).start()
 
     def overview_route(self, target):
         return () if target == "PC" else (self.host.get(), self.user.get(), self.key.get())
@@ -1286,6 +1487,7 @@ class VPSManager(tk.Tk):
 
     def target_changed(self) -> None:
         """Select the command destination without changing either runtime."""
+        journal_event(self, "SELECT", "Контур")
         self.status.set("Управление: " + self.target.get())
         self.write("Контур: " + self.target.get() + " · требуется новое наблюдение")
 
@@ -1293,7 +1495,7 @@ class VPSManager(tk.Tk):
         """Update ONLY this local manager, never call owner VPS monolith."""
         if self.busy:
             return
-        if not messagebox.askyesno("Обновление VPS Manager",
+        if not confirm_owner(self, "Обновление приложения", "Обновление VPS Manager",
                                   "Проверить и установить опубликованный релиз VPS Manager?"):
             return
         self.busy = True
@@ -1321,6 +1523,7 @@ class VPSManager(tk.Tk):
 
     def copy_result(self, result: str, tag: str | None = None) -> None:
         """Copy one finished action and visibly acknowledge a successful click."""
+        journal_event(self, "CLICK", "Скопировать результат")
         try:
             self.clipboard_clear()
             self.clipboard_append(result)
@@ -1403,6 +1606,7 @@ class VPSManager(tk.Tk):
     def paste_sha_hotkey(self, event: tk.Event) -> str | None:
         if (event.keysym.casefold() in ("v", "cyrillic_em")
                 or event.keycode == 86):
+            journal_event(self, "CLICK", "Вставить SHA (Ctrl+V)")
             self.paste_sha(event.widget)
             return "break"
         return None
@@ -1443,6 +1647,7 @@ class VPSManager(tk.Tk):
         """Handle Ctrl+V regardless of English or Russian keyboard layout."""
         if (event.keysym.casefold() in ("v", "cyrillic_em")
                 or event.keycode == 86):
+            journal_event(self, "CLICK", "Вставить ID (Ctrl+V)")
             self.paste_request_id()
             return "break"
         return None
@@ -1509,7 +1714,7 @@ class VPSManager(tk.Tk):
                 return
             suffix = ("После установки запустить PAPER ALL." if mode == "update-and-start"
                       else "После установки ядро останется остановленным.")
-            if not messagebox.askyesno("Подтверждение PAPER", 
+            if not confirm_owner(self, mode, "Подтверждение PAPER", 
                     f"ПК: {root}\nУстановить точный stable SHA {sha}?\n"
                     "Штатный STOP; открытые сделки не закрываются принудительно. "
                     "При отказе или неизвестном результате повторов нет. " + suffix):
@@ -1550,7 +1755,7 @@ class VPSManager(tk.Tk):
             messagebox.showerror("PC", "Canonical launcher not found.")
             return
         warning = component_confirmation(mode, "ПК")
-        if not messagebox.askyesno(
+        if not confirm_owner(self, mode,
             "PAPER", f"ПК: {root}\n" + (warning or f"Execute {mode} on local PC?")
         ):
             return
@@ -1657,7 +1862,7 @@ class VPSManager(tk.Tk):
             messagebox.showerror("VPS Manager", str(exc))
             return
         if mode in CONTROL_ACTIONS.values():
-            if not messagebox.askyesno(
+            if not confirm_owner(self, mode,
                 "Подтверждение PAPER", component_confirmation(mode, "VPS")
                 or f"Отправить на VPS действие {mode} для {sha}?"):
                 return
@@ -1839,6 +2044,28 @@ class VPSManager(tk.Tk):
                     ticket, payload = result
                     self.accept_overview(target, ticket, payload)
                     continue
+                if kind == "switch-observation":
+                    generation, root, route, stamp, pair = result
+                    self.switch_pending = False
+                    if not self.busy and generation == self.switch_generation:
+                        self.switch_cache = (generation, root, route, stamp, pair)
+                    continue
+                if kind == "switch-progress":
+                    journal_event(self, "PHASE", result, target="PC/VPS")
+                    self.status.set(result)
+                    self.write(result)
+                    continue
+                if kind == "switch-request":
+                    request, action = result
+                    self.last_request_id = request
+                    self.request_id.set(request)
+                    journal_event(self, "PHASE", action, request, target="VPS")
+                    self.write("VPS REQUEST_ID=" + request)
+                    continue
+                if kind == "switch-complete":
+                    self.target.set(result)
+                    result = "SWITCH_OBSERVED=" + result + " · приёмка владельцем отдельно"
+                    kind = "success"
                 if kind == "desktop-update-handoff":
                     self.write("Обновление проверено; передаю запуск новой версии.")
                     self.destroy()
@@ -1846,9 +2073,19 @@ class VPSManager(tk.Tk):
                 if self.command_target is not None:
                     # Invalidate only the contour that owned this operation.
                     # A read started before its completion cannot restore stale data.
-                    self.invalidate_overview(self.command_target)
+                    for contour in (("PC", "VPS") if self.command_target == "PC/VPS"
+                                    else (self.command_target,)):
+                        self.invalidate_overview(contour)
                     self.after(100, self.poll_overviews)
+                request = re.search(r"(?m)^REQUEST_ID=([0-9a-f]{32})$", result) if isinstance(result, str) else None
+                switch_code = re.fullmatch(r"SWITCH_BLOCKED=([A-Z_]{1,80}); no retry", result) if isinstance(result, str) else None
+                journal_event(self, "RESULT", kind + (": " + switch_code.group(1) if switch_code else ""), request.group(1) if request else "",
+                              target=self.command_target)
                 self.command_target = None
+                if hasattr(self, "switch_cache"):
+                    self.switch_generation += 1
+                    self.switch_cache = None
+                    self.after(100, self.poll_switch)
                 self.write_result(result)
                 self.busy = False
                 labels = {
@@ -1869,6 +2106,8 @@ class VPSManager(tk.Tk):
                     button.state(["!disabled"])
         except queue.Empty:
             pass
+        if hasattr(self, "switch_button"):
+            self.update_switch_button()
         self.after(100, self.drain)
 
 
