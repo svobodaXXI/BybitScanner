@@ -32,6 +32,10 @@ RECIPIENT_FIELD = "recipient"
 PREPARE_OPERATION = "palantir_sync_prepare"
 PREPARE_AUTHORIZATION = "prepare_authorization"
 PREPARE_FIELDS = {"target", "baseline", PREPARE_AUTHORIZATION}
+APPLY_OPERATION = "palantir_sync_apply"
+APPLY_AUTHORIZATION = "apply_authorization"
+APPLY_FIELDS = {"target", "baseline", "prepare_request_id", "prepare_digest",
+                "owner_context", APPLY_AUTHORIZATION}
 OWNER_STATUS_FIELDS = {"owner_request_id", "owner_action", "target_sha"}
 OWNER_ACTIONS = frozenset(("update", "update-take-closed", "update-and-start", "start",
                           "stop", "telegram-recover", "provision-owner-pc",
@@ -110,7 +114,7 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory", PREPARE_OPERATION)
+    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory", PREPARE_OPERATION, APPLY_OPERATION)
             and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
     if operation == PREPARE_OPERATION:
@@ -120,6 +124,15 @@ def _request(payload: dict, audience: str, now: int) -> None:
                 or type(payload.get(PREPARE_AUTHORIZATION)) is not str
                 or not _SIGNATURE.fullmatch(payload[PREPARE_AUTHORIZATION])):
             raise ValueError("invalid preparation authorization")
+    elif operation == APPLY_OPERATION:
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD} | APPLY_FIELDS
+        for key, pattern in (("target", _OWNER_SHA), ("baseline", _OWNER_SHA),
+                             ("prepare_request_id", _HEX32), ("prepare_digest", _HEX64),
+                             ("owner_context", _HEX64), (APPLY_AUTHORIZATION, _SIGNATURE)):
+            if type(payload.get(key)) is not str or not pattern.fullmatch(payload[key]):
+                raise ValueError("invalid application authorization")
+        if payload["target"] == payload["baseline"] or payload["prepare_request_id"] == payload.get("request_id"):
+            raise ValueError("invalid application transition")
     elif operation == "palantir_sync_inventory":
         if RECIPIENT_FIELD not in payload:
             raise ValueError("inventory requires sealed recipient")
@@ -200,8 +213,56 @@ def _require_prepare_authority(request, *, prepare_public, issuer_public,
         raise ValueError("preparation authorization unproven") from None
 
 
+def _apply_message(request):
+    return _domain("apply-authorization", {
+        k: v for k, v in request.items() if k != APPLY_AUTHORIZATION})
+
+
+def authorize_apply(payload, *, owner_key, audience, now):
+    """Independent application signature; never signs an arbitrary Git command."""
+    _key(owner_key, True)
+    if (type(payload) is not dict or payload.get("operation") != APPLY_OPERATION
+            or APPLY_AUTHORIZATION in payload):
+        raise ValueError("invalid application request")
+    result = dict(payload, **{APPLY_AUTHORIZATION: "0" * 128})
+    _request(result, audience, now)
+    result[APPLY_AUTHORIZATION] = eddsa.new(owner_key, "rfc8032").sign(
+        _apply_message(result)).hex()
+    return result
+
+
+def _require_apply_authority(request, *, apply_public, prepare_public, issuer_public,
+                             responder_public, sync_apply):
+    if request["operation"] != APPLY_OPERATION:
+        return
+    if not callable(sync_apply):
+        raise ValueError("application executor unavailable")
+    _key(apply_public, False)
+    _key(prepare_public, False)
+    if apply_public in (prepare_public, issuer_public, responder_public):
+        raise ValueError("independent application authority required")
+    try:
+        eddsa.new(apply_public, "rfc8032").verify(
+            _apply_message(request), bytes.fromhex(request[APPLY_AUTHORIZATION]))
+        from tools.palantir_hpke_envelope import import_recipient
+        import_recipient(request[RECIPIENT_FIELD])
+    except (ValueError, TypeError):
+        raise ValueError("application authorization unproven") from None
+
+
 def _receipt_authority(request):
-    return "PREPARATION_ONLY" if request["operation"] == PREPARE_OPERATION else "OBSERVATION_ONLY"
+    return {PREPARE_OPERATION: "PREPARATION_ONLY",
+            APPLY_OPERATION: "APPLICATION_ONLY"}.get(request["operation"], "OBSERVATION_ONLY")
+
+
+def _safe_apply_snapshot(snapshot, request):
+    if type(snapshot) is dict and snapshot == {"state": "UNPROVEN"}:
+        return snapshot
+    expected = {"state": "APPLIED_STOPPED", "target": request["target"],
+                "baseline": request["baseline"]}
+    if type(snapshot) is not dict or snapshot != expected:
+        raise ValueError("unproven application result")
+    return expected
 
 
 def _safe_prepare_snapshot(snapshot, request):
@@ -209,6 +270,11 @@ def _safe_prepare_snapshot(snapshot, request):
         return snapshot
     expected = {"state": "PREPARED", "target": request["target"],
                 "baseline": request["baseline"]}
+    if type(snapshot) is dict and "owner_context" in snapshot:
+        context = snapshot["owner_context"]
+        if type(context) is not str or not _HEX64.fullmatch(context):
+            raise ValueError("unproven preparation owner context")
+        expected["owner_context"] = context
     if type(snapshot) is not dict or snapshot != expected:
         raise ValueError("unproven preparation result")
     return expected
@@ -590,6 +656,8 @@ def _safe_sync_inventory(raw):
 
 
 def _safe_reply(snapshot, request, observed_at=None):
+    if request["operation"] == APPLY_OPERATION:
+        return _safe_apply_snapshot(snapshot, request)
     if request["operation"] == PREPARE_OPERATION:
         return _safe_prepare_snapshot(snapshot, request)
     if request["operation"] == "palantir_sync_inventory":
@@ -621,7 +689,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                     owner_status=None, paper_activity=None, palantir_box_summary=None,
                     palantir_pin_status=None, native_entry=None,
                     bundle_pages=None, sync_inventory=None,
-                    prepare_public=None, sync_prepare=None) -> bytes:
+                    prepare_public=None, sync_prepare=None,
+                    apply_public=None, sync_apply=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -642,6 +711,9 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
                                issuer_public=issuer_public,
                                responder_public=responder_key.public_key(),
                                sync_prepare=sync_prepare)
+    _require_apply_authority(request, apply_public=apply_public,
+                             prepare_public=prepare_public, issuer_public=issuer_public,
+                             responder_public=responder_key.public_key(), sync_apply=sync_apply)
     digest = hashlib.sha256(wire).hexdigest()
     if reserve(request["request_id"], digest) is not True:
         raise ValueError("request already consumed or reservation unproven")
@@ -649,6 +721,9 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         _request(request, audience, clock())
         snapshot = _safe_prepare_snapshot(
             sync_prepare(request["target"], request["baseline"]), request)
+    elif request["operation"] == APPLY_OPERATION:
+        _request(request, audience, clock())
+        snapshot = _safe_apply_snapshot(sync_apply(request), request)
     elif request["operation"] == "observe":
         snapshot = _safe_snapshot(observe(fetch))
     elif request["operation"] == "paper_activity":

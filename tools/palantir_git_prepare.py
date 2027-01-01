@@ -1,5 +1,6 @@
 """Isolated Git preparation. No owner checkout or release authority."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -15,67 +16,69 @@ PREPARED_REF = "refs/heads/palantir-prepared"
 FETCH_REF = "refs/heads/palantir-incoming"
 
 
-def prepare_revision(
-    target, baseline, *, service_root,
-    expected_guid=None, max_bytes=None, backing_image=None,
-):
-    """Serialize preparation; contention fails closed."""
-    if os.name != "nt" or not all(
-        isinstance(value, str) and SHA.fullmatch(value)
-        for value in (target, baseline)
-    ):
-        return {"state": "UNPROVEN"}
-
+@contextmanager
+def locked_service(*, service_root, expected_guid=None, max_bytes=None, backing_image=None):
+    """Same nonblocking service lock for preparation and application."""
+    if os.name != "nt":
+        raise ValueError("Windows required")
     import msvcrt
 
-    try:
-        root = Path(service_root)
-        if not storage_verified(
-            root, expected_guid=expected_guid, max_bytes=max_bytes,
-            backing_image=backing_image,
-        ):
-            return {"state": "UNPROVEN"}
-        root = root.resolve(strict=True)
-        # The dedicated directory may not contain other projects or data.
-        if any(entry.name not in ("prepare.lock", "repository.git")
-               for entry in root.iterdir()):
-            return {"state": "UNPROVEN"}
+    root = Path(service_root)
+    if not storage_verified(
+        root, expected_guid=expected_guid, max_bytes=max_bytes,
+        backing_image=backing_image,
+    ):
+        raise ValueError("unproven service boundary")
+    root = root.resolve(strict=True)
+    # The dedicated directory may not contain other projects or data.
+    if any(entry.name not in ("prepare.lock", "repository.git")
+           for entry in root.iterdir()):
+        raise ValueError("unproven service boundary")
 
-        lock = root / "prepare.lock"
-        if lock.is_symlink() or lock.is_junction():
-            return {"state": "UNPROVEN"}
+    lock = root / "prepare.lock"
+    if lock.is_symlink() or lock.is_junction():
+        raise ValueError("unproven service boundary")
 
-        if lock.exists():
-            info = lock.lstat()
-            if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-                return {"state": "UNPROVEN"}
+    if lock.exists():
+        info = lock.lstat()
+        if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise ValueError("unproven service boundary")
 
-        with lock.open("a+b") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                return {"state": "UNPROVEN"}
+    with lock.open("a+b") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unproven service boundary")
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            # Revalidate under the volume-local lock; forced administrative
+            # remapping during execution is outside the trusted boundary.
+            if not storage_verified(
+                Path(service_root), expected_guid=expected_guid,
+                max_bytes=max_bytes, backing_image=backing_image,
+            ) or Path(service_root).resolve(strict=True) != root:
+                raise ValueError("unproven service boundary")
+            yield root
+        finally:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            try:
-                # Revalidate under the volume-local lock; forced administrative
-                # remapping during execution is outside the trusted boundary.
-                if not storage_verified(
-                    Path(service_root), expected_guid=expected_guid,
-                    max_bytes=max_bytes, backing_image=backing_image,
-                ) or Path(service_root).resolve(strict=True) != root:
-                    return {"state": "UNPROVEN"}
-                return _prepare_revision(
-                    target, baseline, service_root=root
-                )
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def prepare_revision(target, baseline, *, service_root,
+                     expected_guid=None, max_bytes=None, backing_image=None):
+    """Serialize preparation; contention fails closed."""
+    if not all(isinstance(value, str) and SHA.fullmatch(value) for value in (target, baseline)):
+        return {"state": "UNPROVEN"}
+    try:
+        with locked_service(service_root=service_root, expected_guid=expected_guid,
+                            max_bytes=max_bytes, backing_image=backing_image) as root:
+            return _prepare_revision(target, baseline, service_root=root)
     except (OSError, ValueError):
         return {"state": "UNPROVEN"}
 
 
-def _prepare_revision(target, baseline, *, service_root):
+def _prepare_revision(target, baseline, *, service_root, verify_only=False):
     """Prepare an exact stable tip in a dedicated bare repository.
 
     The caller must supply a trusted, dedicated service directory.
@@ -118,6 +121,8 @@ def _prepare_revision(target, baseline, *, service_root):
             return {"state": "UNPROVEN"}
         fresh = not stage.exists()
         if fresh:
+            if verify_only:
+                raise ValueError("Missing prepared repository")
             stage.mkdir()
         if not stage.is_dir():
             return {"state": "UNPROVEN"}
@@ -188,7 +193,7 @@ def _prepare_revision(target, baseline, *, service_root):
             directory = pending.pop()
             for entry in directory.iterdir():
                 info = entry.lstat()
-                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if getattr(info, "st_file_attributes", 0) & 0x400:
                     raise ValueError("Repository reparse point")
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(entry)
@@ -260,6 +265,12 @@ def _prepare_revision(target, baseline, *, service_root):
                 raise ValueError("Unexpected or symbolic preparation ref")
             if name == PREPARED_REF:
                 old = oid
+
+        if verify_only:
+            if old != target or git("cat-file", "-t", target) != b"commit" or git("cat-file", "-t", baseline) != b"commit":
+                raise ValueError("Prepared revision unproven")
+            git("merge-base", "--is-ancestor", baseline, target)
+            return {"state": "PREPARED", "target": target, "baseline": baseline}
 
         git(
             "fetch",
