@@ -194,6 +194,16 @@ def test_isolated_prepare_preserves_owner(tmp_path, monkeypatch):
     assert prepared_ref() == target
     assert snapshot() == before
 
+    # A rewritten remote tip must not downgrade an already prepared ref,
+    # even when the new request names an older, valid ancestor as baseline.
+    git("update-ref", prepare.STABLE, baseline)
+    rewritten = snapshot()
+    assert prepare.prepare_revision(
+        baseline, baseline, service_root=service
+    ) == {"state": "UNPROVEN"}
+    assert prepared_ref() == target
+    assert snapshot() == rewritten
+
 
 def test_lock_released_after_process_death(tmp_path, monkeypatch):
     monkeypatch.setattr(
@@ -422,3 +432,27 @@ def test_shared_lock_rejected(tmp_path, monkeypatch):
     assert protected.read_bytes() == b"preserve external data"
     assert protected.stat().st_nlink == 2
     assert not (service / "repository.git").exists()
+
+
+@pytest.mark.parametrize("relative", ["hooks/reference-transaction", "info/grafts", "shallow"])
+def test_untrusted_git_execution_or_history_rejected(tmp_path, monkeypatch, relative):
+    monkeypatch.setattr(prepare, "storage_verified", lambda *a, **k: True)
+    stage = tmp_path / "repository.git"
+    stage.mkdir()
+    subprocess.check_call(["git", "-C", str(stage), "init", "--bare", "--template="])
+    (stage / "palantir-owner").write_bytes(b"BybitScanner:Palantir:prepare:v1")
+    foreign = stage / relative
+    foreign.parent.mkdir(parents=True, exist_ok=True)
+    foreign.write_bytes(b"untrusted fixture")
+    before = {p.relative_to(stage): p.read_bytes()
+              for p in stage.rglob("*") if p.is_file()}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Git ran with unexpected hooks or history metadata")
+
+    monkeypatch.setattr(prepare, "bounded_run", forbidden)
+    assert prepare.prepare_revision(
+        "1" * 40, "2" * 40, service_root=tmp_path
+    ) == {"state": "UNPROVEN"}
+    assert {p.relative_to(stage): p.read_bytes()
+            for p in stage.rglob("*") if p.is_file()} == before
