@@ -1137,16 +1137,21 @@ class VPSManager(tk.Tk):
         selector.pack(fill="x")
         ttk.Label(selector, text="\u041a\u043e\u043d\u0442\u0443\u0440:").pack(side="left")
         self.target_buttons = []
+        self.robot_frames = {}
         for value, label in (("PC", "\u041f\u041a"), ("VPS", "VPS")):
             if value == "VPS":
                 self.switch_button = ttk.Button(selector, text="Переключить", command=self.run_switch)
                 self.switch_button.pack(side="left", padx=8)
                 self.switch_button.state(["disabled"])
+            frame = tk.Frame(selector, highlightthickness=2)
+            frame.configure(highlightbackground=frame.cget("background"))
+            frame.pack(side="left", padx=8)
+            self.robot_frames[value] = frame
             button = ttk.Radiobutton(
-                selector, text=label, value=value,
+                frame, text=label, value=value,
                 variable=self.target, command=self.target_changed
             )
-            button.pack(side="left", padx=8)
+            button.pack(side="left", padx=4, pady=2)
             self.target_buttons.append(button)
         ttk.Label(top, textvariable=self.status).pack(anchor="w")
         panels = ttk.Frame(top)
@@ -1342,6 +1347,20 @@ class VPSManager(tk.Tk):
         self.switch_button.configure(text=("Переключить →" if plan == ("PC", "VPS")
                                            else "← Переключить" if plan else "Переключить"))
         self.switch_button.state(["!disabled"] if plan else ["disabled"])
+        self.update_robot_frames()
+
+    def update_robot_frames(self):
+        from tools.command_center_switch import Evidence
+        cache = self.switch_cache
+        pair = None
+        if (not self.busy and cache is not None and time.monotonic() - cache[3] <= 60
+                and cache[2] == self.overview_route("VPS")):
+            pair = cache[4]
+        for target, frame in self.robot_frames.items():
+            evidence = pair.get(target) if pair else None
+            running = isinstance(evidence, Evidence) and evidence.state == "RUNNING"
+            color = "#22a447" if running else frame.cget("background")
+            frame.configure(highlightbackground=color, highlightcolor=color)
 
     def run_switch(self):
         from tools.command_center_switch import transfer, SwitchBlocked
@@ -2063,7 +2082,6 @@ class VPSManager(tk.Tk):
                     self.write("VPS REQUEST_ID=" + request)
                     continue
                 if kind == "switch-complete":
-                    self.target.set(result)
                     result = "SWITCH_OBSERVED=" + result + " · приёмка владельцем отдельно"
                     kind = "success"
                 if kind == "desktop-update-handoff":
