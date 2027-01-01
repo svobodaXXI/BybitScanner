@@ -536,6 +536,7 @@ def _assert_paired_native_exit_economics(case, direction):
     production CATAPULT_FULL dispatch. No market/venue receipts are implied.
     """
     import sqlite3
+    from contextlib import closing
 
     from terminal.api.models import ClientActionId, CloseAllCommandRequest
     from tests.test_robot_paper_acceptance import _event_book
@@ -572,7 +573,7 @@ def _assert_paired_native_exit_economics(case, direction):
             db = Path(folder) / (leg.lower() + ".sqlite3")
             # SQLite's online backup captures a consistent pre-exit snapshot;
             # simple filesystem copying would miss uncheckpointed WAL writes.
-            with sqlite3.connect(case.db) as src, sqlite3.connect(db) as dst:
+            with closing(sqlite3.connect(case.db)) as src, closing(sqlite3.connect(db)) as dst:
                 src.backup(dst)
             live_book = _crossing_book(case.symbol.value, bid=bid, ask=ask)
             provider = MutableBookProvider(case.symbol.value, live_book)
