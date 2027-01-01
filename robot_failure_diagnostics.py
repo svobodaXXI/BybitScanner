@@ -152,6 +152,7 @@ def load_recent_robot_incidents(
     *,
     incident_dir: Path | str | None = None,
     limit: int = 50,
+    max_record_bytes: int | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """Read recent valid incident records for bounded operator diagnosis."""
 
@@ -164,7 +165,19 @@ def load_recent_robot_incidents(
     result: list[dict[str, Any]] = []
     for path in sorted(directory.glob("*.json"), reverse=True)[:limit]:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            if max_record_bytes is None:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                # The desktop viewer reads only bounded recorder files, never
+                # arbitrary linked files or unbounded diagnostic input.
+                if (max_record_bytes <= 0 or path.is_symlink() or not path.is_file()
+                        or path.resolve(strict=True) != path.absolute()):
+                    continue
+                with path.open("rb") as stream:
+                    raw = stream.read(max_record_bytes + 1)
+                if len(raw) > max_record_bytes:
+                    continue
+                payload = json.loads(raw.decode("utf-8"))
         except Exception:
             continue
         if isinstance(payload, dict) and payload.get("schema_version") == SCHEMA_VERSION:

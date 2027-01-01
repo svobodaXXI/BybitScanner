@@ -229,5 +229,54 @@ class OfflineEvidenceTests(unittest.TestCase):
                 store.close()
 
 
+class LocalIncidentArchiveTests(unittest.TestCase):
+    def test_reads_existing_archives_only_and_does_not_echo_raw_fields(self):
+        import json
+        from robot_failure_diagnostics import record_robot_incident
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / "runtime" / "terminal" / "owner_incidents"
+            self.assertTrue(record_robot_incident(
+                incident_type="PAPER_OWNER_OBSERVABILITY", stage="OWNER_SLOW",
+                reason_code="OWNER_SLOW", timestamp_ms=1234,
+                facts={"processing_ms": 205.5, "token": "SECRET", "task_label": "SECRET"},
+                incident_dir=directory,
+            ))
+            self.assertTrue(record_robot_incident(
+                incident_type="ROBOT_CANDIDATE_FAILURE", stage="SECRET",
+                reason_code="SECRET", timestamp_ms=2345,
+                incident_dir=root / "robot_incidents",
+            ))
+            (directory / "99999999999999999999-aaaaaaaa.json").write_text(
+                "SECRET" * 3000, encoding="utf-8")
+            result = gui.local_recent_incidents(root)
+            snapshot = json.loads(result)
+            self.assertNotIn("SECRET", result)
+            self.assertEqual(snapshot["effective_runtime_config"], "UNPROVEN")
+            self.assertEqual(snapshot["assessment"], "UNKNOWN")
+            self.assertEqual([x["event"] for x in snapshot["recent_incidents"]],
+                             ["ROBOT_CANDIDATE_FAILURE", "OWNER_SLOW"])
+            self.assertEqual(snapshot["recent_incidents"][1]["processing_ms"], 205.5)
+
+    def test_missing_archive_is_not_a_healthy_empty_log_or_created(self):
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            snapshot = json.loads(gui.local_recent_incidents(root))
+            self.assertEqual(set(snapshot["sources"].values()), {"NOT_FOUND"})
+            self.assertEqual(snapshot["assessment"], "UNKNOWN")
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_worker_uses_bound_root_and_no_runtime_subprocess(self):
+        fake = SimpleNamespace(events=Mock())
+        with patch.object(gui, "local_paper_root", return_value=Path("bound")), \
+             patch.object(gui, "local_recent_incidents", return_value="archive") as reader, \
+             patch.object(gui.subprocess, "run") as run:
+            gui.VPSManager.worker_local_incidents(fake)
+        reader.assert_called_once_with(Path("bound"))
+        run.assert_not_called()
+        fake.events.put.assert_called_once_with(("local-incidents-observed", "archive"))
+
+
 if __name__ == "__main__":
     unittest.main()

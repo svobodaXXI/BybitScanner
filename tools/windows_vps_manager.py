@@ -175,6 +175,72 @@ def local_paper_root(env=None) -> Path:
         raise ValueError("PC_PAPER_OWNER_UNPROVEN") from exc
 
 
+def local_recent_incidents(root: Path) -> str:
+    """Historical PC evidence only; never infer effective runtime config or health."""
+    import json
+    from robot_failure_diagnostics import load_recent_robot_incidents
+
+    # These are the existing recorder's default layouts: source defaults and
+    # a PAPER_DB file at the bound worktree root. Other machine-local overrides
+    # are not inferred from the GUI's different process environment.
+    sources = (
+        ("OWNER_DEFAULT", root / "runtime" / "terminal" / "owner_incidents", True),
+        ("ROBOT_DEFAULT", root / "runtime" / "robot_incidents", False),
+        ("OWNER_DB_AT_ROOT", root / "owner_incidents", True),
+        ("ROBOT_DB_AT_ROOT", root / "robot_incidents", False),
+    )
+    owner_categories = {
+        "OWNER_SLOW", "INGRESS_WATERMARK", "INGRESS_OVERFLOW",
+        "RUNTIME_SOURCE_UNKNOWN", "RUNTIME_SOURCE_RESOLVED", "WS_DISCONNECT",
+    }
+    robot_categories = {"ROBOT_CANDIDATE_FAILURE"}
+    numeric_fields = ("processing_ms", "queue_depth", "ingress_queue_latency_ms",
+                      "ingress_pending", "capacity", "pending", "contexts", "generation")
+    observed, records = {}, []
+    for label, directory, owner in sources:
+        try:
+            if not directory.exists():
+                observed[label] = "NOT_FOUND"
+                continue
+            if (not directory.is_dir() or directory.is_symlink()
+                    or directory.resolve(strict=True) != directory.absolute()):
+                observed[label] = "UNPROVEN"
+                continue
+            rows = load_recent_robot_incidents(incident_dir=directory, limit=35,
+                                              max_record_bytes=16384)
+            for row in rows:
+                stamp = row.get("timestamp_ms")
+                if type(stamp) is not int or not 0 <= stamp <= 253402300799999:
+                    continue
+                category = row.get("stage" if owner else "incident_type")
+                allowed = owner_categories if owner else robot_categories
+                if not isinstance(category, str) or category not in allowed:
+                    category = "OTHER_OWNER_INCIDENT" if owner else "OTHER_ROBOT_INCIDENT"
+                item = {"source": label, "timestamp_ms": stamp, "event": category}
+                # Never echo free-form fields, IDs, symbols, stack traces or
+                # exception texts into the GUI/copyable result.
+                facts = row.get("facts")
+                if owner and isinstance(facts, dict):
+                    for key in numeric_fields:
+                        v = facts.get(key)
+                        if isinstance(v, str) and re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,3})?", v):
+                            v = float(v)
+                        if type(v) in (int, float) and 0 <= v <= 1_000_000_000:
+                            item[key] = v
+                records.append(item)
+            observed[label] = "RECORDS_OBSERVED" if any(
+                item["source"] == label for item in records) else "NO_VALID_RECORDS"
+        except (OSError, RuntimeError, ValueError):
+            observed[label] = "UNPROVEN"
+    records.sort(key=lambda item: item["timestamp_ms"], reverse=True)
+    return json.dumps({
+        "contour": "PC", "scope": "HISTORICAL_DEFAULT_INCIDENT_ARCHIVES_ONLY",
+        "effective_runtime_config": "UNPROVEN",
+        "sources": observed, "recent_incidents": records[:35],
+        "assessment": "UNKNOWN",
+    }, ensure_ascii=False, indent=2)
+
+
 def local_git_observation(root: Path, *, preflight=False, sha="", run=None) -> str:
     """Read the canonical PC worktree; never fetch, stage, merge or start runtime."""
     run = subprocess.run if run is None else run
@@ -1588,6 +1654,13 @@ class VPSManager(tk.Tk):
                     target=self.worker_local_status,
                     args=(name != "Состояние",), daemon=True
                 ).start()
+            elif name == "Последние журналы":
+                self.busy = True
+                self.command_target = "PC"
+                self.status.set("ПК: чтение истории инцидентов")
+                for button in self.buttons:
+                    button.state(["disabled"])
+                threading.Thread(target=self.worker_local_incidents, daemon=True).start()
             elif name == "Git / локальные изменения":
                 self.run_local_git(preflight=False)
             elif name == "Предпроверка обновления":
@@ -1792,6 +1865,14 @@ class VPSManager(tk.Tk):
             args=(root, path, args),
             daemon=True,
         ).start()
+
+    def worker_local_incidents(self) -> None:
+        try:
+            result = local_recent_incidents(local_paper_root())
+        except Exception as exc:
+            self.events.put(("unproven", "PC incident archive: " + type(exc).__name__))
+            return
+        self.events.put(("local-incidents-observed", result))
 
     def worker_local_status(self, detailed=False) -> None:
         try:
@@ -2148,6 +2229,7 @@ class VPSManager(tk.Tk):
                 self.busy = False
                 labels = {
                     "local-observed": "PC: status collected; readiness unproven",
+                    "local-incidents-observed": "ПК: архив инцидентов прочитан · состояние не подтверждено",
                     "local-git-observed": "ПК: Git-данные получены · поставка не подтверждена",
                     "local-release-observed": "ПК: результат поставки подтверждён · приёмка отдельно",
                     "local-exited": "PC: launcher exited; runtime readiness unproven",
