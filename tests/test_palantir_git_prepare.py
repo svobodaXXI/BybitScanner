@@ -479,3 +479,14 @@ def test_foreign_root_contents_refused_without_writes(tmp_path, monkeypatch):
     ) == {"state": "UNPROVEN"}
     assert list(tmp_path.iterdir()) == [project]
     assert original.read_bytes() == b"keep"
+
+
+def test_storage_revalidated_under_lock_before_git(tmp_path, monkeypatch):
+    checks = iter([True, False])
+    monkeypatch.setattr(prepare, "storage_verified", lambda *a, **k: next(checks))
+    monkeypatch.setattr(prepare, "bounded_run",
+                        lambda *a, **k: pytest.fail("Git started after storage proof failed"))
+    assert prepare.prepare_revision(
+        "1" * 40, "2" * 40, service_root=tmp_path
+    ) == {"state": "UNPROVEN"}
+    assert not (tmp_path / "repository.git").exists()

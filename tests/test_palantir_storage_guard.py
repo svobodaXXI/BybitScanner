@@ -3,8 +3,6 @@
 import errno
 import os
 from pathlib import Path
-import shutil
-import stat
 import subprocess
 from types import SimpleNamespace
 
@@ -115,6 +113,7 @@ def test_real_fixed_vhd_caps_writes_and_binds_exact_attachment(tmp_path):
     # runner. Never select, initialize or format any disk by a guessed number.
     from tests.test_windows_palantir import RealWindowsAclTests
     acl = RealWindowsAclTests()
+    acl.set_acl(tmp_path)
     private = tmp_path / "private"
     private.mkdir()
     acl.set_acl(private)
@@ -143,11 +142,19 @@ if (-not $p.DriveLetter) { throw 'drive letter absent' }
 $p.DriveLetter
 """, FIXTURE=str(image), FIXTURE_DISK=str(number)).strip()
         assert len(letter) == 1 and letter.isalpha()
-        root = Path(letter + ":/") / "service"
+        parent = Path(letter + ":/") / "private"
+        parent.mkdir()
+        acl.set_acl(parent)
+        root = parent / "service"
         root.mkdir()
         acl.set_acl(root)
         guid = guard.volume_identity(root)
         budget = 65 * 1024 * 1024
+        windows_palantir.check_private(root, directory=True)
+        windows_palantir.check_private(private, directory=True)
+        windows_palantir.check_private(image)
+        disk, offset, length = guard.volume_disk_extent(guid)
+        assert disk == number and offset + length <= virtual
         assert guard.storage_verified(root, expected_guid=guid, max_bytes=budget, backing_image=image)
         assert not guard.storage_verified(root, expected_guid=guid, max_bytes=budget, backing_image=dynamic)
         assert not guard.storage_verified(root, expected_guid=guid, max_bytes=1, backing_image=image)

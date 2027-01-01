@@ -58,6 +58,13 @@ def prepare_revision(
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             try:
+                # Revalidate under the volume-local lock; forced administrative
+                # remapping during execution is outside the trusted boundary.
+                if not storage_verified(
+                    Path(service_root), expected_guid=expected_guid,
+                    max_bytes=max_bytes, backing_image=backing_image,
+                ) or Path(service_root).resolve(strict=True) != root:
+                    return {"state": "UNPROVEN"}
                 return _prepare_revision(
                     target, baseline, service_root=root
                 )
