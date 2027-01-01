@@ -71,7 +71,17 @@ def test_real_git_inventory(tmp_path):
     git("update-ref", TRACKING, head)
     (tmp_path / "owner.txt").write_text("preserve")
     before = git("status", "--porcelain=v1", "-z")
-    result = read_inventory(tmp_path)
+    def trace_runner(args, **kwargs):
+        result = subprocess.run(args, **kwargs)
+        if "config" in args and "--name-only" in args:
+            keys = result.stdout.lower().split(b"\0")
+            categories = [prefix.decode() for prefix in
+                          (b"filter.", b"diff.", b"credential.", b"core.hookspath",
+                           b"core.sshcommand", b"core.alternaterefscommand")
+                          if any(key.startswith(prefix) for key in keys)]
+            print("Rejected config categories:", categories)
+        return result
+    result = read_inventory(tmp_path, runner=trace_runner)
     assert result == {"state": "OBSERVED", "head": head, "stable": head,
                       "tracked_dirty": 0, "untracked": 1, "worktrees": 1,
                       "stashes": 0, "truncated": True}
