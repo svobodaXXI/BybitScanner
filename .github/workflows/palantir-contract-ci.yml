@@ -15,6 +15,7 @@ on:
       - 'tests/test_palantir_bundle.py'
       - 'tests/test_palantir_git_inventory.py'
       - 'tools/palantir_git_inventory.py'
+      - 'tools/windows_paper_owner.py'
       - 'tools/windows_palantir.py'
       - 'tools/windows_palantir_poller.py'
       - 'tools/windows_palantir_control.py'
