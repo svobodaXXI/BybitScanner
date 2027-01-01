@@ -1585,7 +1585,8 @@ class VPSManager(tk.Tk):
                 for button in self.buttons:
                     button.state(["disabled"])
                 threading.Thread(
-                    target=self.worker_local_status, daemon=True
+                    target=self.worker_local_status,
+                    args=(name != "Состояние",), daemon=True
                 ).start()
             elif name == "Git / локальные изменения":
                 self.run_local_git(preflight=False)
@@ -1792,11 +1793,50 @@ class VPSManager(tk.Tk):
             daemon=True,
         ).start()
 
-    def worker_local_status(self) -> None:
+    def worker_local_status(self, detailed=False) -> None:
         try:
             import json
             from tools.github_status_reporter import observe
-            snapshot = observe()
+            if detailed:
+                from urllib.error import HTTPError, URLError
+                from tools.github_status_reporter import _get
+
+                probes = {}
+
+                def fetch(url):
+                    try:
+                        value = _get(url)
+                    except HTTPError as exc:
+                        probes[url] = f"HTTP_{exc.code}"
+                        raise
+                    except (TimeoutError, ConnectionError) as exc:
+                        probes[url] = type(exc).__name__
+                        raise
+                    except URLError as exc:
+                        probes[url] = type(exc.reason).__name__
+                        raise
+                    except ValueError:
+                        probes[url] = "INVALID_RESPONSE"
+                        raise
+                    except Exception:
+                        probes[url] = "REQUEST_FAILED"
+                        raise
+                    probes[url] = "RESPONSE_RECEIVED"
+                    return value
+
+                status = observe(fetch=fetch)
+                from tools.github_status_reporter import TELEGRAM
+
+                telegram_url = f"{TELEGRAM}/health"
+                if telegram_url not in probes:
+                    try:
+                        fetch(telegram_url)
+                    except Exception:
+                        pass
+
+                snapshot = {"status": status, "api_probes": probes}
+            else:
+                snapshot = observe()
             result = json.dumps(snapshot, ensure_ascii=False, indent=2)
         except Exception as exc:
             self.events.put(("unproven", "PC: " + type(exc).__name__))
