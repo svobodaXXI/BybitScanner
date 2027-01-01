@@ -1,7 +1,11 @@
+import os
 import subprocess
+import pytest
 from pathlib import Path
 
 from tools import palantir_git_prepare as prepare
+
+pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Windows preparation boundary')
 
 
 def test_isolated_prepare_preserves_owner(tmp_path, monkeypatch):
@@ -340,9 +344,6 @@ def test_external_config_rejected(tmp_path, monkeypatch):
     assert calls == [True]
 
 
-import pytest
-
-
 @pytest.mark.parametrize("redirect", ["junction", "hardlink"])
 def test_external_files_rejected(tmp_path, monkeypatch, redirect):
     import os
@@ -401,3 +402,23 @@ def test_external_files_rejected(tmp_path, monkeypatch, redirect):
             os.rmdir(link)
         else:
             link.unlink()
+
+
+def test_shared_lock_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare, "storage_verified", lambda *a, **k: True)
+    service = tmp_path / "service"
+    service.mkdir()
+    protected = tmp_path / "protected.txt"
+    protected.write_bytes(b"preserve external data")
+    os.link(protected, service / "prepare.lock")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Preparation ran with shared lock")
+
+    monkeypatch.setattr(prepare, "_prepare_revision", forbidden)
+    assert prepare.prepare_revision(
+        "1" * 40, "2" * 40, service_root=service
+    ) == {"state": "UNPROVEN"}
+    assert protected.read_bytes() == b"preserve external data"
+    assert protected.stat().st_nlink == 2
+    assert not (service / "repository.git").exists()
