@@ -11,7 +11,11 @@ TRACKING = "refs/remotes/origin/stable/adfb50b-forward"
 def read_inventory(root, *, runner=subprocess.run):
     root = Path(root).resolve()
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    # Do not inherit system/global filters, helpers or URL rewrites.
+    # Local/worktree configuration is still inspected and rejected below.
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+               GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
     prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
               "-c", "core.untrackedCache=false", "-C", str(root)]
 
