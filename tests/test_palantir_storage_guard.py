@@ -40,7 +40,7 @@ def test_preallocated_exact_volume_boundary(boundary):
 
 @pytest.mark.parametrize("defect", [
     "missing_image", "wrong_volume", "system_volume", "wrong_disk", "oversize_file",
-    "oversize_virtual", "oversize_extent", "unallocated", "nonfixed", "unsafe_acl",
+    "oversize_virtual", "oversize_extent", "unallocated", "nonfixed", "unsafe_acl", "acl_timeout",
     "backing_on_target", "volume_too_large", "mount_changed",
 ])
 def test_unproven_capacity_or_identity_refused(boundary, monkeypatch, defect):
@@ -70,6 +70,10 @@ def test_unproven_capacity_or_identity_refused(boundary, monkeypatch, defect):
         monkeypatch.setattr(guard, "fixed_vhd_info", rejected)
     elif defect == "unsafe_acl":
         monkeypatch.setattr(windows_palantir, "check_private", rejected)
+    elif defect == "acl_timeout":
+        def timeout(*a, **k):
+            raise subprocess.TimeoutExpired("private ACL check", 10)
+        monkeypatch.setattr(windows_palantir, "check_private", timeout)
     elif defect == "backing_on_target":
         monkeypatch.setattr(guard, "volume_identity",
                             lambda path: GUID.casefold() if Path(path) in (root, image) else OTHER.casefold())

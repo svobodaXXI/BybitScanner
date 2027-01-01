@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import uuid
 
 VOLUME_GUID = re.compile(r"\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\", re.IGNORECASE)
@@ -239,5 +240,6 @@ def storage_verified(root, *, expected_guid, max_bytes, backing_image=None):
             # Recheck the mount after collecting both independent identities.
             and volume_identity(root) == actual
         )
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError):
         return False

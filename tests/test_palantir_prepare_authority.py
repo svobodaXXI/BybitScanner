@@ -286,6 +286,10 @@ def test_poll_binding_is_private_optional_and_never_implicitly_enabled(ctx, tmp_
     def denied(*a, **k):
         raise ValueError("unprotected")
     assert poller.load_prepare_binding(root, private=denied) is None
+    from subprocess import TimeoutExpired
+    def timed_out(*a, **k):
+        raise TimeoutExpired("private ACL check", 10)
+    assert poller.load_prepare_binding(root, private=timed_out) is None
     cfg.write_text(json.dumps(dict(binding, enabled=False)), encoding="utf-8")
     assert poller.load_prepare_binding(root, private=private) is None
     cfg.write_text(json.dumps(binding), encoding="utf-8")

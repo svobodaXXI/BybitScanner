@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
 import time
 import warnings
@@ -160,7 +161,8 @@ def load_prepare_binding(root, *, private=agent.check_private):
         binding = json.loads(read_private(path, private=private),
                              object_pairs_hook=agent.protocol._unique_pairs)
         return agent.validate_prepare_binding(binding)
-    except (OSError, ValueError, TypeError, RuntimeError, UnicodeError):
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeError,
+            subprocess.SubprocessError):
         return None
 
 
