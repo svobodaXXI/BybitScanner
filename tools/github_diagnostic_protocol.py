@@ -106,10 +106,14 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if (operation in ("palantir_native_entry", "palantir_bundle")
+    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory")
             and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
-    if operation == "palantir_bundle":
+    if operation == "palantir_sync_inventory":
+        if RECIPIENT_FIELD not in payload:
+            raise ValueError("inventory requires sealed recipient")
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD}
+    elif operation == "palantir_bundle":
         # The full diagnostic bundle is sealed-only, recipient-bound and
         # anchored to one issuer-signed bundle identity.
         if RECIPIENT_FIELD not in payload or BUNDLE_ID_FIELD not in payload:
