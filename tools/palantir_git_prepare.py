@@ -20,7 +20,10 @@ def prepare_revision(
     expected_guid=None, max_bytes=None,
 ):
     """Serialize preparation; contention fails closed."""
-    if os.name != "nt":
+    if os.name != "nt" or not all(
+        isinstance(value, str) and SHA.fullmatch(value)
+        for value in (target, baseline)
+    ):
         return {"state": "UNPROVEN"}
 
     import msvcrt
@@ -105,7 +108,9 @@ def _prepare_revision(target, baseline, *, service_root):
         def git(*args):
             result = bounded_run(
                 [
-                    executable, "--no-optional-locks",
+                    executable, "--no-optional-locks", "--no-replace-objects",
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "fetch.fsckObjects=true",
                     "-c", "protocol.allow=never",
                     "-c", "protocol.https.allow=always",
                     "-c", "credential.helper=",
@@ -152,7 +157,8 @@ def _prepare_revision(target, baseline, *, service_root):
         for relative in (
             "objects/info/alternates",
             "objects/info/http-alternates",
-            "commondir", "gitdir", "worktrees",
+            "commondir", "gitdir", "worktrees", "info/grafts", "shallow",
+            "hooks",
         ):
             path = stage / relative
             if path.exists() or path.is_symlink():
@@ -226,6 +232,18 @@ def _prepare_revision(target, baseline, *, service_root):
             if observed_dir != stage.resolve(strict=True):
                 raise ValueError("Unexpected repository boundary")
 
+        # The cached prepared ref must never roll back or diverge even if
+        # a later request supplies an older owner baseline.
+        previous = git("for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+                       PREPARED_REF, FETCH_REF).decode("ascii").splitlines()
+        old = "0" * 40
+        for row in previous:
+            name, oid, *rest = row.split()
+            if name not in (PREPARED_REF, FETCH_REF) or rest or not SHA.fullmatch(oid):
+                raise ValueError("Unexpected or symbolic preparation ref")
+            if name == PREPARED_REF:
+                old = oid
+
         git(
             "fetch",
             "--no-tags",
@@ -248,8 +266,12 @@ def _prepare_revision(target, baseline, *, service_root):
         if git("cat-file", "-t", target) != b"commit":
             raise ValueError("Target is not a commit")
 
+        if git("cat-file", "-t", baseline) != b"commit":
+            raise ValueError("Baseline is not a commit")
         git("merge-base", "--is-ancestor", baseline, target)
-        git("update-ref", PREPARED_REF, target)
+        if old != "0" * 40:
+            git("merge-base", "--is-ancestor", old, target)
+        git("update-ref", "--no-deref", PREPARED_REF, target, old)
 
         return {
             "state": "PREPARED",
