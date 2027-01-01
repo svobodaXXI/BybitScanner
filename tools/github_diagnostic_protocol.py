@@ -513,12 +513,12 @@ def _safe_sync_inventory(raw):
     """Bounded first-page Git summary; never a complete sync inventory."""
     if type(raw) is dict and raw == {"state": "UNPROVEN"}:
         return raw
-    fields = {"state", "head", "stable", "tracked_dirty", "untracked",
+    fields = {"state", "head", "stable_cached", "tracked_dirty", "untracked",
               "worktrees", "stashes", "truncated"}
     if (type(raw) is not dict or set(raw) != fields
             or raw["state"] != "OBSERVED"
             or any(type(raw[k]) is not str or not _OWNER_SHA.fullmatch(raw[k])
-                   for k in ("head", "stable"))
+                   for k in ("head", "stable_cached"))
             or any(type(raw[k]) is not int or not 0 <= raw[k] <= 1000000
                    for k in ("tracked_dirty", "untracked", "worktrees", "stashes"))
             or raw["worktrees"] < 1
