@@ -122,3 +122,63 @@ Native reuse reference: Microsoft Task Scheduler
 [DPAPI-backed SecureString](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/convertfrom-securestring).
 Use existing platform APIs and project ACL/journal code; no third-party
 source or dependency copied. Linux/VPS scheduling unchanged.
+
+## Follow-up — owner correction: demand-start, no Windows password (2027-01-01)
+
+PR #1888 was installed in the isolated PC checkout; existing ACL/key/receipt
+configuration observed, exact local PAPER release and both configured DB
+paths matched health, pin updated with explicit owner approval, PAT stored
+via DPAPI and configuration validation passed. Password-task registration
+failed with Windows 0x8007052e (owner uses a PIN). **No task was registered**.
+Owner supersedes boot/logon triggers: start diagnostic sidecar on demand with
+Robot or explicit PAPER_AUTO; not just on Windows login. No password, no
+SYSTEM, no new credential. The prior boot/password instructions above are
+historical and superseded for the PC task.
+
+- Replace the task with InteractiveToken / least privilege, no triggers,
+  AllowStartOnDemand, IgnoreNew, unlimited execution time, bounded Windows
+  process-crash restart (3 attempts, one minute delay). Same signed-in owner.
+  It cannot run when that user is logged out or power is off. Do not start
+  Robot on logon, boot or diagnostic recovery. Screen lock is not logoff.
+- Task owns one pythonw worker; same run_once and durable signed diagnostic
+  journal; serial 30-second delay between completed passes; a transport
+  failure is retried in a later poll without new replay authority. After
+  forced termination/power failure, subsequent explicitly requested Robot
+  start resumes from the existing receipt journal; no promise of graceful
+  delivery during shutdown. Local private atomic poller-status.json gives
+  bounded POLLING/POLL_OK/POLL_FAILED time only, not trading readiness.
+  Remote heartbeat/publication and UI display remain separate; no unsolicited
+  GitHub publication added.
+- Canonical demand/status entrypoint:
+  `python -m tools.windows_palantir_control [--status]`. It verifies task
+  owner, interactive principal, single action, no triggers and IgnoreNew.
+  Start only when Ready, do not duplicate Running, no retry after unknown
+  submission. TASK_START_REQUESTED is not an observed successful poll.
+- Reuse the same helper after confirmed Robot/ALL intent via desktop,
+  Telegram shared bootstrap and Windows release; after explicit successful
+  start-robot or autopilot-paper-auto via local component CLI. No call on
+  Scanner-only, stop, blocked/unknown trading result or Linux/VPS. Pure
+  tests do not implicitly start a real local task: explicit callback wiring
+  at production entrypoints. Failure of diagnostics never changes the
+  existing trading result or opens protection/admission gates.
+- After separately authorized installation, use previous protected
+  configuration without re-entering the PAT: register the demand-only task
+  with the existing helper (no password), then invoke the canonical demand
+  entrypoint once for the already-running Robot without restarting it.
+  Existing Task Scheduler tasks are never overwritten by the script.
+  Future installed Robot release uses the same helper; verify actual fresh
+  signed response, repeat demand without duplicate task, recovery and
+  shutdown/restart separately. Existing user-only DPAPI and pin constraints
+  stay unchanged; full bundle DB source is separate from task availability.
+
+Reuse: Windows Task Scheduler
+[interactive principal](https://learn.microsoft.com/windows/win32/taskschd/principal-logontype)
+and [demand start](https://learn.microsoft.com/powershell/module/scheduledtasks/start-scheduledtask);
+Syncthing [Windows background model](https://github.com/syncthing/docs/blob/main/users/autostart.rst)
+and its monitor/child shutdown hazard (syncthing/syncthing#7042) justify one
+worker under one supervisor; OpenTelemetry Collector
+[exporterhelper persistent queue](https://github.com/open-telemetry/opentelemetry-collector/blob/main/exporter/exporterhelper/README.md)
+and existing receipt crash tests justify leaving recovery to the existing
+durable state machine, not copying a queue or creating a second process.
+No donor source or dependency imported. No merge, installation, trading
+logic changes or VPS changes in this PR.

@@ -1,5 +1,4 @@
 import base64
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -90,22 +89,45 @@ class PollerTests(unittest.TestCase):
         self.assertEqual(p._seed_ciphertext("0102aF".encode("utf-16")), b"\x01\x02\xaf")
         self.assertEqual(p._seed_hex(SEED), SEED.hex())
 
-    def test_task_uses_boot_and_indefinite_serial_polling(self):
+    def test_task_is_demand_only_and_serial(self):
         xml = p.task_xml(self.root / "pythonw.exe", self.root, self.root,
-                         "S-1-5-21-1-2-3-1001", now=datetime(2027, 1, 1))
+                         "S-1-5-21-1-2-3-1001")
         ns = {"t": p.NS}
         task = ET.fromstring(xml)
         value = lambda path: task.findtext(path, namespaces=ns)
-        self.assertEqual(value("t:Principals/t:Principal/t:LogonType"), "Password")
+        self.assertEqual(value("t:Principals/t:Principal/t:LogonType"), "InteractiveToken")
         self.assertEqual(value("t:Principals/t:Principal/t:RunLevel"), "LeastPrivilege")
         self.assertEqual(value("t:Settings/t:MultipleInstancesPolicy"), "IgnoreNew")
-        self.assertEqual(value("t:Settings/t:ExecutionTimeLimit"), "PT2M")
-        self.assertEqual(value("t:Triggers/t:BootTrigger/t:Delay"), "PT45S")
-        self.assertEqual(value("t:Triggers/t:TimeTrigger/t:Repetition/t:Interval"), "PT1M")
-        self.assertIsNone(value("t:Triggers/t:TimeTrigger/t:Repetition/t:Duration"))
+        self.assertEqual(value("t:Settings/t:ExecutionTimeLimit"), "PT0S")
+        self.assertEqual(value("t:Settings/t:RestartOnFailure/t:Count"), "3")
+        self.assertIsNone(task.find("t:Triggers", ns))
+        self.assertIn("--serve", value("t:Actions/t:Exec/t:Arguments"))
         self.assertIn("windows_palantir_poller", value("t:Actions/t:Exec/t:Arguments"))
         self.assertNotIn(TOKEN, xml)
         self.assertNotIn(SEED.hex(), xml)
+
+    def test_worker_recovers_later_poll_without_replaying(self):
+        events = []
+        calls = []
+        def runner(root):
+            calls.append(root)
+            if len(calls) == 1:
+                raise OSError("network down")
+        def sleep(seconds):
+            self.assertEqual(seconds, 30)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            p.serve(self.root, runner=runner,
+                    heartbeat=lambda root, status: events.append(status), sleep=sleep)
+        self.assertEqual(events, ["POLLING", "POLL_FAILED", "POLLING", "POLL_OK"])
+        self.assertEqual(calls, [self.root, self.root])
+
+    def test_local_heartbeat_contains_only_state_and_time(self):
+        p.write_status(self.root, "POLL_FAILED", private=self.private, clock=lambda: 123)
+        p.write_status(self.root, "POLL_OK", private=self.private, clock=lambda: 124)
+        self.assertEqual(json.loads((self.root / "poller-status.json").read_bytes()),
+                         {"state": "POLL_OK", "observed_at": 124})
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows DPAPI and Task Scheduler")
@@ -126,7 +148,8 @@ $service.Connect()
 $definition = $service.NewTask(0)
 $definition.XmlText = [Console]::In.ReadToEnd()
 if ($definition.Settings.MultipleInstances -ne 2) { throw 'not IgnoreNew' }
-if ($definition.Principal.LogonType -ne 1) { throw 'not Password' }
+if ($definition.Principal.LogonType -ne 3) { throw 'not InteractiveToken' }
+if ($definition.Triggers.Count -ne 0) { throw 'unexpected trigger' }
 """
         ps = str(Path(os.environ["SystemRoot"]) /
                  "System32/WindowsPowerShell/v1.0/powershell.exe")

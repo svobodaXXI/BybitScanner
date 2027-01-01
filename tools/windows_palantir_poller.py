@@ -3,13 +3,14 @@ import argparse
 import base64
 import ctypes
 from ctypes import wintypes
-from datetime import datetime, timedelta
 import getpass
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
+import time
 import warnings
 import xml.etree.ElementTree as ET
 
@@ -152,9 +153,43 @@ def poll(root, *, loader=load_settings, runner=agent.run_once):
     return result
 
 
-def task_xml(pythonw, repo, root, account_sid, *, now=None):
-    """One bounded run per minute; boot trigger; same-user password logon."""
-    # Quotes/control characters must not cross the Windows argument boundary.
+def write_status(root, status, *, clock=time.time, private=agent.check_private):
+    """Private, atomic local heartbeat; no keys, raw reply or trading authority."""
+    private(root / "journal", True)
+    path = root / "poller-status.json"
+    if path.exists():
+        private(path)
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+            name = Path(stream.name)
+            stream.write(json.dumps({"state": status, "observed_at": int(clock())}).encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        private(name)
+        os.replace(name, path)
+        private(path)
+    finally:
+        if name is not None and name.exists():
+            name.unlink()
+
+
+def serve(root, *, runner=poll, heartbeat=write_status, sleep=time.sleep):
+    """One foreground worker owned by the task, no additional daemon or retry queue."""
+    while True:
+        heartbeat(root, "POLLING")
+        try:
+            runner(root)
+        except Exception:
+            # Retry a later poll; signed journal remains the only replay authority.
+            heartbeat(root, "POLL_FAILED")
+        else:
+            heartbeat(root, "POLL_OK")
+        sleep(30)
+
+
+def task_xml(pythonw, repo, root, account_sid):
+    """Demand-only task under the already signed-in owner, without password."""
     for value in (pythonw, repo, root):
         if not Path(value).is_absolute() or any(c in str(value) for c in '"\r\n\0'):
             raise ValueError("absolute task path required")
@@ -167,33 +202,27 @@ def task_xml(pythonw, repo, root, account_sid, *, now=None):
         if value is not None:
             node.text = value
         return node
-    triggers = add(task, "Triggers")
-    boot = add(triggers, "BootTrigger")
-    add(boot, "Enabled", "true")
-    add(boot, "Delay", "PT45S")
-    periodic = add(triggers, "TimeTrigger")
-    repeated = add(periodic, "Repetition")
-    add(repeated, "Interval", "PT1M")
-    add(periodic, "StartBoundary", ((now or datetime.now()) + timedelta(minutes=1))
-        .isoformat(timespec="seconds"))
-    add(periodic, "Enabled", "true")
+    # Deliberately no BootTrigger, LogonTrigger or TimeTrigger.
     principals = add(task, "Principals")
     principal = add(principals, "Principal", id="Owner")
     add(principal, "UserId", account_sid)
-    add(principal, "LogonType", "Password")
+    add(principal, "LogonType", "InteractiveToken")
     add(principal, "RunLevel", "LeastPrivilege")
     settings = add(task, "Settings")
     for name, value in (("MultipleInstancesPolicy", "IgnoreNew"),
                         ("DisallowStartIfOnBatteries", "false"),
                         ("StopIfGoingOnBatteries", "false"),
-                        ("StartWhenAvailable", "true"),
-                        ("ExecutionTimeLimit", "PT2M"),
+                        ("AllowStartOnDemand", "true"),
+                        ("ExecutionTimeLimit", "PT0S"),
                         ("Enabled", "true")):
         add(settings, name, value)
+    restart = add(settings, "RestartOnFailure")
+    add(restart, "Interval", "PT1M")
+    add(restart, "Count", "3")
     actions = add(task, "Actions", Context="Owner")
     action = add(actions, "Exec")
     add(action, "Command", str(pythonw))
-    add(action, "Arguments", f'-E -s -m tools.windows_palantir_poller --state-root "{root}"')
+    add(action, "Arguments", f'-E -s -m tools.windows_palantir_poller --state-root "{root}" --serve')
     add(action, "WorkingDirectory", str(repo))
     return ET.tostring(task, encoding="unicode")
 
@@ -205,6 +234,7 @@ def main():
     group.add_argument("--provision-token", action="store_true")
     group.add_argument("--check", action="store_true")
     group.add_argument("--task-xml", action="store_true")
+    group.add_argument("--serve", action="store_true")
     parser.add_argument("--account-sid")
     args = parser.parse_args()
     try:
@@ -231,6 +261,8 @@ def main():
                                args.account_sid or ""))
             else:
                 print("PALANTIR_CONFIG_OBSERVED")
+        elif args.serve:
+            serve(root)
         else:
             poll(root)
         return 0
