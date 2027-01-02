@@ -588,6 +588,27 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
     ):
         (viewer / name).write_text("# entrypoint fixture\n", encoding="utf-8")
 
+    # Restrict the manifest to this miniature source fixture. Real package
+    # completeness is exercised by historical-market-replay Windows smoke.
+    aliases = ("component_paths.py", "trusted-statistics-origin.txt")
+    tracked.extend([
+        "terminal/runtime/paper_runtime.py",
+        "terminal/exchange/bybit_v5_mutation_adapter.py",
+        "terminal/persistence/credential_store.py",
+        "signal/__init__.py",
+    ])
+    for relative in tracked[-4:]:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("raise RuntimeError('must not enter package')\n", encoding="utf-8")
+    sources = tuple(p for p in tracked if p in {
+        "analyzer/__init__.py", "analyzer/scoring.py",
+        "signal/quality.py", "signal/filter.py",
+        "research/local_replay_viewer/trusted-statistics-origin.txt",
+        "research/local_replay_viewer/component_paths.py",
+    })
+    monkeypatch.setattr(builder, "SOURCE_FILES", sources)
+    monkeypatch.setattr(builder, "ROOT_ALIASES", aliases)
     monkeypatch.setattr(builder, "ROOT", root)
     monkeypatch.setattr(builder, "VIEWER", viewer)
     monkeypatch.setattr(
@@ -602,6 +623,7 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
         assert "MachineTime/analyzer/scoring.py" in names
         assert "MachineTime/analyzer.py" not in names
         assert "MachineTime/config.py" not in names
+        assert not any("terminal/runtime/" in n or "terminal/exchange/" in n or "credential_store" in n for n in names)
         assert "MachineTime/signal/quality.py" in names
         assert "MachineTime/signal/filter.py" in names
         assert "MachineTime/signal/__init__.py" not in names

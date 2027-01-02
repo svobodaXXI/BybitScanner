@@ -7,19 +7,243 @@ Run after npm build:replay produced the expected dist/replay.html.
 from __future__ import annotations
 
 import argparse
-import ast
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import sys
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 VIEWER = ROOT / "research/local_replay_viewer"
-ROOT_DIRS = ("research", "geometry", "wedge", "signals", "mirror_levels", "terminal", "analyzer")
-ROOT_FILES = ("robot_protection.py", "mirror_scanner.py", "mirror_retest_robot.py")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+# Explicit audited source manifest shared by desktop release and historical CI.
+# No runtime, credential store or exchange adapters; events.py contains DTOs only.
+# Scanner rules are loaded by file path, not through signal/__init__.py.
+SOURCE_FILES = (
+    "analyzer/__init__.py",
+    "analyzer/scoring.py",
+    "confirmation.py",
+    "geometry/__init__.py",
+    "geometry/apex.py",
+    "geometry/ascending_triangle.py",
+    "geometry/broadening.py",
+    "geometry/broadening_chart.py",
+    "geometry/candidate.py",
+    "geometry/channel_preview.py",
+    "geometry/characterization.py",
+    "geometry/chart_projection.py",
+    "geometry/compression.py",
+    "geometry/debug/__init__.py",
+    "geometry/debug/inspector.py",
+    "geometry/debug/logger.py",
+    "geometry/diamond.py",
+    "geometry/double_extremum.py",
+    "geometry/engine.py",
+    "geometry/envelope_metrics.py",
+    "geometry/evaluation.py",
+    "geometry/filter.py",
+    "geometry/head_shoulders.py",
+    "geometry/ikigai_box.py",
+    "geometry/ikigai_box_chart.py",
+    "geometry/ikigai_box_completion.py",
+    "geometry/ikigai_box_overlay.py",
+    "geometry/l_shape.py",
+    "geometry/l_shape_preview.py",
+    "geometry/model.py",
+    "geometry/naked_breakout_return.py",
+    "geometry/naked_retest.py",
+    "geometry/pair_metrics.py",
+    "geometry/pre_pattern.py",
+    "geometry/ranking.py",
+    "geometry/reversal_patterns.py",
+    "geometry/swing_segments.py",
+    "geometry/touches.py",
+    "geometry/trendline.py",
+    "geometry/triangle_boundaries.py",
+    "geometry/validation/__init__.py",
+    "geometry/validation/apex.py",
+    "geometry/validation/apex_quality.py",
+    "geometry/validation/compression.py",
+    "geometry/validation/geometry.py",
+    "geometry/validation/slopes.py",
+    "geometry/validation/touches.py",
+    "geometry/wedge_boundaries.py",
+    "geometry/wedge_control_anchor.py",
+    "geometry/wedge_revision_journal.py",
+    "geometry/wedge_runtime_observer.py",
+    "mirror_levels/breakout.py",
+    "mirror_levels/imbalance.py",
+    "mirror_levels/levels.py",
+    "mirror_levels/tracker.py",
+    "mirror_retest_observer.py",
+    "mirror_retest_robot.py",
+    "mirror_retest_robot_bridge.py",
+    "pattern_freshness.py",
+    "pattern_robot_integration.py",
+    "pivots.py",
+    "research/causal_trend_geometry.py",
+    "research/export_historical_replay.py",
+    "research/h017_blue_open_preview.py",
+    "research/h017_local_risk.py",
+    "research/historical_candle_feed.py",
+    "research/historical_market_replay.py",
+    "research/local_replay_viewer/README.txt",
+    "research/local_replay_viewer/START_LOCAL.cmd",
+    "research/local_replay_viewer/box_lifecycle_smoke.py",
+    "research/local_replay_viewer/component_paths.py",
+    "research/local_replay_viewer/desktop_update.py",
+    "research/local_replay_viewer/launch_bridge_agent.py",
+    "research/local_replay_viewer/launch_environment.py",
+    "research/local_replay_viewer/paper_episode_local_store.py",
+    "research/local_replay_viewer/protocol_launcher.py",
+    "research/local_replay_viewer/public_m5_cache.py",
+    "research/local_replay_viewer/server.py",
+    "research/local_replay_viewer/simulator_self_update.py",
+    "research/local_replay_viewer/smoke_package.py",
+    "research/local_replay_viewer/trusted-statistics-origin.txt",
+    "research/simulator_v2/axis_falling_wedge_replay.py",
+    "research/simulator_v2/axis_passive_scenario.py",
+    "research/simulator_v2/axis_rising_wedge_followthrough.py",
+    "research/simulator_v2/axis_rising_wedge_replay.py",
+    "research/simulator_v2/box_backtest.py",
+    "research/simulator_v2/box_historical_market.py",
+    "research/simulator_v2/box_visual_replay.py",
+    "research/simulator_v2/cache.py",
+    "research/simulator_v2/catapult_exit_study.py",
+    "research/simulator_v2/catapult_m1_stop_screen.py",
+    "research/simulator_v2/causal_ingress.py",
+    "research/simulator_v2/causal_timeline.py",
+    "research/simulator_v2/historical_execution_flow.py",
+    "research/simulator_v2/historical_orderbook.py",
+    "research/simulator_v2/history.py",
+    "research/simulator_v2/ikigai_observer.py",
+    "research/simulator_v2/ikigai_plan_preview.py",
+    "research/simulator_v2/passive_flow_replay.py",
+    "research/simulator_v2/pattern_flow_replay.py",
+    "research/simulator_v2/protection_ingress.py",
+    "research/simulator_v2/public_m1_smoke.py",
+    "research/simulator_v2/public_m5_scan.py",
+    "research/simulator_v2/public_trade_archive_smoke.py",
+    "research/simulator_v2/public_trade_month_smoke.py",
+    "research/simulator_v2/rareusdt_box_catchup_l2_scenario.py",
+    "research/simulator_v2/rareusdt_box_catchup_scenario.py",
+    "research/simulator_v2/replay_performance.py",
+    "research/simulator_v2/report.py",
+    "research/simulator_v2/reused_geometry.py",
+    "research/simulator_v2/robot_sandbox.py",
+    "research/simulator_v2/session.py",
+    "research/simulator_v2/simulation_flow_driver.py",
+    "research/simulator_v2/simulation_flow_hub.py",
+    "research/simulator_v2/taker_flow_archive.py",
+    "research/simulator_v2/theusdt_box_historical_regression.py",
+    "research/simulator_v2/timeline.py",
+    "research/simulator_v2/trade_archive.py",
+    "research/simulator_v2/trade_range.py",
+    "research/simulator_v2/virtual_account.py",
+    "research/simulator_v2/virtual_exchange.py",
+    "research/simulator_v2/wedge_backtest.py",
+    "research/simulator_v2/wedge_cli.py",
+    "research/simulator_v2/wedge_observer.py",
+    "research/simulator_v2/wedge_risk_preflight.py",
+    "research/simulator_v2/wedge_robot_observer.py",
+    "research/simulator_v2/wedge_visual_replay.py",
+    "research/wilder_dmi.py",
+    "retest_account_risk.py",
+    "retest_calibration.py",
+    "retest_campaign.py",
+    "robot_candidate_store.py",
+    "robot_entry_flow_evidence.py",
+    "robot_entry_limit.py",
+    "robot_failure_diagnostics.py",
+    "robot_l_shape.py",
+    "robot_market_confirmation.py",
+    "robot_partial_fill.py",
+    "robot_protection.py",
+    "robot_restart_recovery.py",
+    "robot_state_machine.py",
+    "scanner_geometry_cursor.py",
+    "signal/filter.py",
+    "signal/quality.py",
+    "signal_geometry_snapshot.py",
+    "terminal/api/models.py",
+    "terminal/application/box_protection_finalizer.py",
+    "terminal/application/command_context.py",
+    "terminal/application/command_identity.py",
+    "terminal/application/fill_math.py",
+    "terminal/application/ikigai_box_catchup.py",
+    "terminal/application/ikigai_box_first_grid.py",
+    "terminal/application/ikigai_box_plan_persistence.py",
+    "terminal/application/models.py",
+    "terminal/application/normalization.py",
+    "terminal/application/paper_account_risk.py",
+    "terminal/application/paper_context.py",
+    "terminal/application/paper_daily_equity.py",
+    "terminal/application/paper_order_entry.py",
+    "terminal/application/pretrade_guard.py",
+    "terminal/application/robot_admission.py",
+    "terminal/application/robot_admission_catchup.py",
+    "terminal/application/robot_autopilot.py",
+    "terminal/application/robot_autopilot_shadow.py",
+    "terminal/application/robot_breakout_monitor.py",
+    "terminal/application/robot_late_admission.py",
+    "terminal/application/robot_late_admission_market.py",
+    "terminal/application/robot_manual_close_proof.py",
+    "terminal/application/robot_portfolio.py",
+    "terminal/application/robot_protection_coverage.py",
+    "terminal/application/robot_protection_health.py",
+    "terminal/application/robot_protection_owner.py",
+    "terminal/application/robot_recovery.py",
+    "terminal/application/robot_reentry_adapter.py",
+    "terminal/application/robot_reentry_thesis.py",
+    "terminal/application/robot_trade_ledger.py",
+    "terminal/application/triangle_impulse_entry.py",
+    "terminal/domain/models.py",
+    "terminal/domain/policies.py",
+    "terminal/domain/states.py",
+    "terminal/exchange/events.py",
+    "terminal/market_data/ikigai_box_reversal_research.py",
+    "terminal/market_data/impulse_observation.py",
+    "terminal/market_data/impulse_producer.py",
+    "terminal/market_data/liquidation_observation.py",
+    "terminal/market_data/models.py",
+    "terminal/market_data/passive_box_replay.py",
+    "terminal/market_data/pattern_flow_observer.py",
+    "terminal/market_data/pattern_flow_shadow_evidence.py",
+    "terminal/market_data/private_box_host_evidence.py",
+    "terminal/market_data/research_l2_rest_anchor.py",
+    "terminal/market_data/sustained_absorption.py",
+    "terminal/paper/box_ownership.py",
+    "terminal/paper/ikigai_box_plan.py",
+    "terminal/paper/matching.py",
+    "terminal/persistence/schema.py",
+    "terminal/persistence/source_terminal_events.py",
+    "terminal/persistence/sqlite_store.py",
+    "terminal/protection_timing.py",
+    "wedge/__init__.py",
+    "wedge/analyzer.py",
+    "wedge/classifier.py",
+    "wedge/detector.py",
+    "wedge/integrity.py",
+    "wedge/potential.py",
+    "wedge/quality.py",
+    "wedge/result.py",
+    "wedge/scoring.py",
+)
+ROOT_ALIASES = (
+    "server.py",
+    "public_m5_cache.py",
+    "protocol_launcher.py",
+    "launch_bridge_agent.py",
+    "desktop_update.py",
+    "simulator_self_update.py",
+    "paper_episode_local_store.py",
+    "component_paths.py",
+    "smoke_package.py",
+    "box_lifecycle_smoke.py",
+    "START_LOCAL.cmd",
+    "README.txt",
+    "trusted-statistics-origin.txt",
+)
 
 
 def package(output: Path, sha: str) -> int:
@@ -27,75 +251,25 @@ def package(output: Path, sha: str) -> int:
         raise ValueError("invalid_release_sha")
     if not (VIEWER / "dist/replay.html").is_file():
         raise ValueError("standalone_replay_assets_not_built")
-    # Only git-tracked source files, no ignored local configuration or secrets.
     listing = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"])
-    tracked = [Path(p.decode("utf-8")) for p in listing.split(b"\0") if p]
+    tracked = {p.decode("utf-8") for p in listing.split(b"\0") if p}
     entries: dict[str, bytes] = {}
-    for rel in tracked:
-        if rel.is_absolute() or ".." in rel.parts:
-            raise ValueError("unsafe_tracked_path")
-        if ((rel.parts[0] in ROOT_DIRS and rel.suffix == ".py"
-                and rel.parts[:2] != ("terminal", "frontend"))
-                or rel.as_posix() in ROOT_FILES):
-            entries[rel.as_posix()] = (ROOT / rel).read_bytes()
-    # Resolve only tracked root-module imports needed by the bundled Python
-    # packages. E.g. geometry.touches imports root confirmation.py. Do not
-    # include every root script or shadow Python's stdlib (signal.py).
-    root_modules = {
-        rel.stem: rel for rel in tracked
-        if len(rel.parts) == 1 and rel.suffix == ".py"
-        and rel.stem not in sys.stdlib_module_names
-        and rel.stem not in ROOT_DIRS and not rel.stem.startswith("test_")
-        and rel.name != "config.example.py"
-    }
-    while True:
-        required = set()
-        for relative, payload in entries.items():
-            if not relative.endswith(".py"):
-                continue
-            try:
-                source = ast.parse(payload.decode("utf-8-sig"), filename=relative)
-            except (SyntaxError, UnicodeError) as exc:
-                raise ValueError("tracked_python_source_invalid") from exc
-            for node in ast.walk(source):
-                if isinstance(node, ast.Import):
-                    required.update(a.name.split(".")[0] for a in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    required.add(node.module.split(".")[0])
-        missing = sorted(name for name in required
-                         if name in root_modules and
-                         root_modules[name].as_posix() not in entries)
-        if not missing:
-            break
-        for name in missing:
-            rel = root_modules[name]
-            entries[rel.as_posix()] = (ROOT / rel).read_bytes()
-    # Scanner's original quality/filter rules are loaded by absolute source path
-    # (not by import: project 'signal' shadows Python's stdlib signal).
-    # Bundle only these two pure files, never signal/__init__.py.
-    required_scanner_rules = ("signal/quality.py", "signal/filter.py")
-    tracked_names = {rel.as_posix() for rel in tracked}
-    for rule_path in required_scanner_rules:
-        if rule_path not in tracked_names:
-            raise ValueError("missing_tracked_scanner_signal_rule_" + rule_path)
-        rule = ROOT / rule_path
-        if not rule.is_file() or rule.is_symlink():
-            raise ValueError("unsafe_scanner_signal_rule_" + rule_path)
-        entries[rule_path] = rule.read_bytes()
-    for rel in tracked:
-        if rel.parts[:2] == ("research", "local_replay_viewer") and rel.name in (
-            "START_LOCAL.cmd", "README.txt", "trusted-statistics-origin.txt",
-        ):
-            entries[rel.name] = (ROOT / rel).read_bytes()
-    for name in ("server.py", "public_m5_cache.py", "protocol_launcher.py",
-                 "launch_bridge_agent.py", "desktop_update.py",
-                 "simulator_self_update.py", "paper_episode_local_store.py", "component_paths.py"):
-        if name.endswith(".py"):
-            # Desktop entrypoints must also live at the extracted ZIP root.
-            source = VIEWER / name
-            if not source.is_file():
-                raise ValueError("missing_local_entrypoint_" + name)
-            entries[name] = source.read_bytes()
+    for relative in SOURCE_FILES:
+        rel = Path(relative)
+        source = ROOT / rel
+        if (rel.is_absolute() or ".." in rel.parts or relative not in tracked
+                or not source.is_file()
+                or any((ROOT / Path(*rel.parts[:i])).is_symlink()
+                       for i in range(1, len(rel.parts) + 1))):
+            raise ValueError("missing_or_unsafe_package_source_" + relative)
+        if relative.startswith("terminal/runtime/") or (
+            relative.startswith("terminal/exchange/")
+            and relative != "terminal/exchange/events.py"
+        ) or relative == "terminal/persistence/credential_store.py":
+            raise ValueError("private_runtime_source_in_package")
+        entries[relative] = source.read_bytes()
+    for name in ROOT_ALIASES:
+        entries[name] = entries["research/local_replay_viewer/" + name]
     dist = VIEWER / "dist"
     for file in dist.rglob("*"):
         if file.is_symlink():

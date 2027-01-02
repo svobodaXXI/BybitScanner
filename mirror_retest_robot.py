@@ -686,7 +686,7 @@ def build_runtime_policy(*, database_path: Any, account_id: Any,
     from mirror_retest_live_sources import BybitClosedKlineSource
 
     def risk_limit(now_ms: int) -> AccountRiskLimit:
-        from mirror_retest_sidecar import read_account_facts
+        from terminal.application.paper_account_risk import read_account_facts
         from retest_account_risk import DECISION_OK, account_risk_limit
         from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -705,7 +705,7 @@ def build_runtime_policy(*, database_path: Any, account_id: Any,
     def one_wv_usdt() -> Decimal | None:
         from terminal.domain.models import TradingAccountId
         from terminal.persistence.sqlite_store import SQLiteStore
-        from terminal.runtime.paper_context import working_volume_usdt
+        from terminal.domain.policies import working_volume_usdt
 
         reader = SQLiteStore.open_reader(database_path)
         try:
