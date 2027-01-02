@@ -5374,10 +5374,19 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     self._json_response(
                         409, {"ok": False, "error": "paper_auto_confirmation_required"})
                     return
+            expected_instance = self.headers.get("X-BybitScanner-Expected-Process-Instance")
+
+            def apply_autopilot(runtime):
+                if expected_instance is not None and (
+                    not paper_auto or not expected_instance
+                    or getattr(runtime, "_process_instance_id", None) != expected_instance
+                ):
+                    raise ValueError("autopilot_owner_instance_mismatch")
+                return runtime.set_autopilot_mode(
+                    mode, confirm_paper_auto=confirm)
+
             try:
-                state = self.server.runtime.call(
-                    lambda runtime: runtime.set_autopilot_mode(
-                        mode, confirm_paper_auto=confirm))
+                state = self.server.runtime.call(apply_autopilot)
             except ValueError as exc:
                 self._json_response(409, {"ok": False, "error": str(exc)})
                 return

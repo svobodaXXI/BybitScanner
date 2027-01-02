@@ -168,3 +168,46 @@ class BootstrapIdentityTests(unittest.TestCase):
                 fetch=fetch,
             )
         fetch.assert_called_once_with("/api/health")
+
+
+class ServerInstanceDispatchTests(unittest.TestCase):
+    def test_expected_instance_is_forwarded_to_post(self):
+        control = start.component_control
+        instance = "instance-a"
+        health = {
+            "ok": True,
+            "component": "paper_backend",
+            "mode": "paper",
+            "paper_live_safe": True,
+            "build_sha": "a" * 40,
+            "database_identity": "b" * 64,
+            "process_instance_id": instance,
+            "robot_admission_ready": True,
+            "scanner_acceptance_ready": True,
+        }
+        fetch = Mock(return_value=health)
+
+        def gate(*, expected_db, token, fetch):
+            fetch("/api/robot/autopilot",
+                  data={"mode": "PAPER_AUTO", "confirm_paper_auto": True},
+                  token=token)
+
+        from unittest.mock import patch
+        with patch("tools.vps_paper_auto_start.enable_authorized_paper_auto",
+                   side_effect=gate):
+            result = control.execute(
+                "autopilot-paper-auto",
+                sha="a" * 40,
+                database_identity="b" * 64,
+                expected_instance=instance,
+                token="t" * 32,
+                fetch=fetch,
+            )
+
+        fetch.assert_any_call(
+            "/api/robot/autopilot",
+            {"mode": "PAPER_AUTO", "confirm_paper_auto": True},
+            token="t" * 32,
+            expected_instance=instance,
+        )
+        self.assertEqual(result, "COMPONENT_POSTCONDITION=autopilot-paper-auto")

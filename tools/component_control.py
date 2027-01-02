@@ -34,12 +34,14 @@ class NoRedirect(HTTPRedirectHandler):
         raise ControlBlocked("unexpected_redirect")
 
 
-def request(path, payload=None, *, token=None):
+def request(path, payload=None, *, token=None, expected_instance=None):
     opener = build_opener(ProxyHandler({}), NoRedirect())
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if token is not None:
         from tools.vps_paper_auto_start import HEADER
         headers[HEADER] = token
+    if expected_instance is not None:
+        headers["X-BybitScanner-Expected-Process-Instance"] = expected_instance
     req = Request(BASE + path, method="GET" if payload is None else "POST",
                   data=None if payload is None else json.dumps(payload).encode("utf-8"),
                   headers=headers)
@@ -150,6 +152,9 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
             if data is not None:
                 if health(require_admission=True) != instance:
                     raise ControlBlocked("owner_changed_before_dispatch")
+                if expected_instance is not None:
+                    return fetch(path, data, token=token,
+                                 expected_instance=instance)
                 return fetch(path, data, token=token)
             return fetch(path)
 

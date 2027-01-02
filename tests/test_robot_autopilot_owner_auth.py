@@ -42,6 +42,7 @@ def _candle(index, *, high=105, low=95, close=100):
 class _Target:
     def __init__(self):
         self.calls = []
+        self._process_instance_id = "instance-a"
 
     def set_autopilot_mode(self, mode, *, confirm_paper_auto=False):
         self.calls.append((mode, confirm_paper_auto))
@@ -72,11 +73,14 @@ class OwnerAuthHttpTests(unittest.TestCase):
         self.addCleanup(stop)
         return server
 
-    def _post(self, server, body, token=None):
+    def _post(self, server, body, token=None, expected_instance=None):
         request = urllib.request.Request(
             f"http://127.0.0.1:{server.server_address[1]}/api/robot/autopilot",
             data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json", **({HEADER: token} if token else {})},
+            headers={"Content-Type": "application/json",
+                     **({HEADER: token} if token else {}),
+                     **({"X-BybitScanner-Expected-Process-Instance": expected_instance}
+                        if expected_instance is not None else {})},
         )
         try:
             with urllib.request.urlopen(request) as response:
@@ -125,6 +129,20 @@ class OwnerAuthHttpTests(unittest.TestCase):
         status, _ = self._post(server, {"mode": "PAPER_AUTO", "confirm_paper_auto": True},
                                OWNER_TOKEN)
         self.assertEqual(status, 200)
+        self.assertEqual(server.runtime.target.calls, [("PAPER_AUTO", True)])
+
+    def test_instance_precondition(self):
+        server = self._serve()
+        body = {"mode": "PAPER_AUTO", "confirm_paper_auto": True}
+        for instance in ("instance-b", ""):
+            with self.subTest(instance=instance):
+                status, reply = self._post(server, body, OWNER_TOKEN, instance)
+                self.assertEqual(status, 409)
+                self.assertEqual(reply["error"], "autopilot_owner_instance_mismatch")
+        self.assertEqual(server.runtime.target.calls, [])
+        self.assertEqual(self._post(server, body, None, "instance-a")[0], 403)
+        self.assertEqual(server.runtime.target.calls, [])
+        self.assertEqual(self._post(server, body, OWNER_TOKEN, "instance-a")[0], 200)
         self.assertEqual(server.runtime.target.calls, [("PAPER_AUTO", True)])
 
     def test_malformed_requests_stay_bad_requests(self):
