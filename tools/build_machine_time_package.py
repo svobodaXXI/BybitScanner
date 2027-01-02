@@ -89,7 +89,7 @@ def package(output: Path, sha: str) -> int:
             entries[rel.name] = (ROOT / rel).read_bytes()
     for name in ("server.py", "public_m5_cache.py", "protocol_launcher.py",
                  "launch_bridge_agent.py", "desktop_update.py",
-                 "simulator_self_update.py", "paper_episode_local_store.py"):
+                 "simulator_self_update.py", "paper_episode_local_store.py", "component_paths.py"):
         if name.endswith(".py"):
             # Desktop entrypoints must also live at the extracted ZIP root.
             source = VIEWER / name

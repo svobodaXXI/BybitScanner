@@ -23,8 +23,10 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
+    from .component_paths import DesktopPaths
     from .protocol_launcher import HERE, EPISODE_RE, launch_local_viewer, viewer_is_running
 else:
+    from component_paths import DesktopPaths
     from protocol_launcher import HERE, EPISODE_RE, launch_local_viewer, viewer_is_running
 
 def _installed_releases(here: Path) -> Path | None:
@@ -32,7 +34,7 @@ def _installed_releases(here: Path) -> Path | None:
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         return None
-    releases = Path(local).resolve() / "BybitScanner" / "MachineTime" / "releases"
+    releases = DesktopPaths.legacy(Path(local).resolve()).machine_time_releases
     sha = here.parent.name
     marker = here / "desktop-build-sha.txt"
     if (here.name == "MachineTime" and here.parent.parent == releases

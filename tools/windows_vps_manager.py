@@ -140,6 +140,7 @@ LOCAL_ORIGINS = {
 }
 
 
+from research.local_replay_viewer.component_paths import DesktopPaths
 from tools.windows_paper_owner import local_paper_root
 
 
@@ -298,7 +299,7 @@ def request_id_store() -> Path:
     """Local, non-secret recovery pointer; never stores SSH credentials."""
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / ".config"
-    return base / "BybitScanner" / "VPSManager" / "last_request_id"
+    return DesktopPaths.legacy(base).manager / "last_request_id"
 
 
 def recover_last_request_context(

@@ -36,11 +36,12 @@ from research.export_historical_replay import (
     build_market_only_document, parse_date_utc, SYMBOL_RE,
 )
 from research.historical_candle_feed import FIVE_MINUTES_MS
+from research.local_replay_viewer.component_paths import DesktopPaths
 from research.local_replay_viewer.public_m5_cache import complete_history_fetch
 
 MAX_LOCAL_BARS = 2016  # 7 days of VISIBLE candles
-PUBLIC_M5_CACHE = (Path(os.environ["LOCALAPPDATA"]) / "BybitScanner" / "MachineTime" /
-                   "public-m5-cache") if os.environ.get("LOCALAPPDATA") else HERE / "public-m5-cache"
+PUBLIC_M5_CACHE = (DesktopPaths.legacy(Path(os.environ["LOCALAPPDATA"])).machine_time_public_cache
+                   if os.environ.get("LOCALAPPDATA") else HERE / "public-m5-cache")
 GEOMETRY_PRELOAD_BARS = 864  # 72h of earlier CLOSED context; never shown as replay
 BYBIT_PUBLIC_KLINE = "https://api.bybit.com/v5/market/kline"
 STATIC_DIR = HERE / "dist"
