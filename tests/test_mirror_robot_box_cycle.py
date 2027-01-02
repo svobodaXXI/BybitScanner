@@ -689,7 +689,7 @@ class MirrorR0SourceTests(unittest.TestCase):
             policy = mirror.build_runtime_policy(database_path=db, account_id=ACCOUNT_ID,
                                                  quantity_step=lambda s: Decimal("1"), daily_marks=marks,
                                                  environ={mirror.ENV_FLAG: "1"})
-            with patch("mirror_retest_sidecar.read_account_facts", fake_read):
+            with patch("terminal.application.paper_account_risk.read_account_facts", fake_read):
                 verdict = policy.account_risk_limit_usdt(NOW)
                 self.assertEqual((verdict.decision, verdict.reason, verdict.limit_usdt),
                                  ("WAIT", "daily_gate_unavailable", None))

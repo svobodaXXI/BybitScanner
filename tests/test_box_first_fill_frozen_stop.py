@@ -763,7 +763,7 @@ class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory, patch(
                 "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
-                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+                "terminal.application.paper_account_risk.read_account_facts", return_value=facts):
             runtime = PaperRuntime(
                 Path(directory) / "paper.sqlite3", book_provider=provider,
                 instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
