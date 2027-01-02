@@ -49,8 +49,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install test dependency for historical dispatch regressions
+        run: python -m pip install pytest
       - name: Verify isolated replay and causal timeframe tests
         run: python -m unittest discover -s tests -p 'test_historical_*.py' -v
+      - name: Run existing pytest-only historical dispatch regressions
+        run: python -m pytest -q tests/test_historical_dispatch_gate.py
 
   standalone-replay-viewer:
     runs-on: ubuntu-latest
@@ -81,6 +85,8 @@ jobs:
           cp ../../research/local_replay_viewer/server.py "$RUNNER_TEMP/machine-time/server.py"
           cp ../../research/local_replay_viewer/protocol_launcher.py ../../research/local_replay_viewer/launch_bridge_agent.py "$RUNNER_TEMP/machine-time/"
           mkdir -p "$RUNNER_TEMP/machine-time/research/local_replay_viewer"
+          cp ../../research/local_replay_viewer/component_paths.py "$RUNNER_TEMP/machine-time/"
+          cp ../../research/local_replay_viewer/component_paths.py "$RUNNER_TEMP/machine-time/research/local_replay_viewer/"
           cp ../../research/local_replay_viewer/public_m5_cache.py "$RUNNER_TEMP/machine-time/research/local_replay_viewer/public_m5_cache.py"
           cp ../../research/local_replay_viewer/launch_environment.py "$RUNNER_TEMP/machine-time/research/local_replay_viewer/launch_environment.py"
           cp ../../research/local_replay_viewer/paper_episode_local_store.py "$RUNNER_TEMP/machine-time/research/local_replay_viewer/paper_episode_local_store.py"
