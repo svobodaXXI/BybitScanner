@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from research.local_replay_viewer.component_paths import DesktopPaths
 from research.local_replay_viewer.desktop_update import (
     find_asset, fetch_verified, UpdateBlocked,
 )
@@ -79,7 +80,7 @@ def _installed_path() -> Path:
         raise UpdateBlocked("manager_update_requires_installed_windows_exe")
     path = Path(sys.executable).resolve()
     appdata = Path(os.environ.get("LOCALAPPDATA", "")).resolve()
-    expected = appdata / "BybitScanner" / "VPSManager"
+    expected = DesktopPaths.legacy(appdata).manager
     if (not expected.is_dir() or not path.is_relative_to(expected)
             or path.name.lower() != NAME.lower()):
         raise UpdateBlocked("manager_update_requires_trusted_install")

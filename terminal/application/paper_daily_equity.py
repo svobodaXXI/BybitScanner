@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping
 
-from terminal.application.execution_engine import (
+from terminal.application.fill_math import (
     _average_after_fill, _realized_pnl, _signed_quantity,
 )
 from terminal.domain.models import OrderSide, PositionSide, TradingAccountId

@@ -16,6 +16,88 @@ from research.local_replay_viewer.simulator_self_update import (
 )
 from tools import manager_self_update as manager
 
+from research.local_replay_viewer.component_paths import DesktopPaths
+
+
+def test_desktop_paths_preserve_legacy_layout(tmp_path, monkeypatch):
+    app_data = tmp_path / "AppData" / "Local"
+    home = app_data / "BybitScanner"
+    # A new project-location environment variable must not redirect installed apps.
+    monkeypatch.setenv("BYBITSCANNER_HOME", str(tmp_path / "untrusted"))
+    paths = DesktopPaths.legacy(app_data)
+    assert paths.manager == home / "VPSManager"
+    assert paths.machine_time == home / "MachineTime"
+    assert paths.simulator2 == home / "Simulator2"
+    assert paths.machine_time_releases == home / "MachineTime" / "releases"
+    assert paths.machine_time_environments == home / "MachineTime" / "python-envs"
+    assert paths.machine_time_public_cache == home / "MachineTime" / "public-m5-cache"
+    assert not app_data.exists()
+
+
+def test_desktop_paths_explicit_home_is_only_a_layout(tmp_path):
+    old_home = tmp_path / "old" / "BybitScanner"
+    old_home.mkdir(parents=True)
+    evidence = old_home / "unique.txt"
+    evidence.write_bytes(b"keep")
+    planned = tmp_path / "project" / ".local"
+    paths = DesktopPaths(planned)
+    assert paths.manager == planned / "VPSManager"
+    assert paths.machine_time_releases == planned / "MachineTime" / "releases"
+    assert evidence.read_bytes() == b"keep"
+    assert not planned.exists()
+
+
+def test_machine_time_installed_root_uses_legacy_layout(tmp_path, monkeypatch):
+    from research.local_replay_viewer import launch_bridge_agent
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    sha = "a" * 40
+    root = tmp_path / "BybitScanner" / "MachineTime" / "releases"
+    here = root / sha / "MachineTime"
+    here.mkdir(parents=True)
+    (here / "desktop-build-sha.txt").write_text(sha, encoding="ascii")
+    assert launch_bridge_agent._installed_releases(here) == root.resolve()
+    assert launch_bridge_agent._config_path(here) == root.resolve().parent / "simulator-v2-data" / "launch-bridge.json"
+    assert launch_bridge_agent._installed_releases(tmp_path) is None
+
+
+def test_machine_time_environment_keeps_legacy_fallback(tmp_path, monkeypatch):
+    from research.local_replay_viewer import launch_environment as launch
+
+    app_data = tmp_path / "AppData"
+    release = tmp_path / "old-release"
+    legacy = release / ".wedge-python"
+    (legacy / "Scripts").mkdir(parents=True)
+    python = legacy / "Scripts" / "python.exe"
+    python.touch()
+    monkeypatch.setattr(launch, "_usable", lambda env: env == legacy)
+    assert launch.select_python(release, app_data) == python
+    assert not app_data.exists()
+
+    env = app_data / "BybitScanner" / "MachineTime" / "python-envs" / launch.CACHE_KEY
+    env.mkdir(parents=True)
+    (env / ".machine-time-ready").touch()
+    monkeypatch.setattr(launch, "_usable", lambda candidate: candidate == env)
+    assert launch.select_python(release, app_data) == env / "Scripts" / "python.exe"
+    assert python.is_file()
+
+
+def test_desktop_paths_importable_in_direct_script_layout():
+    import sys
+
+    from research.local_replay_viewer import component_paths
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "from component_paths import DesktopPaths; "
+         "from launch_environment import select_python; "
+         "assert callable(select_python)"],
+        cwd=Path(component_paths.__file__).parent,
+        capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
 SHA = "a" * 40
 ASSET = b"fake manager binary for digest contract"
 DIGEST = hashlib.sha256(ASSET).hexdigest()
@@ -490,11 +572,15 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
         "analyzer/__init__.py", "analyzer/scoring.py", "analyzer.py",
         "signal/quality.py", "signal/filter.py",
         "research/local_replay_viewer/trusted-statistics-origin.txt",
+        "research/local_replay_viewer/component_paths.py",
     ]
     for relative in tracked[:5]:
         dest = root / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes((builder.ROOT / relative).read_bytes())
+    (viewer / "component_paths.py").write_bytes(
+        (builder.VIEWER / "component_paths.py").read_bytes()
+    )
     for name in (
         "server.py", "public_m5_cache.py", "protocol_launcher.py",
         "launch_bridge_agent.py", "desktop_update.py",
@@ -502,6 +588,27 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
     ):
         (viewer / name).write_text("# entrypoint fixture\n", encoding="utf-8")
 
+    # Restrict the manifest to this miniature source fixture. Real package
+    # completeness is exercised by historical-market-replay Windows smoke.
+    aliases = ("component_paths.py", "trusted-statistics-origin.txt")
+    tracked.extend([
+        "terminal/runtime/paper_runtime.py",
+        "terminal/exchange/bybit_v5_mutation_adapter.py",
+        "terminal/persistence/credential_store.py",
+        "signal/__init__.py",
+    ])
+    for relative in tracked[-4:]:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("raise RuntimeError('must not enter package')\n", encoding="utf-8")
+    sources = tuple(p for p in tracked if p in {
+        "analyzer/__init__.py", "analyzer/scoring.py",
+        "signal/quality.py", "signal/filter.py",
+        "research/local_replay_viewer/trusted-statistics-origin.txt",
+        "research/local_replay_viewer/component_paths.py",
+    })
+    monkeypatch.setattr(builder, "SOURCE_FILES", sources)
+    monkeypatch.setattr(builder, "ROOT_ALIASES", aliases)
     monkeypatch.setattr(builder, "ROOT", root)
     monkeypatch.setattr(builder, "VIEWER", viewer)
     monkeypatch.setattr(
@@ -516,14 +623,21 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
         assert "MachineTime/analyzer/scoring.py" in names
         assert "MachineTime/analyzer.py" not in names
         assert "MachineTime/config.py" not in names
+        assert not any("terminal/runtime/" in n or "terminal/exchange/" in n or "credential_store" in n for n in names)
         assert "MachineTime/signal/quality.py" in names
         assert "MachineTime/signal/filter.py" in names
         assert "MachineTime/signal/__init__.py" not in names
+        assert zf.read("MachineTime/component_paths.py") == zf.read(
+            "MachineTime/research/local_replay_viewer/component_paths.py"
+        )
         zf.extractall(tmp_path / "unpacked")
 
     extracted = tmp_path / "unpacked" / "MachineTime"
     script = (
         "import sys; sys.path.insert(0, " + repr(str(extracted)) + "); "
+        "from component_paths import DesktopPaths; "
+        "from research.local_replay_viewer.component_paths import DesktopPaths as NestedPaths; "
+        "assert DesktopPaths.__name__ == NestedPaths.__name__; "
         "from analyzer.scoring import calculate_final_score; "
         "assert calculate_final_score({'score': 60}, "
         "{'confirmation_score': 15}) == 75; "

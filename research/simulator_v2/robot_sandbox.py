@@ -237,8 +237,8 @@ class _SimulationActionExecutor:
         if ledger is None or ledger.equity_usdt != snapshot.balance:
             raise SimulationExecutionNotConnected("SIMULATION equity mismatch")
         from terminal.application.pretrade_guard import MutationGate, PreTradeGuard
-        from terminal.runtime.paper_context import PaperCommandContextProvider
-        from terminal.runtime.paper_runtime import create_account_limit
+        from terminal.application.paper_context import PaperCommandContextProvider
+        from terminal.application.paper_order_entry import create_account_limit
 
         return create_account_limit(
             store=store, guard=PreTradeGuard(gate=MutationGate(mutations_enabled=True)),

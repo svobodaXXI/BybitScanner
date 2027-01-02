@@ -840,7 +840,7 @@ class PortfolioTests(unittest.TestCase):
         self.assertGreaterEqual(clock[0], original.approved_at_ms)
         with tempfile.TemporaryDirectory() as directory, patch(
                 "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
-                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+                "terminal.application.paper_account_risk.read_account_facts", return_value=facts):
             runtime = PaperRuntime(
                 Path(directory) / "paper.sqlite3", book_provider=MutableBookProvider(original.symbol.value, book),
                 instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
@@ -1101,7 +1101,7 @@ class PortfolioTests(unittest.TestCase):
 
         original = self.store.load_native_monitor_portfolio_candidates
         with ThreadPoolExecutor(max_workers=1) as pool, patch(
-                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+                "terminal.application.paper_account_risk.read_account_facts", return_value=facts):
             future = None
 
             def overlap(*args, **kwargs):

@@ -13,6 +13,11 @@ import struct
 import subprocess
 import sys
 
+if __package__:
+    from .component_paths import DesktopPaths
+else:
+    from component_paths import DesktopPaths
+
 PANDAS = "2.2.3"
 NUMPY = "2.1.3"
 CACHE_KEY = f"cp311-{struct.calcsize('P') * 8}-pandas-{PANDAS}-numpy-{NUMPY}-v1"
@@ -80,7 +85,7 @@ def _bootstrap(env: Path, wheels: Path) -> bool:
 
 def select_python(release: Path, app_data: Path) -> Path | None:
     legacy = release / ".wedge-python"
-    root = app_data / "BybitScanner" / "MachineTime" / "python-envs"
+    root = DesktopPaths.legacy(app_data).machine_time_environments
     env = root / CACHE_KEY
     ready = env / ".machine-time-ready"
     wheels = release / "python-wheels"

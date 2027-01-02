@@ -45,12 +45,13 @@ class PairedAdapterTests(unittest.TestCase):
         import subprocess
         import sys
         from research.local_replay_viewer import protocol_launcher as protocol
+        from research.local_replay_viewer import component_paths
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "MachineTime"
             nested = root / "research" / "local_replay_viewer"
             nested.mkdir(parents=True)
-            for module in (protocol, agent):
+            for module in (protocol, agent, component_paths):
                 source = Path(module.__file__)
                 shutil.copyfile(source, root / source.name)
                 shutil.copyfile(source, nested / source.name)

@@ -12,6 +12,7 @@ from terminal.api.models import (
     ProtectionCommandRequest, VolumeUnit,
 )
 from terminal.application.command_identity import CommandIdentityCandidate
+from terminal.application.command_context import ServerCommandContext
 from terminal.application.pretrade_guard import (
     ExactQuantityIntent, NotionalIntent, OrderKind, PreTradeContext, PreTradeIntent, SlippageMetadata,
     SlippageToleranceType, WorkingVolumeIntent,
@@ -25,15 +26,6 @@ from terminal.domain.states import CommandState
 from terminal.domain.models import OrderSide, TradingAccountId
 from terminal.exchange.events import InstrumentSnapshot, OrderEvent, PositionEvent
 from terminal.persistence.sqlite_store import PersistenceError
-
-
-@dataclass(frozen=True, slots=True)
-class ServerCommandContext:
-    pretrade: PreTradeContext
-    instrument: InstrumentSnapshot
-    position: PositionEvent
-    one_wv_usdt: Decimal | None = None
-    protection_command_side: OrderSide | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,6 +18,7 @@ import tempfile
 from zipfile import ZipFile
 from urllib.request import ProxyHandler, build_opener
 
+from research.local_replay_viewer.component_paths import DesktopPaths
 from research.local_replay_viewer.desktop_update import find_asset, fetch_verified, require_forward_update, UpdateBlocked
 
 USER_STATE = ("simulator-v2-data", "paper-episode-facts", "public-m5-cache", "python-wheels")
@@ -149,7 +150,7 @@ def prepare_simulator_update(here: Path) -> tuple[Path, str]:
     marker = here / "desktop-build-sha.txt"
     if marker.is_file():
         require_forward_update(marker.read_text(encoding="ascii").strip(), asset.sha)
-    root = Path(os.environ["LOCALAPPDATA"]) / "BybitScanner" / APP / "releases"
+    root = DesktopPaths.legacy(Path(os.environ["LOCALAPPDATA"])).machine_time_releases
     root.mkdir(parents=True, exist_ok=True)
     if root.is_symlink():
         raise UpdateBlocked("untrusted_simulator_releases_root")
@@ -225,7 +226,7 @@ def _verified_launch_path(launcher: Path) -> None:
     local = os.environ.get("LOCALAPPDATA", "")
     if not local or os.name != "nt":
         raise UpdateBlocked("owner_windows_required_for_relaunch")
-    prefix = (Path(local) / "BybitScanner" / APP / "releases").resolve()
+    prefix = DesktopPaths.legacy(Path(local)).machine_time_releases.resolve()
     if (launcher.name != "START_LOCAL.cmd" or not launcher.is_file()
             or launcher.is_symlink()
             or not launcher.resolve().is_relative_to(prefix)
@@ -358,8 +359,7 @@ def _relaunch_after_port_closes(launcher: Path, port: int) -> int:
             try:
                 if not _wait_for_release_identity(launcher, port):
                     raise UpdateBlocked("shortcut_new_viewer_unproven")
-                root = (Path(os.environ["LOCALAPPDATA"]) / "BybitScanner" /
-                        APP / "releases").resolve()
+                root = DesktopPaths.legacy(Path(os.environ["LOCALAPPDATA"])).machine_time_releases.resolve()
                 _advance_owner_shortcut(launcher, root)
             except (UpdateBlocked, OSError, ValueError, KeyError, subprocess.SubprocessError):
                 # The viewer launch remains independent of shortcut maintenance.

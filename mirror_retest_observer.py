@@ -35,20 +35,13 @@ from geometry.naked_retest import (
 )
 from mirror_retest_robot_bridge import MODE_OBSERVE_ONLY, STRATEGY_ID, observe_for_robot
 from retest_account_risk import DECISION_OK, freeze_r0
+from terminal.application.account_risk_facts import AccountFacts
 from retest_calibration import fine_resolver
 from retest_campaign import DECISION_ALLOW, DECISION_DENY, open_campaign_budget
 
 DECISION_WAIT = "WAIT"
 DECISION_BLOCK = "BLOCK"
 OBSERVED_EVENTS = frozenset({EVENT_NAKED_BREAKOUT, EVENT_RETEST_PROVEN, EVENT_RETEST_UNPROVEN, EVENT_DATA_GAP})
-
-
-@dataclass(frozen=True)
-class AccountFacts:
-    """Account inputs of R0; ``None`` means not supplied by an authoritative source (-> WAIT)."""
-
-    daily_gate: Mapping[str, Any] | None = None
-    committed_worst_case_usdt: Sequence[Any] | None = None
 
 
 @dataclass(frozen=True)

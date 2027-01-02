@@ -360,7 +360,7 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     Existing candidate reservations establish identity, not executed exposure.
     Retain the loss commitment checks; actual exposure is fenced on fill.
     """
-    from mirror_retest_sidecar import read_account_facts
+    from terminal.application.paper_account_risk import read_account_facts
     from retest_account_risk import DECISION_OK, account_risk_limit
     from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
@@ -424,7 +424,7 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
 def simulation_box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_gate):
     """Calculate canonical risk from isolated simulation facts."""
     from terminal.application.robot_admission import PAPER_ACCOUNT_ID
-    from mirror_retest_sidecar import read_account_commitments
+    from terminal.application.paper_account_risk import read_account_commitments
     from retest_account_risk import DECISION_OK, account_risk_limit
 
     if (account == PAPER_ACCOUNT_ID

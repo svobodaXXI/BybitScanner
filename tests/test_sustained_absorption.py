@@ -1628,7 +1628,7 @@ class L200WindowTests(unittest.TestCase):
             BOX_IMPULSE_LIMIT_MODE, commit_box_impulse_entry,
         )
         store, record, source, facts, args = self.atomic_impulse_fixture()
-        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts) as risk:
+        with patch("terminal.application.paper_account_risk.read_account_facts", return_value=facts) as risk:
             result = commit_box_impulse_entry(store, **args)
             self.assertIsNotNone(result)
             self.assertEqual(risk.call_count, 1)
@@ -1653,7 +1653,7 @@ class L200WindowTests(unittest.TestCase):
         from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry
         from terminal.persistence.sqlite_store import PersistenceError
         store, record, source, facts, args = self.atomic_impulse_fixture()
-        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+        with patch("terminal.application.paper_account_risk.read_account_facts", return_value=facts):
             rejection = []
             self.assertIsNone(commit_box_impulse_entry(
                 store, **(args | {"coverage_ready": lambda _: False}), rejection=rejection))
@@ -1687,7 +1687,7 @@ class L200WindowTests(unittest.TestCase):
         )
         from terminal.domain.models import Price
         store, record, source, facts, args = self.atomic_impulse_fixture()
-        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+        with patch("terminal.application.paper_account_risk.read_account_facts", return_value=facts):
             committed = commit_box_impulse_entry(store, **args)
         self.assertIsNotNone(committed)
         intent = committed.robot_state["execution"]["box_impulse_intent"]
@@ -1770,7 +1770,7 @@ class L200WindowTests(unittest.TestCase):
             _action_executor=SimpleNamespace(box_impulse_entry=step),
         )
         notify = lambda: RobotBreakoutMonitor.on_box_impulse_observation(monitor, record, epoch)
-        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts), patch(
+        with patch("terminal.application.paper_account_risk.read_account_facts", return_value=facts), patch(
                 "terminal.runtime.paper_runtime.time.time", return_value=(clock + 0.1) / 1000):
             self.assertFalse(notify())
             self.assertEqual(effects, [])
