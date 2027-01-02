@@ -5,8 +5,7 @@ import os
 from decimal import Decimal
 from typing import Any, Callable, Mapping
 
-from mirror_retest_observer import AccountFacts
-from retest_account_risk import position_worst_case_loss_usdt
+from terminal.application.account_risk_facts import AccountFacts, position_worst_case_loss_usdt
 from terminal.application.paper_daily_equity import msk_day_start_ms
 from terminal.application.robot_autopilot import daily_loss_gate_enabled
 from terminal.domain.models import Symbol, TradingAccountId

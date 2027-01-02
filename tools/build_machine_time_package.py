@@ -166,6 +166,7 @@ SOURCE_FILES = (
     "signal/quality.py",
     "signal_geometry_snapshot.py",
     "terminal/api/models.py",
+    "terminal/application/account_risk_facts.py",
     "terminal/application/box_protection_finalizer.py",
     "terminal/application/command_context.py",
     "terminal/application/command_identity.py",

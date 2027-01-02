@@ -112,6 +112,13 @@ class SharedPaperOrderEntryTests(unittest.TestCase):
         self.assertEqual(_realized_pnl(D("-3"), D("100"), D("1"), D("90")), D("10"))
         self.assertIsNone(_average_after_fill(D("3"), D("100"), D("-3"), D("110"), D("0")))
 
+    def test_risk_loss_math_preserves_fail_closed_stop(self):
+        from terminal.application.account_risk_facts import position_worst_case_loss_usdt as loss
+        inputs = dict(direction="LONG", quantity="2", entry_price="100", stop_price="90", fee_rate="0.001")
+        self.assertEqual(loss(**inputs), D("20.38"))
+        self.assertIsNone(loss(**dict(inputs, stop_price="110")))
+        self.assertIsNone(loss(**dict(inputs, quantity=True)))
+
     def test_import_requires_no_composition_root_or_concrete_adapter(self):
         code = """
 import sys
@@ -128,7 +135,7 @@ assert not any(n == 'terminal.runtime' or n.startswith('terminal.runtime.') or
                for n in sys.modules)
 """
         result = subprocess.run(
-            [sys.executable, "-B", "-c", code],
+            [sys.executable, "-S", "-B", "-c", code],
             cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
