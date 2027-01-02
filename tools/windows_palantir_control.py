@@ -10,7 +10,11 @@ try {
     $task = Get-ScheduledTask -TaskName 'BybitScanner-Palantir-PC' -TaskPath '\' -ErrorAction Stop
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $owner = $task.Principal.UserId
-    if ($owner -ne $identity.User.Value -and $owner -ine $identity.Name) { throw 'owner' }
+    if ($owner -ne $identity.User.Value) {
+        $account = New-Object System.Security.Principal.NTAccount -ArgumentList $owner
+        $ownerSid = $account.Translate([System.Security.Principal.SecurityIdentifier])
+        if ($ownerSid.Value -ne $identity.User.Value) { throw 'owner' }
+    }
     if ($task.Principal.LogonType -notin @('Interactive','InteractiveToken')) { throw 'logon' }
     if ($task.Principal.RunLevel -notin @('Limited','LeastPrivilege')) { throw 'privilege' }
     if ($task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'instances' }
