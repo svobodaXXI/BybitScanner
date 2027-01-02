@@ -1,0 +1,139 @@
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+from tools import trading_start as start
+
+
+class TradingStartTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(start.__file__).resolve().parents[1]
+
+    def test_requires_explicit_authorization(self):
+        with patch.object(start, "lifecycle_lock") as lock:
+            self.assertEqual(
+                start.start_trading(root=self.root, authorized=False), 2
+            )
+            lock.assert_not_called()
+
+    def test_refuses_other_root(self):
+        with patch.object(start, "lifecycle_lock") as lock:
+            self.assertEqual(
+                start.start_trading(root=self.root.parent, authorized=True), 2
+            )
+            lock.assert_not_called()
+
+    def test_windows_sequence(self):
+        if start.os.name != "nt":
+            self.skipTest("Windows adapter")
+        with (
+            patch.dict(start.os.environ, {
+                "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "x" * 32,
+            }, clear=True),
+            patch.object(start, "lifecycle_lock",
+                         return_value=nullcontext()) as lock,
+            patch.object(start.subprocess, "check_output",
+                         return_value="a" * 40),
+            patch.object(start.runtime_intent, "execute_runtime_intent",
+                         return_value=Mock(ok=True)) as bootstrap,
+            patch.object(start.component_control, "run",
+                         return_value=0) as control,
+        ):
+            self.assertEqual(
+                start.start_trading(root=self.root, authorized=True), 0
+            )
+            lock.assert_called_once_with(self.root)
+            bootstrap.assert_called_once_with(
+                "ALL", require_telegram=True
+            )
+            control.assert_called_once()
+            self.assertEqual(
+                control.call_args.args, ("autopilot-paper-auto",)
+            )
+
+            bootstrap.return_value = Mock(ok=False)
+            control.reset_mock()
+            self.assertEqual(
+                start.start_trading(root=self.root, authorized=True), 2
+            )
+            control.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+from tools import trading_start as start
+from tools.windows_lifecycle import LifecycleBusy
+
+
+@unittest.skipUnless(start.os.name == "nt", "Windows adapter")
+class TradingStartSafetyTests(unittest.TestCase):
+    def test_preflight_refusals(self):
+        root = Path(start.__file__).resolve().parents[1]
+        cases = (
+            {},
+            {
+                "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "x" * 32,
+                "BYBITSCANNER_MIRROR_RETEST_ROBOT": "1",
+            },
+            {
+                "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "x" * 32,
+                "BYBITSCANNER_MIRROR_STANDALONE_ROBOT": "1",
+            },
+        )
+        for env in cases:
+            with self.subTest(env_keys=tuple(env)):
+                with (
+                    patch.dict(start.os.environ, env, clear=True),
+                    patch.object(start, "lifecycle_lock",
+                                 return_value=nullcontext()),
+                    patch.object(start.runtime_intent,
+                                 "execute_runtime_intent") as bootstrap,
+                    patch.object(start.component_control, "run") as control,
+                ):
+                    self.assertEqual(
+                        start.start_trading(root=root, authorized=True), 2
+                    )
+                    bootstrap.assert_not_called()
+                    control.assert_not_called()
+
+    def test_busy_lifecycle(self):
+        root = Path(start.__file__).resolve().parents[1]
+        with (
+            patch.object(start, "lifecycle_lock",
+                         side_effect=LifecycleBusy),
+            patch.object(start.runtime_intent,
+                         "execute_runtime_intent") as bootstrap,
+            patch.object(start.component_control, "run") as control,
+        ):
+            self.assertEqual(
+                start.start_trading(root=root, authorized=True), 2
+            )
+            bootstrap.assert_not_called()
+            control.assert_not_called()
+
+    def test_ambiguous_bootstrap_is_not_replayed(self):
+        root = Path(start.__file__).resolve().parents[1]
+        with (
+            patch.dict(start.os.environ, {
+                "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "x" * 32,
+            }, clear=True),
+            patch.object(start, "lifecycle_lock",
+                         return_value=nullcontext()),
+            patch.object(start.subprocess, "check_output",
+                         return_value="a" * 40),
+            patch.object(start.runtime_intent,
+                         "execute_runtime_intent",
+                         side_effect=TimeoutError) as bootstrap,
+            patch.object(start.component_control, "run") as control,
+        ):
+            self.assertEqual(
+                start.start_trading(root=root, authorized=True), 2
+            )
+            bootstrap.assert_called_once()
+            control.assert_not_called()
