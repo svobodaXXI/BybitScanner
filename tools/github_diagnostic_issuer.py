@@ -15,7 +15,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")
 PC_PUBLIC = Path(".github/diagnostic-pc-public.json")
 PC_OPERATION = "palantir_native_entry"
-PC_OPERATIONS = frozenset((PC_OPERATION, "palantir_bundle"))
+PC_OPERATIONS = frozenset((PC_OPERATION, "palantir_bundle", "palantir_sync_inventory"))
 REQUEST = Path(".github/diagnostic-request.json")
 
 
@@ -60,7 +60,7 @@ def make_request(public, request, seed, now, *, pc_public=None):
         raise ValueError("invalid issuer configuration")
     operation = request.get("operation", "owner_status" if protocol.OWNER_STATUS_FIELDS <= set(request) else "observe")
     # Keep every existing operation on its exact legacy schema and route.
-    # The only new authority is the recipient-bound PC bundle.
+    # Additional PC operations are recipient-bound and read-only.
     if operation == "palantir_bundle":
         fields = {"request_id", "issued_at", "expires_at", "operation",
                   protocol.RECIPIENT_FIELD, protocol.BUNDLE_ID_FIELD}
@@ -68,13 +68,17 @@ def make_request(public, request, seed, now, *, pc_public=None):
             fields.add("bundle_page")
         if set(request) != fields:
             raise ValueError("invalid issuer configuration")
+    elif operation == "palantir_sync_inventory":
+        if set(request) != {"request_id", "issued_at", "expires_at", "operation",
+                            protocol.RECIPIENT_FIELD}:
+            raise ValueError("invalid inventory issuer input")
     elif set(request) not in ({"request_id", "issued_at", "expires_at"},
                               {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
                               {"request_id", "issued_at", "expires_at", "operation"}):
         raise ValueError("invalid issuer configuration")
     if "operation" in request and request["operation"] not in (
             "paper_activity", "palantir_box_summary", "palantir_pin_status",
-            PC_OPERATION, "palantir_bundle"):
+            PC_OPERATION, "palantir_bundle", "palantir_sync_inventory"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
