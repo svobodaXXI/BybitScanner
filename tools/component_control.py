@@ -54,7 +54,7 @@ def request(path, payload=None, *, token=None):
 
 
 def execute(action, *, sha, database_identity, fetch=request, token="", request_id="",
-            clock=time.monotonic, sleep=time.sleep):
+            clock=time.monotonic, sleep=time.sleep, expected_instance=None):
     """Return a receipt only for a proven state on the same backend instance."""
     if (action not in ACTIONS or not isinstance(sha, str) or not SHA.fullmatch(sha)
             or not isinstance(database_identity, str) or not IDENTITY.fullmatch(database_identity)):
@@ -80,6 +80,8 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
     elif request_id:
         raise ControlBlocked("unexpected_request_id")
     instance = health()
+    if expected_instance is not None and instance != expected_instance:
+        raise ControlBlocked("bootstrap_owner_changed")
     if action in ("start-robot", "start-scanner"):
         # The VPS Backend is systemd-owned. Do not start it, Telegram or the
         # other component here. The canonical Runtime Intent owns convergence.
@@ -205,7 +207,8 @@ def execute(action, *, sha, database_identity, fetch=request, token="", request_
     return "COMPONENT_POSTCONDITION=" + action
 
 
-def run(action, *, sha, root, env, request_id="", diagnostic_start=None):
+def run(action, *, sha, root, env, request_id="", diagnostic_start=None,
+        expected_instance=None):
     try:
         if action == "autopilot-paper-auto" and any(
             env.get(key, "").strip().lower() not in ("", "0", "false", "no", "off")
@@ -215,7 +218,7 @@ def run(action, *, sha, root, env, request_id="", diagnostic_start=None):
         result = execute(action, sha=sha,
                          database_identity=expected_database_identity(root, env),
                          token=env.get("BYBITSCANNER_AUTOPILOT_OWNER_TOKEN", ""),
-                         request_id=request_id)
+                         request_id=request_id, expected_instance=expected_instance)
     except Exception as exc:
         # Never echo HTTP payloads, local identifiers or protected configuration.
         print("COMPONENT_CONTROL_UNPROVEN=" + type(exc).__name__ + "; no retry", flush=True)

@@ -14,7 +14,7 @@ then waits for them and never spawns anything.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
@@ -72,6 +72,7 @@ class BootstrapResult:
     changed: tuple[str, ...] = ()
     final: Mapping[str, str] = field(default_factory=dict)
     blocked_by: tuple[str, ...] = ()
+    process_instance_id: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -375,7 +376,7 @@ class RuntimeIntentBootstrap:
                 self._diagnostic_start(out=self._out)
             except Exception:
                 pass  # Diagnostics cannot change the confirmed trading result.
-        return result
+        return replace(result, process_instance_id=self._release_instance)
 
     def _ensure(
         self, name: str, probe: Callable[[], str], argv: list[str],
@@ -559,12 +560,14 @@ class RuntimeIntentBootstrap:
 
 def execute_runtime_intent(
     intent: str, *, require_telegram: bool, out: Callable[[str], None] | None = None,
+    expected_build_sha: str | None = None,
 ) -> BootstrapResult:
     """Programmatic bootstrap + one intent POST; ``out`` receives progress lines only."""
     kwargs = {} if out is None else {"out": out}
     from tools.windows_palantir_control import report_after_start
     return RuntimeIntentBootstrap(require_telegram=require_telegram,
-                                  diagnostic_start=report_after_start, **kwargs).execute(intent)
+                                  diagnostic_start=report_after_start,
+                                  expected_build_sha=expected_build_sha, **kwargs).execute(intent)
 
 
 def main(argv: list[str] | None = None) -> int:

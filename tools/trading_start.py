@@ -40,14 +40,16 @@ def start_trading(*, root: Path, authorized: bool) -> int:
             ).strip()
 
             result = runtime_intent.execute_runtime_intent(
-                "ALL", require_telegram=True,
+                "ALL", require_telegram=True, expected_build_sha=sha,
             )
-            if not result.ok:
+            if (not result.ok or not isinstance(result.process_instance_id, str)
+                    or not result.process_instance_id):
                 return 2
 
             return component_control.run(
                 "autopilot-paper-auto",
                 sha=sha, root=root, env=env,
+                expected_instance=result.process_instance_id,
             )
     except Exception:
         return 2

@@ -36,7 +36,7 @@ class TradingStartTests(unittest.TestCase):
             patch.object(start.subprocess, "check_output",
                          return_value="a" * 40),
             patch.object(start.runtime_intent, "execute_runtime_intent",
-                         return_value=Mock(ok=True)) as bootstrap,
+                         return_value=Mock(ok=True, process_instance_id="instance-a")) as bootstrap,
             patch.object(start.component_control, "run",
                          return_value=0) as control,
         ):
@@ -45,12 +45,18 @@ class TradingStartTests(unittest.TestCase):
             )
             lock.assert_called_once_with(self.root)
             bootstrap.assert_called_once_with(
-                "ALL", require_telegram=True
+                "ALL", require_telegram=True, expected_build_sha="a" * 40
             )
             control.assert_called_once()
             self.assertEqual(
                 control.call_args.args, ("autopilot-paper-auto",)
             )
+            self.assertEqual(control.call_args.kwargs["expected_instance"], "instance-a")
+
+            bootstrap.return_value = Mock(ok=True, process_instance_id=None)
+            control.reset_mock()
+            self.assertEqual(start.start_trading(root=self.root, authorized=True), 2)
+            control.assert_not_called()
 
             bootstrap.return_value = Mock(ok=False)
             control.reset_mock()
@@ -137,3 +143,28 @@ class TradingStartSafetyTests(unittest.TestCase):
             )
             bootstrap.assert_called_once()
             control.assert_not_called()
+
+
+class BootstrapIdentityTests(unittest.TestCase):
+    def test_changed_backend_refuses_before_dispatch(self):
+        control = start.component_control
+        fetch = Mock(return_value={
+            "ok": True,
+            "component": "paper_backend",
+            "mode": "paper",
+            "paper_live_safe": True,
+            "build_sha": "a" * 40,
+            "database_identity": "b" * 64,
+            "process_instance_id": "instance-b",
+        })
+        with self.assertRaisesRegex(
+            control.ControlBlocked, "bootstrap_owner_changed"
+        ):
+            control.execute(
+                "autopilot-paper-auto",
+                sha="a" * 40,
+                database_identity="b" * 64,
+                expected_instance="instance-a",
+                fetch=fetch,
+            )
+        fetch.assert_called_once_with("/api/health")
