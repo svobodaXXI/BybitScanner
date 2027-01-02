@@ -53,3 +53,23 @@ def start_trading(*, root: Path, authorized: bool) -> int:
             )
     except Exception:
         return 2
+
+
+def main(argv=None):
+    import sys
+    args = sys.argv[1:] if argv is None else argv
+    if args != ["--confirm-paper-auto"]:
+        print("TRADING_START_BLOCKED: explicit confirmation required")
+        return 2
+    result = start_trading(
+        root=Path(__file__).resolve().parents[1], authorized=True,
+    )
+    if result == 0:
+        print("COMPONENT_POSTCONDITION=trading-start", flush=True)
+    else:
+        print("TRADING_START_UNPROVEN; no retry", flush=True)
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

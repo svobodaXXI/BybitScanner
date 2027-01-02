@@ -373,6 +373,7 @@ def remember_request_id(
 
 
 CONTROL_ACTIONS = {
+    "Запустить торговлю": "trading-start",
     "Обновить EDITOR_ONLY": "update",
     "Запустить PAPER-ядро": "start",
     "Остановить PAPER-ядро": "stop",
@@ -395,6 +396,8 @@ CONTROL_MODULE = "cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -m t
 
 
 def component_confirmation(mode: str, target: str) -> str:
+    if mode == "trading-start":
+        return f"{target}: Запустить PAPER-ядро, Сканер, Робота и включить PAPER_AUTO? Робот сможет открывать новые PAPER-сделки."
     if mode in ("start-robot", "start-scanner"):
         component = "Робота" if mode == "start-robot" else "Сканер"
         note = " Требуется уже работающий PAPER-ядро." if target == "VPS" else ""
@@ -1295,6 +1298,7 @@ class VPSManager(tk.Tk):
             "provision-owner-pc": "Настройки",
             "robot-stop": "Робот",
             "autopilot-off": "Робот",
+            "trading-start": "Робот",
             "autopilot-paper-auto": "Робот",
             "robot-close-all": "Робот",
             "start-robot": "Робот",
@@ -1794,6 +1798,7 @@ class VPSManager(tk.Tk):
                              daemon=True).start()
             return
         launchers = {
+            "trading-start": ("command_center_runtime.bat", "trading-start", "--confirm-paper-auto"),
             "start": ("start_robot_runtime.bat", "ALL"),
             "start-robot": ("start_robot_runtime.bat", "ROBOT"),
             "start-scanner": ("start_robot_runtime.bat", "SCANNER"),
@@ -1922,7 +1927,10 @@ class VPSManager(tk.Tk):
                 result = subprocess.run(
                     ["cmd.exe", "/d", "/c", str(path), *args],
                     cwd=str(root), creationflags=NO_WINDOW, capture_output=True,
-                    text=True, errors="replace", timeout=230 if args[0] == "robot-close-all" else 90, check=False,
+                    text=True, errors="replace",
+                    timeout=(None if args[0] == "trading-start" else
+                             230 if args[0] == "robot-close-all" else 90),
+                    stdin=subprocess.DEVNULL, check=False,
                 )
                 expected = "COMPONENT_POSTCONDITION=" + args[0]
                 ok = result.returncode == 0 and expected in result.stdout.splitlines()
@@ -1949,6 +1957,9 @@ class VPSManager(tk.Tk):
             return
         if self.target.get() == "PC":
             self.run_local_control(mode)
+            return
+        if mode == "trading-start":
+            messagebox.showerror("VPS", "Единый запуск торговли на VPS пока недоступен.")
             return
         sha = ("installed" if mode in COMPONENT_ACTIONS else
                self.sha.get().strip() or ("installed" if mode in INSTALLED_ACTIONS else ""))

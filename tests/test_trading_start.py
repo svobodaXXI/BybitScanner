@@ -211,3 +211,29 @@ class ServerInstanceDispatchTests(unittest.TestCase):
             expected_instance=instance,
         )
         self.assertEqual(result, "COMPONENT_POSTCONDITION=autopilot-paper-auto")
+
+
+class TradingStartCliTests(unittest.TestCase):
+    def test_cli_requires_confirmation(self):
+        with patch.object(start, "start_trading") as execute:
+            for args in ([], ["ALL"], ["--confirm-paper-auto", "extra"]):
+                self.assertEqual(start.main(args), 2)
+            execute.assert_not_called()
+
+    def test_cli_proof_only_after_success(self):
+        for rc in (0, 2):
+            with self.subTest(rc=rc):
+                with (
+                    patch.object(start, "start_trading", return_value=rc) as execute,
+                    patch("builtins.print") as output,
+                ):
+                    self.assertEqual(start.main(["--confirm-paper-auto"]), rc)
+                    execute.assert_called_once_with(
+                        root=Path(start.__file__).resolve().parents[1],
+                        authorized=True,
+                    )
+                    proof = "COMPONENT_POSTCONDITION=trading-start"
+                    self.assertEqual(
+                        any(proof in call.args for call in output.call_args_list),
+                        rc == 0,
+                    )

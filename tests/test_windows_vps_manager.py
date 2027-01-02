@@ -950,6 +950,51 @@ class TestWindowsVpsManager(unittest.TestCase):
                                       origin="test")
             self.assertIn("submit " + mode + " installed", cmd[-1])
 
+    def test_unified_trading_start_is_pc_only(self):
+        for target in ("PC", "VPS"):
+            fake = SimpleNamespace(
+                busy=False, target=Mock(get=Mock(return_value=target)),
+                run_local_control=Mock(),
+            )
+            with (
+                patch("tools.windows_vps_manager.control_ssh_command") as ssh,
+                patch("tools.windows_vps_manager.messagebox.showerror") as error,
+            ):
+                VPSManager.run_control(fake, "trading-start")
+                ssh.assert_not_called()
+                if target == "PC":
+                    fake.run_local_control.assert_called_once_with("trading-start")
+                    error.assert_not_called()
+                else:
+                    fake.run_local_control.assert_not_called()
+                    error.assert_called_once()
+
+    def test_unified_trading_worker_requires_postcondition(self):
+        from pathlib import Path
+        fake = SimpleNamespace(events=Mock())
+        proof = "COMPONENT_POSTCONDITION=trading-start"
+        for rc, stdout, expected in (
+            (0, proof, "component-observed"),
+            (0, "", "unproven"),
+            (2, proof, "unproven"),
+        ):
+            with self.subTest(rc=rc, stdout=stdout):
+                fake.events.reset_mock()
+                with patch(
+                    "tools.windows_vps_manager.subprocess.run",
+                    return_value=SimpleNamespace(returncode=rc, stdout=stdout),
+                ) as run:
+                    VPSManager.worker_local(
+                        fake, "C:/BybitScanner",
+                        Path("C:/BybitScanner/command_center_runtime.bat"),
+                        ["trading-start", "--confirm-paper-auto"],
+                    )
+                    run.assert_called_once()
+                    self.assertIsNone(run.call_args.kwargs["timeout"])
+                    self.assertEqual(
+                        fake.events.put.call_args.args[0][0], expected,
+                    )
+
     def test_pc_control_never_routes_to_ssh(self):
         fake = SimpleNamespace(
             busy=False, target=Mock(get=Mock(return_value="PC")),
