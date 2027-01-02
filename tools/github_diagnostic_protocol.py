@@ -106,7 +106,7 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if (operation in ("palantir_native_entry", "palantir_bundle")
+    if (operation in ("palantir_native_entry", "palantir_bundle", "palantir_sync_inventory")
             and audience == VPS_DIAGNOSTIC_AUDIENCE):
         raise ValueError("separate PC audience required")
     if operation == "palantir_bundle":
@@ -117,6 +117,10 @@ def _request(payload: dict, audience: str, now: int) -> None:
         fields = _REQUEST_FIELDS | {RECIPIENT_FIELD, BUNDLE_ID_FIELD}
         if "bundle_page" in payload:
             fields = fields | {"bundle_page"}
+    elif operation == "palantir_sync_inventory":
+        if RECIPIENT_FIELD not in payload:
+            raise ValueError("inventory requires recipient")
+        fields = _REQUEST_FIELDS | {RECIPIENT_FIELD}
     elif operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status", "palantir_native_entry"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):

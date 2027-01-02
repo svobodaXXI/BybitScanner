@@ -221,6 +221,32 @@ class TrustedWindowsIssuerTests(unittest.TestCase):
                 issuer_public=self.issuer.public_key(), responder_public=self.pc.public_key(),
                 audience=self.pc_pin["audience"], now=self.NOW)
 
+    def test_inventory_is_recipient_bound_and_read_only(self):
+        recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
+        inventory = self.request | {"operation": "palantir_sync_inventory", "recipient": recipient}
+        wire = self.issue(self.pc_pin, inventory)
+        self.assertEqual(protocol._verify("request", wire, self.issuer.public_key()),
+                         dict(inventory, version=1, audience=self.pc_pin["audience"]))
+        for bad in (None, self.vps_pin):
+            with self.assertRaises(ValueError):
+                self.issue(bad, inventory)
+        missing = dict(inventory)
+        del missing["recipient"]
+        for invalid in (missing, inventory | {"recipient": "x"},
+                        inventory | {"query": "SELECT 1"},
+                        inventory | {"operation": "palantir_sync_prepare"},
+                        inventory | {"operation": "palantir_sync_apply"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.issue(self.pc_pin, invalid)
+        with self.assertRaises(ValueError):
+            protocol.sign_request(dict(inventory, version=1, audience=protocol.VPS_DIAGNOSTIC_AUDIENCE),
+                                  issuer_key=self.issuer, audience=protocol.VPS_DIAGNOSTIC_AUDIENCE,
+                                  now=self.NOW)
+        with self.assertRaisesRegex(ValueError, "requires sealed envelope"):
+            protocol.verify_response(b"plaintext", expected_request=wire,
+                issuer_public=self.issuer.public_key(), responder_public=self.pc.public_key(),
+                audience=self.pc_pin["audience"], now=self.NOW)
+
     def test_main_publishes_sealed_bundle_via_pc_pin_only(self):
         recipient = ECC.generate(curve="Curve25519").public_key().export_key(format="raw").hex()
         bundle = self.request | {"operation": "palantir_bundle", "recipient": recipient,
