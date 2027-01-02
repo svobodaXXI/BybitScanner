@@ -19,6 +19,25 @@ class DemandControlTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, code, stdout=status, stderr="")
         return run
 
+    @unittest.skipUnless(os.name == "nt", "Windows account resolution required")
+    def test_owner_sid_resolution(self):
+        script = p._SCRIPT.split("    $owner = $task.Principal.UserId", 1)[1].split("    if ($task.Principal.LogonType", 1)[0]
+        prefix = "$ErrorActionPreference = 'Stop'\n$identity = [Security.Principal.WindowsIdentity]::GetCurrent()\n"
+        for owner in ("$identity.User.Value", "$identity.Name", "($identity.Name.Split('\\')[-1])"):
+            with self.subTest(owner=owner):
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                     prefix + "$owner = " + owner + "\n" + script],
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for owner in ("'S-1-5-18'", "'BybitScanner-nonexistent-owner-4c210a48'"):
+            with self.subTest(owner=owner):
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                     prefix + "$owner = " + owner + "\n" + script],
+                    capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+
     def test_linux_not_touched(self):
         self.assertEqual(p.ensure(platform="posix", runner=self.result("TASK_RUNNING"),
                                   env=self.env), "NOT_APPLICABLE")
